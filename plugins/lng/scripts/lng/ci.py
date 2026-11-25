@@ -1,3 +1,4 @@
+import posixpath
 import re
 import shlex
 from pathlib import Path
@@ -10,6 +11,7 @@ TRIGGERS = {"push", "pull_request", "pull_request_target", "workflow_call"}
 NOT_LOCAL_SHELLS = {"pwsh", "powershell", "cmd", "python"}
 SKIP_STEM = re.compile(r"release|appimage|image|windows|publish|deploy|nightly|package|installer")
 CD = re.compile(r"^cd\s+(\S+)\s*&&\s*(.+)$")
+BARE_CD = re.compile(r"^cd\s+(\S+)\s*$")
 INTERPRETERS = {"python", "python3", "bash", "sh", "node"}
 
 
@@ -92,7 +94,11 @@ def parse_map(lines, i, indent):
         if rest in BLOCK_MARKERS:
             out[key], i = block_scalar(lines, i + 1, indent, rest)
         elif rest and not rest.startswith("#"):
-            out[key], i = scalar(rest), i + 1
+            i += 1
+            while i < len(lines) and lines[i].strip() and indent_of(lines[i]) > indent:
+                rest += " " + lines[i].strip()
+                i += 1
+            out[key] = scalar(rest)
         else:
             out[key], i = parse_child(lines, i + 1, indent)
     return out, i
@@ -120,20 +126,58 @@ def parse_document(text):
     return node if isinstance(node, dict) else {}
 
 
+HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
+OPEN_END = ("&&", "||", "|")
+
+
+def balanced(text):
+    try:
+        shlex.split(text)
+    except ValueError:
+        return False
+    return True
+
+
 def join_continuations(lines):
-    out, pending = [], ""
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#"):
+    out, pending, drop, heredoc = [], "", False, None
+    for raw in lines:
+        line = raw.strip()
+        if heredoc is not None:
+            heredoc = None if line == heredoc else heredoc
             continue
-        if line.endswith("\\"):
-            pending += line[:-1].rstrip() + " "
+        if not line or (line.startswith("#") and not pending):
             continue
-        out.append(pending + line)
+        text = (pending + " " + line).strip() if pending else line
         pending = ""
-    if pending:
-        out.append(pending.strip())
+        if text.endswith("\\"):
+            pending = text[:-1].rstrip()
+            continue
+        if any(text.endswith(" " + op) or text == op for op in OPEN_END):
+            pending = text
+            continue
+        if not balanced(text):
+            pending = text
+            drop = True
+            continue
+        m = HEREDOC.search(text)
+        if m:
+            heredoc = m.group(1)
+            drop = True
+        if not drop:
+            out.append(text)
+        drop = False
+    if pending and not drop:
+        out.append(pending)
     return out
+
+
+def resolve_dir(base, target):
+    if base is None or not target or target.startswith(("/", "~")) or "$" in target:
+        return None
+    joined = posixpath.normpath(posixpath.join(base, target))
+    if joined == "." or joined == "":
+        return ""
+    return None if joined.startswith("..") else joined
 
 
 def plausible(cmd):
@@ -179,14 +223,19 @@ def step_commands(step, base, rel):
     wd = str(step.get("working-directory") or base.get("working-directory") or "")
     if wd.startswith("/") or "${{" in wd:
         return []
-    wd = wd.removeprefix("./").rstrip("/")
+    cur = resolve_dir("", wd or ".")
     found = []
     for cmd in join_continuations(step["run"].splitlines()):
-        if not plausible(cmd):
+        bare = BARE_CD.match(cmd)
+        if bare:
+            cur = resolve_dir(cur, bare.group(1))
             continue
+        where, cmd = cur, cmd
         m = CD.match(cmd)
-        found.append((f"{wd}/{m.group(1)}".strip("/") if m and wd else (m.group(1) if m else wd),
-                      m.group(2) if m else cmd, f"ci:{rel}"))
+        if m:
+            where, cmd = resolve_dir(cur, m.group(1)), m.group(2)
+        if where is not None and plausible(cmd):
+            found.append((where, cmd, f"ci:{rel}"))
     return found
 
 

@@ -268,6 +268,36 @@ jobs:
 """
 
 
+def steps(run, extra=""):
+    return "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n" + extra + "    steps:\n      - run: |\n" + "".join(
+        "          " + line + "\n" for line in run.splitlines())
+
+
+class CiParsingTest(unittest.TestCase):
+    def cmds(self, text):
+        sys.path.insert(0, str(Path(CLI).parent))
+        from lng import ci
+        return [(d, c) for d, c, _ in ci.workflow_commands(text, "ci.yml")]
+
+    def test_cd_scopes_following_lines_until_cd_up(self):
+        got = self.cmds(steps("cd web\nnpm test\ncd ..\ncargo test\ncd ./x/ && make lint"))
+        self.assertEqual(got, [("web", "npm test"), ("", "cargo test"), ("x", "make lint")])
+
+    def test_cd_to_unknown_places_drops_commands(self):
+        self.assertEqual(self.cmds(steps("cd /abs && make test\ncd $DIR\nmake lint")), [])
+
+    def test_operators_quotes_and_heredocs(self):
+        run = ("cargo fmt --check &&\n  cargo clippy\n"
+               "python3 -c \"\nimport sys\nprint('tests passed')\n\"\n"
+               "cat <<EOF\npytest tests\nEOF\nmake test")
+        self.assertEqual(self.cmds(steps(run)), [("", "cargo fmt --check && cargo clippy"), ("", "make test")])
+
+    def test_working_directory_dot_and_multiline_scalars(self):
+        text = ("on: push\njobs:\n  t:\n    defaults:\n      run:\n        working-directory: .\n    steps:\n"
+                "      - run: cargo test\n          --all\n      - run: cargo fmt --check\n")
+        self.assertEqual(self.cmds(text), [("", "cargo test --all"), ("", "cargo fmt --check")])
+
+
 class RealWorldCiTest(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
@@ -337,6 +367,12 @@ class RealWorldCiTest(unittest.TestCase):
         self.assertIn(".github/**", adapter["lanes"]["hold"])
         self.assertIn("gateway/**/tests/**", adapter["tests"]["patterns"])
         self.assertEqual(lng("adapter", "check", self.write(adapter)).returncode, 0)
+
+    def test_subfolder_lane_masks_are_scoped_except_ci_dirs(self):
+        files = {"app/Cargo.toml": "[package]\n", "app/src/a.rs": "x\n"}
+        lanes = self.propose(files)["lanes"]
+        self.assertIn("app/.cargo/**", lanes["wide"])
+        self.assertIn(".github/**", lanes["hold"])
 
     def write(self, adapter):
         path = Path(self.t.name) / "p.json"

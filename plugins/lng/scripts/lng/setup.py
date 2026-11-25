@@ -167,8 +167,9 @@ def doc_commands(root):
             elif fenced and SECTION.search(section):
                 cmd = line.strip().removeprefix("$ ").strip()
                 m = ci.CD.match(cmd)
-                if cmd and not cmd.startswith("#"):
-                    found.append((m.group(1) if m else "", m.group(2) if m else cmd, f"docs:{name}"))
+                where = ci.resolve_dir("", m.group(1)) if m else ""
+                if cmd and not cmd.startswith("#") and where is not None:
+                    found.append((where, m.group(2) if m else cmd, f"docs:{name}"))
             elif not fenced and HEADING.match(line):
                 section = HEADING.match(line).group(1)
     return found
@@ -215,7 +216,7 @@ def scope_cmd(cmd, rel):
 
 
 def scope_mask(mask, rel):
-    return mask if not rel or mask.startswith(".") else f"{rel}/{mask}"
+    return mask if not rel or mask.startswith((".github", ".gitea")) else f"{rel}/{mask}"
 
 
 def scope_check(check, rel):
