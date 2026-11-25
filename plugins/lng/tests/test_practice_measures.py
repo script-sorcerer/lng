@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from fixture import CLI, Case, base_adapter, sh, unit
-from test_practice_gate import LEGACY, entry
+from test_practice_gate import LEGACY, OVERLAP, entry
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -160,6 +160,7 @@ class HeadValueTest(MeasureCase):
 
 class BuiltinTest(MeasureCase):
     measures = {}
+    extra_adapter = {"practice": {"off": OVERLAP}}
     layer = {"todo.md": entry(uid="project.todo", regex=r"\bTODO\b", severity="warn",
                               before="# TODO later\n", after="# done\n", problem="Untracked work."),
              "no-print.md": entry()}

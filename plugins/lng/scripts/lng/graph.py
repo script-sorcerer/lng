@@ -10,7 +10,7 @@ from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load
 
 KINDS = ("impl", "tests")
 LESSONS = "docs/agents/lng-lessons.md"
-PRACTICE_CAP = 12
+PRACTICE_CAP = 24
 AFTER_LINES = 40
 
 

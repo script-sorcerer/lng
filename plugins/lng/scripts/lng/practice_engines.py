@@ -39,7 +39,15 @@ def _pattern_rule(rule):
     flags = rule.get("flags", "")
     if not isinstance(flags, str) or set(flags) - set(FLAGS):
         return [f"rule.flags: letters from {''.join(FLAGS)}"]
-    return _regex("rule.regex", rule["regex"], pattern_flags(flags))
+    regex = rule["regex"]
+    if isinstance(regex, dict):
+        # Per-profile forms: {profile: regex}. The names are checked against the entry's languages by
+        # practice_format, which knows the profile table.
+        if not regex:
+            return ["rule.regex: a non-empty regex, or an object of profile name -> regex"]
+        return [e for name, value in sorted(regex.items())
+                for e in _regex(f"rule.regex.{name}", value, pattern_flags(flags))]
+    return _regex("rule.regex", regex, pattern_flags(flags))
 
 
 def _structural_rule(rule):
@@ -152,13 +160,34 @@ def _read_lines(root, rel):
     return split_lines((Path(root) / rel).read_bytes().decode("utf-8", errors="replace"))
 
 
+def pattern_regexes(rule, path, languages_of=None):
+    """The compiled regexes of a pattern rule for one file: the one regex, or with per-profile forms
+    ({profile: regex}) those of the profiles whose sources match the file (none for a file of no profile)."""
+    flags = pattern_flags(rule.get("flags", ""))
+    regex = rule["regex"]
+    if not isinstance(regex, dict):
+        return [re.compile(regex, flags)]
+    if languages_of is None:
+        from .practice_format import languages_of  # practice_format imports this module
+    return [re.compile(regex[name], flags) for name in sorted(languages_of(path)) if name in regex]
+
+
 def _pattern(entry, root, files, applies):
     rule = entry["rule"]
-    regex = re.compile(rule["regex"], pattern_flags(rule.get("flags", "")))
+    per_profile = isinstance(rule["regex"], dict)
+    if per_profile:
+        from .practice_format import languages_of, profiles
+        table = profiles()
+        regexes = None
+    else:
+        regexes = pattern_regexes(rule, None)
     findings = []
     for rel in files:
+        found = pattern_regexes(rule, rel, lambda p: languages_of(p, table)) if per_profile else regexes
+        if not found:
+            continue
         for n, line in enumerate(_read_lines(root, rel), 1):
-            if regex.search(line):
+            if any(rx.search(line) for rx in found):
                 findings.append({"file": rel, "line": n, "text": line})
     return {"status": "ok", "findings": findings}
 
@@ -314,7 +343,7 @@ def _structural(entry, root, files, applies):
     return {"status": "ok", "findings": findings}
 
 
-register("pattern", _pattern, 2)
+register("pattern", _pattern, 3)
 register("structural", _structural, 1)
 register("command", _command, 1)
 

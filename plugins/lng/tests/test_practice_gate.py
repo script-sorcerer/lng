@@ -6,7 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from fixture import Case, sh, unit
+from fixture import Case, base_adapter, sh, unit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -27,7 +27,18 @@ def entry(uid="project.no-print", regex=r"\bprint\(", severity="error", engine="
             "## Checklist\n\n- Checked?\n")
 
 
+def own(counts):
+    """The project entries' part of a verdict count: the base catalog's entries also see the fixture's code."""
+    return {k: v for k, v in counts.items() if not k.startswith("lng.") or k == "lng.suppression-without-reason"}
+
+
+# The base entries that also see the fixtures' prints and TODOs: off, so a test sees only its project entries.
+OVERLAP = [{"id": "lng.debug-output", "reason": "the fixtures print"},
+           {"id": "lng.todo-without-ticket", "reason": "the fixtures leave TODOs"}]
+
+
 class PracticeGateCase(Case):
+    adapter = dict(base_adapter(), practice={"off": OVERLAP})
     layer = {"no-print.md": entry(),
              "todo.md": entry(uid="project.todo", regex=r"\bTODO\b", severity="warn",
                               before="# TODO later\n", after="# done\n", problem="Untracked work.")}
@@ -70,15 +81,15 @@ class NewAgainstBaseTest(PracticeGateCase):
         self.assertIn("src/new.py:3: print('y')", text)
         self.assertIn("Prints leak into output.", text)
         self.assertIn("After:\n```py file=src/x.py\ndef f():\n    return 1\n```", text)
-        self.assertEqual(v["practice"]["new"], {"project.no-print": {"severity": "error", "count": 2}})
-        self.assertEqual(v["practice"]["base"], {"project.no-print": 1})
+        self.assertEqual(own(v["practice"]["new"]), {"project.no-print": {"severity": "error", "count": 2}})
+        self.assertEqual(own(v["practice"]["base"]), {"project.no-print": 1})
         self.assertNotIn("checks", v, "the practice step runs before the adapter's checks")
 
     def test_a_violation_already_at_the_base_is_not_red(self):
         self.f.commit(self.wt, "src/a.txt", "good\n")
         v = self.assertGreen()
-        self.assertEqual(v["practice"]["base"], {"project.no-print": 1})
-        self.assertEqual(v["practice"]["new"], {})
+        self.assertEqual(own(v["practice"]["base"]), {"project.no-print": 1})
+        self.assertEqual(own(v["practice"]["new"]), {})
 
     def test_moved_code_is_not_new(self):
         self.f.commit(self.wt, "src/legacy.py", "import os\n\n\n" + LEGACY.replace("    print", "        print"))
@@ -86,7 +97,7 @@ class NewAgainstBaseTest(PracticeGateCase):
         sh(self.wt, "git", "mv", "src/legacy.py", "src/renamed.py")
         sh(self.wt, "git", "commit", "-qm", "rename")
         v = self.assertGreen()
-        self.assertEqual(v["practice"]["base"], {"project.no-print": 1})
+        self.assertEqual(own(v["practice"]["base"]), {"project.no-print": 1})
 
     def test_a_second_identical_line_in_the_same_file_is_new(self):
         self.f.commit(self.wt, "src/legacy.py", LEGACY + "def older():\n    print('old')\n")
@@ -98,8 +109,8 @@ class NewAgainstBaseTest(PracticeGateCase):
     def test_fixed_base_findings_are_counted(self):
         self.f.commit(self.wt, "src/legacy.py", "def old():\n    return 0\n")
         v = self.assertGreen()
-        self.assertEqual(v["practice"]["fixed"], {"project.no-print": 1})
-        self.assertEqual(v["practice"]["base"], {})
+        self.assertEqual(own(v["practice"]["fixed"]), {"project.no-print": 1})
+        self.assertEqual(own(v["practice"]["base"]), {})
 
 
 class ExportIgnoreTest(PracticeGateCase):
@@ -108,7 +119,7 @@ class ExportIgnoreTest(PracticeGateCase):
     def test_the_base_is_a_checkout_so_export_ignore_paths_keep_their_baseline(self):
         self.f.commit(self.wt, "src/a.txt", "good\n")
         v = self.assertGreen()
-        self.assertEqual(v["practice"]["base"], {"project.no-print": 1})
+        self.assertEqual(own(v["practice"]["base"]), {"project.no-print": 1})
 
 
 class TestAuthorTest(PracticeGateCase):
@@ -125,7 +136,7 @@ class SuppressionTest(PracticeGateCase):
                                              "    print('x')\n")
         text, v = self.stop()
         self.assertNotIn("project.no-print", v["practice"]["new"])
-        self.assertEqual(v["practice"]["suppressed"], {"project.no-print": 1})
+        self.assertEqual(own(v["practice"]["suppressed"]), {"project.no-print": 1})
         # the step passes; a new reasoned suppression goes to the person: the verdict is hold, not red
         self.assertEqual(v["verdict"], "hold", text)
         self.assertIn("measure suppressions", v["reason"])
@@ -187,7 +198,7 @@ class SeverityAndCatalogTest(PracticeGateCase):
         self.f.commit(self.wt, "src/new.py", "x = 1\n")
         second = self.assertGreen()
         self.assertEqual(second["practice"]["base_cache"], "hit")
-        self.assertEqual(second["practice"]["base"], {"project.no-print": 1})
+        self.assertEqual(own(second["practice"]["base"]), {"project.no-print": 1})
 
     def test_recheck_runs_the_practice_step_again(self):
         self.f.commit(self.wt, "src/new.py", "print('x')\n")

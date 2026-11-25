@@ -219,7 +219,7 @@ class PracticeFindingsTest(Case):
         self.stop("c", "# TODO later\n")  # green, or red by the warn ratchet where measures exist
         rows = ledger.read(ledger.project_key(self.f.integ), self.f.home / "ledger.sqlite")
         self.assertEqual(sorted((r["unit"], r["kind"], r["entry_id"], r["count"]) for r in rows
-                                if r["unit"] != "c" or r["kind"] == "finding"),
+                                if r["entry_id"].startswith("project.") and (r["unit"] != "c" or r["kind"] == "finding")),
                          [("a", "finding", "project.no-print", 1), ("a", "red", "project.no-print", 1),
                           ("b", "finding", "project.no-print", 2), ("b", "red", "project.no-print", 1),
                           ("c", "finding", "project.todo", 1)])

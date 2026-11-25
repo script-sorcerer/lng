@@ -22,6 +22,9 @@ def load_pack(name):
     pack = {"name": name}
     for part in sorted(folder.glob("*.json")):
         pack[part.stem] = json.loads(part.read_text())
+    if isinstance(pack.get("tests"), dict):
+        # Test integrity takes its static rules from the practice catalog by this profile name.
+        pack["tests"]["profile"] = name
     return pack
 
 

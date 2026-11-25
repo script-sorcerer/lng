@@ -3,8 +3,64 @@ from pathlib import Path
 
 from . import integrity_python as py
 from . import packs
-from .common import matches
+from . import practice
+from . import practice_engines as engines
+from .common import load, matches
 from .integrity_run import diff_lines, show
+
+# The static line rules live in the practice catalog (spec 13.11): an entry with `integrity: {files, name}` is a
+# rule of the file class `files` (tests: the unit's test sources; code: its other changed files; harness: its
+# harness files and test sources), reported under `name`, with the regex of the adapter's tests.static profile.
+
+
+def catalog(run_dir=None, adapter=None):
+    """(entries, errors): the run's catalog copy over the base layer. An id is dropped only when it is in the
+    copy's off.json or the adapter's practice.off, so a copy planned before an entry existed still has it."""
+    base, errors = practice.load_layers()
+    if errors:
+        return [], errors
+    entries = {e["id"]: e for e in base}
+    off = {o.get("id") for o in practice.resolve([], adapter)[1] if isinstance(o, dict)}
+    copy = Path(run_dir) / "practice" if run_dir else None
+    if copy is not None and copy.is_dir():
+        run, errors = practice.load_run(run_dir)
+        if errors:
+            return [], errors
+        entries.update({e["id"]: e for e in run})
+        off |= {o.get("id") for o in load(copy / "off.json") or [] if isinstance(o, dict)}
+    return [e for uid, e in sorted(entries.items()) if uid not in off], []
+
+
+def owned(entry, adapter):
+    """True when test integrity owns the entry, so the whole-tree practice step leaves it out: an entry for the
+    code or harness class always (only the adapter's tests.patterns tell those from tests), a tests-class
+    entry when the adapter names a tests.static profile."""
+    spec = entry.get("integrity")
+    if not spec:
+        return False
+    return spec["files"] != "tests" or bool(((adapter or {}).get("tests") or {}).get("static"))
+
+
+def rules_for(pack, files, entries=None):
+    """[(name, compiled regex)] of the catalog's static rules of the file class `files` for the pack's profile."""
+    if entries is None:
+        entries, errors = catalog()
+        if errors:
+            raise ValueError("practice catalog: " + "; ".join(errors))
+    profile = pack.get("profile")
+    found = []
+    for e in entries:
+        spec, rule = e.get("integrity"), e.get("rule") or {}
+        if not spec or spec["files"] != files or e["engine"] != "pattern":
+            continue
+        regex = rule["regex"]
+        if isinstance(regex, dict):
+            regex = regex.get(profile)
+        elif e["languages"] != ["any"] and profile not in e["languages"]:
+            regex = None
+        if regex:
+            found.append((spec["name"], re.compile(regex, engines.pattern_flags(rule.get("flags", "")))))
+    return found
 
 
 def modules(paths, style):
@@ -46,8 +102,8 @@ def code_part(line, prefix):
     return line
 
 
-def line_rules(pack, under_test):
-    return [(r["id"], re.compile(r["pattern"])) for r in pack.get("rules", [])] + mock_rules(pack, under_test)
+def line_rules(pack, under_test, entries=None):
+    return rules_for(pack, "tests", entries) + mock_rules(pack, under_test)
 
 
 def deleted(diffs, pack):
@@ -105,12 +161,12 @@ def snapshots(changed, at_base, at_head, pack):
     return found
 
 
-def code_hits(root, base, head, code, pack):
+def code_hits(root, base, head, code, pack, entries=None):
     harness = [f for f in code if matches(f, pack.get("harness"))]
     plain = [f for f in code if f not in harness and matches(f, pack.get("sources") or ["**"])]
     found = []
-    for files, key in ((plain, "code_rules"), (harness, "harness_rules")):
-        rules = [(r["id"], re.compile(r["pattern"])) for r in pack.get(key, [])]
+    for files, key in ((plain, "code"), (harness, "harness")):
+        rules = rules_for(pack, key, entries)
         if not rules:
             continue
         for f, d in diff_lines(root, base, head, files).items():
@@ -120,19 +176,23 @@ def code_hits(root, base, head, code, pack):
     return found
 
 
-def hits(root, base, head, tests, changed, sets, under_test, pack, full):
+def hits(root, base, head, tests, changed, sets, under_test, pack, full, entries=None):
+    if entries is None:
+        entries, errors = catalog()
+        if errors:
+            raise ValueError("practice catalog: " + "; ".join(errors))
     sources = [f for f in tests if matches(f, pack.get("sources") or ["**"])]
     diffs = diff_lines(root, base, head, sources)
     code = [f for f in changed if (f not in tests or matches(f, pack.get("harness"))) and f in sets["head"]]
-    found = deleted(diffs, pack) + code_hits(root, base, head, code, pack)
-    patching = [(r["id"], re.compile(r["pattern"])) for r in pack.get("harness_rules", [])]
+    found = deleted(diffs, pack) + code_hits(root, base, head, code, pack, entries)
+    patching = rules_for(pack, "harness", entries)
     for f in sources:
         for n, text in diffs[f]["added"]:
             part = code_part(text, pack.get("comment"))
             found += [(rid, f, n, text.strip()) for rid, rx in patching if rx.search(part)]
     if not full:
         return found + snapshots(changed, sets["base"], sets["head"], pack)
-    rules = line_rules(pack, under_test)
+    rules = line_rules(pack, under_test, entries)
     for f in sources:
         for n, text in diffs[f]["added"]:
             part = code_part(text, pack.get("comment"))
