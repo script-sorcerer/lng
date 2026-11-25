@@ -9,6 +9,7 @@ from . import adapter as adapters
 from . import integrity, practice_gate, runners, services
 from . import practice_measures
 from . import integrity_blind as blind
+from . import practice_ledger
 from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, load, matches, msg, now, out,
                      save, trace)
 
@@ -312,6 +313,7 @@ def finish(ctx, base_v, cache=None):
              **({"transcript": ctx["transcript"]} if ctx.get("transcript") else {})}
         save(verdict_path(unit_dir, unit["id"]), v)
         return v
+    practice_ledger.record(ctx, v)
     v["agent_id"] = base_v.get("agent_id")
     if ctx.get("transcript"):
         v["transcript"] = ctx["transcript"]
