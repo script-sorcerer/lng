@@ -1,0 +1,106 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from fixture import Fixture, PLUGIN, unit
+from test_setup import detect, lng, make_repo
+
+sys.path.insert(0, str(PLUGIN / "scripts"))
+
+from lng.adapter import select_checks, validate  # noqa: E402
+
+FILES = {
+    "Game.uproject": json.dumps({"FileVersion": 3, "Modules": [{"Name": "Game"}]}),
+    "Source/Game/Game.cpp": "int x;\n",
+    "Source/Game/Game.Build.cs": "// build\n",
+    "Plugins/Fx/Source/Fx/Fx.cpp": "int y;\n",
+    "Config/DefaultEngine.ini": "[x]\n",
+    "Content/Characters/hero.uasset": "bin\n",
+    "Content/Maps/start.umap": "bin\n",
+    "Content/Maps/readme.txt": "text\n",
+}
+
+
+class UnrealPackTest(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = make_repo(self.t.name, FILES)
+        self.adapter = detect(self.root)
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def test_detect_proposes_build_automation_and_playtest(self):
+        checks = self.adapter["checks"]
+        self.assertEqual(sorted(checks), ["automation", "editor-build", "package", "playtest"])
+        build, auto, play = checks["editor-build"], checks["automation"], checks["playtest"]
+        self.assertIn("Build.sh", build["cmd"])
+        self.assertIn("GameEditor", build["cmd"])
+        self.assertIn("Game.uproject", build["cmd"])
+        self.assertIn("UnrealEditor-Cmd", auto["cmd"])
+        self.assertIn("Automation RunTests", auto["cmd"])
+        for flag in ("-unattended", "-nullrhi"):
+            self.assertIn(flag, auto["cmd"])
+        self.assertTrue(auto["suite"])
+        self.assertIn("RunUAT.sh", checks["package"]["cmd"])
+        self.assertIn("BuildCookRun", checks["package"]["cmd"])
+        for check in (build, auto):
+            self.assertEqual(check["when"], ["Source/**", "*.uproject", "Plugins/**/Source/**"])
+            self.assertTrue(check["env"]["UE_ROOT"].startswith("<"))
+            self.assertTrue(check["heavy"])
+        self.assertEqual(play["runner"], "manual")
+        self.assertTrue(play["ask"])
+        self.assertEqual(self.adapter["lanes"]["exclusive"], ["Content/**/*.uasset", "Content/**/*.umap"])
+        self.assertEqual(validate(self.adapter), [])
+        self.assertTrue(all(c["source"] == "marker:Game.uproject" for c in checks.values()))
+
+    def names(self, files):
+        return sorted(c["name"] for c in select_checks(self.adapter, files))
+
+    def test_source_edit_selects_build_and_automation(self):
+        self.assertEqual(self.names(["Source/Game/Game.cpp"]), ["automation", "editor-build"])
+        self.assertEqual(self.names(["Plugins/Fx/Source/Fx/Fx.cpp"]), ["automation", "editor-build"])
+        self.assertEqual(self.names(["Game.uproject"]), ["automation", "editor-build", "package"])
+
+    def test_asset_edit_selects_only_the_playtest(self):
+        self.assertEqual(self.names(["Content/Maps/start.umap"]), ["playtest"])
+        self.assertEqual(self.names(["Content/Characters/hero.uasset"]), [])
+        self.assertEqual(self.names(["README.md"]), [])
+
+    def test_calibrate_does_not_run_unfilled_engine_checks(self):
+        path = Path(self.t.name) / "in.json"
+        path.write_text(json.dumps(self.adapter))
+        out = Path(self.t.name) / "out.json"
+        r = lng("setup", "calibrate", "--root", str(self.root), "--adapter", str(path), "--out", str(out))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        final = json.loads(out.read_text())
+        self.assertEqual(list(final["checks"]), ["playtest"])
+        for name in ("editor-build", "automation", "package"):
+            self.assertEqual(final["excluded"][name]["kind"], "env")
+
+
+class UnrealExclusiveTest(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        src = Path(self.t.name) / "src"
+        src.mkdir()
+        self.f = Fixture(self.t.name, detect(make_repo(src, FILES)))
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def test_two_units_on_assets_are_serialized(self):
+        a = unit("a", ["Content/Characters/**"])
+        b = unit("b", ["Content/Maps/**"])
+        c = unit("c", ["Source/**"])
+        r = self.f.plan([a, b, c])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("serialized: a and b", r.stdout)
+        self.assertEqual([d["unit"] for d in self.f.dispatch()["dispatch"]], ["a", "c"])
+        self.assertEqual(self.f.dispatch()["exclusive_wait"], ["b"])
+
+
+if __name__ == "__main__":
+    unittest.main()

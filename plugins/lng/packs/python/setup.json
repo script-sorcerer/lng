@@ -1,0 +1,28 @@
+{
+  "stack": "python",
+  "detect": {"markers": ["pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg"]},
+  "when": ["**/*.py", "pyproject.toml", "uv.lock"],
+  "prefixes": {"uv.lock": "uv run ", "poetry.lock": "poetry run "},
+  "checks": {
+    "test": {"cmd": "{prefix}pytest -q", "timeout": 1800, "suite": true,
+             "detect": [{"file": "pytest.ini"}, {"file": "tox.ini", "contains": "pytest"},
+                        {"file": "pyproject.toml", "contains": "pytest"}, {"file": "tests"}]},
+    "lint": {"cmd": "{prefix}ruff check .", "timeout": 600,
+             "detect": [{"file": "ruff.toml"}, {"file": ".ruff.toml"}, {"file": "pyproject.toml", "contains": "[tool.ruff"}]},
+    "typecheck": {"cmd": "{prefix}mypy .", "timeout": 900,
+                  "detect": [{"file": "mypy.ini"}, {"file": "pyproject.toml", "contains": "[tool.mypy"}]}
+  },
+  "bootstrap": [
+    {"if": "uv.lock", "when": ["uv.lock", "pyproject.toml"], "cmd": "uv sync --frozen", "creates": ".venv"}
+  ],
+  "lanes": {
+    "hold": [".github/**", ".gitea/**", "**/migrations/**", "**/alembic/versions/**", "deploy/**"],
+    "wide": ["uv.lock", "poetry.lock", "pyproject.toml", "requirements*.txt", "setup.py", "setup.cfg"]
+  },
+  "tests": {
+    "patterns": ["**/tests/**", "**/test_*.py", "**/*_test.py", "**/conftest.py"],
+    "run": "{prefix}pytest -q {files} --junitxml={report}",
+    "report": "junit",
+    "static": "python"
+  }
+}
