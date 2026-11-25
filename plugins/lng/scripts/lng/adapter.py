@@ -92,8 +92,10 @@ def validate(a):
     for i, b in enumerate(boot):
         if "when" in b and not _strings(b["when"]):
             errors.append(f"bootstrap[{i}].when: a list of path masks")
+        if "creates" not in b and "when" not in b:
+            errors.append(f"bootstrap[{i}]: needs creates or when")
         c = b.get("creates")
-        if "creates" in b and (not isinstance(c, str) or not c or c.startswith("/") or ".." in c.split("/")):
+        if "creates" in b and (not isinstance(c, str) or not c or c.startswith("/") or c == "." or ".." in c.split("/")):
             errors.append(f"bootstrap[{i}].creates: a path inside the worktree")
     lanes = a.get("lanes") or {}
     for key in ("hold", "wide", "exclusive"):

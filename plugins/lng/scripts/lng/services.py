@@ -61,14 +61,13 @@ def wait_healthy(spec, cwd):
 
 def start(name, spec, cwd):
     k = key(name, spec)
-    wait = spec.get("timeout", UP_TIMEOUT) + spec.get("health_timeout", HEALTH_TIMEOUT) + PROBE_TIMEOUT
+    wait = spec.get("timeout", UP_TIMEOUT) + spec.get("health_timeout", HEALTH_TIMEOUT) + 2 * PROBE_TIMEOUT
     handle = lock(k, wait)
     if handle is None:
         return f"service {name}: the start lock was busy for more than {wait} s"
     try:
         if healthy(spec, cwd):
             return None
-        state_path(k).unlink(missing_ok=True)
         rc, text = shell(spec["up"], cwd, timeout=spec.get("timeout", UP_TIMEOUT))
         if rc != 0:
             return f"service {name}: up failed (exit {rc})\n{common.tail(text)}"
@@ -120,8 +119,19 @@ def bootstrap(ctx):
     return None
 
 
+def read(path):
+    try:
+        data = common.load(path)
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(data, dict) and all(isinstance(data.get(f), str) for f in ("name", "health", "cwd", "started_at"))
+    return data if ok else None
+
+
 def started():
-    return [(p, common.load(p)) for p in sorted(state_dir().glob("*.json"))] if state_dir().exists() else []
+    paths = sorted(state_dir().glob("*.json")) if state_dir().exists() else []
+    rows = [(p, read(p)) for p in paths]
+    return [(p, s) for p, s in rows if s]
 
 
 def cwd_of(state):
@@ -130,10 +140,13 @@ def cwd_of(state):
 
 def stop_one(path, state):
     k = path.stem
-    handle = lock(k, state.get("timeout", UP_TIMEOUT) + PROBE_TIMEOUT)
+    handle = lock(k, state.get("timeout", UP_TIMEOUT) + HEALTH_TIMEOUT + 2 * PROBE_TIMEOUT)
     if handle is None:
         return f"{state['name']}: the lock is busy"
     try:
+        state = read(path)
+        if state is None:
+            return None
         if not state.get("down"):
             return f"{state['name']}: no down command; lng cannot stop it"
         rc, text = shell(state["down"], cwd_of(state), timeout=state.get("timeout", UP_TIMEOUT))

@@ -125,6 +125,12 @@ class StopTest(Base):
         self.assertEqual(self.run_cli("stop"), 1)
         self.assertTrue((Path(self.tmp) / "marker").exists())
 
+    def test_malformed_record_is_skipped(self):
+        services.state_dir().mkdir(parents=True)
+        (services.state_dir() / "bad.json").write_text("{nope")
+        self.assertEqual(self.run_cli("status"), 0)
+        self.assertEqual(self.run_cli("stop"), 0)
+
     def test_status_lists_started(self):
         svc = spec(self.tmp)
         services.ensure(self.ctx(svc), {"services": ["s"]})
@@ -210,6 +216,8 @@ class ValidateTest(unittest.TestCase):
         for boot, text in (([{"cmd": "c", "when": "a"}], "bootstrap[0].when"),
                            ([{"cmd": "c", "creates": "/abs"}], "bootstrap[0].creates"),
                            ([{"cmd": "c", "creates": "../x"}], "bootstrap[0].creates"),
+                           ([{"cmd": "c"}], "bootstrap[0]: needs creates or when"),
+                           ([{"cmd": "c", "creates": "."}], "bootstrap[0].creates"),
                            ([{"cmd": "c", "creates": 1}], "bootstrap[0].creates")):
             with self.subTest(boot=boot):
                 self.assertIn(text, self.errors(boot=boot))
