@@ -17,7 +17,7 @@ CI_DIRS = (".github/workflows", ".gitea/workflows")
 BLOCK_MARKERS = ("|", "|-", "|+", ">", ">-", ">+")
 CHECK_WORDS = re.compile(r"\b(test|tests|lint|clippy|fmt|build|check|typecheck|tsc|pytest|ruff|mypy|vitest|jest|eslint)\b")
 NOISE = re.compile(r"^(sudo|apt|apt-get|brew|pip|pip3|curl|wget|echo|cd|rustup|mkdir|export|git|docker|source|set)\b"
-                   r"|^(npm|pnpm|yarn)\s+(ci|install|i|publish)\b|^uv\s+(sync|pip)\b|(?<![-\w])(publish|deploy|release|push)\b")
+                   r"|^(npm|pnpm|yarn)\s+(ci|install|i|add|publish)\b|^uv\s+(sync|pip|tool)\b|^(pipx|cargo\s+install)\b|\b(pip3?|pipx)\s+install\b|(?<![-\w])(publish|deploy|release|push)\b")
 SUITE_WORDS = re.compile(r"\b(test|tests|pytest|jest|vitest)\b")
 PLACEHOLDER = re.compile(r"^<.*>$")
 HEADING = re.compile(r"^#+\s*(.*)$")
@@ -155,14 +155,23 @@ def run_lines(text):
         key_indent = len(m.group(1)) + (2 if m.group(2) else 0)
         value = m.group(3)
         if value in BLOCK_MARKERS:
+            folded = value.startswith(">")
             block = []
             while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > key_indent):
                 block.append(lines[i].strip())
                 i += 1
-            found += join_continuations(block)
+            lines_ = join_continuations(block)
+            found += [" ".join(lines_)] if folded and lines_ else lines_
         elif value and not value.startswith("#"):
-            found.append(value.strip("'\""))
+            found.append(clean_value(value))
     return found
+
+
+def clean_value(value):
+    value = re.sub(r"\s+#.*$", "", value).strip()
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
 
 
 def join_continuations(lines):
@@ -234,6 +243,7 @@ def propose(root):
     tests = {}
     templates = {}
     default_when = []
+    fallback_when = ["**"]
     for pack in stack_packs():
         marker = marker_hit(root, pack.get("detect", {}).get("markers", []))
         if not marker:
@@ -248,7 +258,7 @@ def propose(root):
         add_tests(tests, fill(pack.get("tests", {}), names))
     for cmd, source in ci_commands(root) + doc_commands(root):
         if is_check_command(cmd) and cmd not in [c.get("cmd") for c in checks.values()]:
-            claim(checks, templates, cmd, source, default_when)
+            claim(checks, templates, cmd, source, default_when or fallback_when)
     for _, (name, check) in templates.items():
         checks[unique(name, "stack", checks)] = check
     adapter = {"version": 1, "language": "en", "always": [], "checks": checks}
@@ -332,7 +342,15 @@ def runs_here(check):
     return check.get("runner", "local") == "local" and "cmd" in check
 
 
-def calibrate_checks(root, checks, skip, heavy_secs):
+def bootstrap_worktree(entries, wt):
+    for entry in entries:
+        rc, text = shell(entry["cmd"], wt, None, 1800)
+        if rc != 0:
+            return f"bootstrap failed ({entry['cmd']}, exit {rc}): {tail_line(text)}"
+    return None
+
+
+def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=()):
     base = Path(tempfile.mkdtemp(prefix="lng-calibrate-"))
     wt = base / "wt"
     r = git(root, "worktree", "add", "--detach", str(wt), "HEAD")
@@ -341,6 +359,9 @@ def calibrate_checks(root, checks, skip, heavy_secs):
         die(f"cannot make a throwaway worktree at HEAD: {r.stderr.strip()}")
     results, hint = {}, runner_hint(root)
     try:
+        failed = bootstrap_worktree(bootstrap, wt)
+        if failed:
+            print(failed)
         for name, check in checks.items():
             if name in skip:
                 results[name] = {"kind": "skipped", "reason": "skipped by request"}
@@ -397,6 +418,11 @@ def read_adapter(path):
     return data
 
 
+def boot_entries(adapter):
+    boot = adapter.get("bootstrap", [])
+    return [boot] if isinstance(boot, dict) else boot
+
+
 def cmd_detect(a):
     adapter = propose(a.root)
     errors = validate(adapter)
@@ -411,7 +437,8 @@ def cmd_detect(a):
 def cmd_calibrate(a):
     root = Path(a.root).resolve()
     adapter = read_adapter(a.adapter)
-    results = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs)
+    results = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs,
+                                boot_entries(adapter) if a.bootstrap else ())
     final = finalize(adapter, results)
     print("\n".join(report(results, final)))
     errors = validate(final)
@@ -441,5 +468,6 @@ def register(sub):
     c.add_argument("--out")
     c.add_argument("--heavy-secs", type=float, default=60.0)
     c.add_argument("--skip", action="append")
+    c.add_argument("--bootstrap", action="store_true", help="run the adapter's bootstrap commands in the throwaway worktree first (may touch the network)")
     c.add_argument("--write", action="store_true", help=f"write {DEFAULT_PATH} in the root")
     c.set_defaults(func=cmd_calibrate)

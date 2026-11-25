@@ -32,12 +32,14 @@ Calibration runs every check twice, in a throwaway worktree at HEAD (never in th
 - starts services (`docker compose up`, databases);
 - touches the network (installs, downloads, deploys, remote calls).
 
+The proposal's `bootstrap` commands (`npm ci`, `uv sync`) fetch dependencies from the network. Without `--bootstrap` checks run on a bare worktree and may fail only for missing dependencies; ask the person, and pass `--bootstrap` when they agree.
+
 Pass the ones the person declines with `--skip <name>`. Uncommitted work is not in HEAD: if the checkout is dirty, say so, since checks run on what is committed.
 
 ## 4. Calibrate
 
 ```
-lng setup calibrate --root <root> --adapter <scratch>/proposal.json --out <scratch>/final.json [--heavy-secs 60] [--skip NAME]...
+lng setup calibrate --root <root> --adapter <scratch>/proposal.json --out <scratch>/final.json [--heavy-secs 60] [--skip NAME]... [--bootstrap]
 ```
 
 The report says per check: `ok` (with `heavy` when slower than the threshold), `excluded (fails)` on a clean HEAD with the reason, `excluded (flaky)` when the two runs differ, `excluded (requires)` when the command is not installed here (with a proposed other runner), `excluded (env)` when an `env` placeholder is not filled. Excluded checks are listed under `excluded` in the final adapter and are not gates.
