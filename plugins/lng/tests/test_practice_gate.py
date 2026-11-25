@@ -126,8 +126,9 @@ class SuppressionTest(PracticeGateCase):
         text, v = self.stop()
         self.assertNotIn("project.no-print", v["practice"]["new"])
         self.assertEqual(v["practice"]["suppressed"], {"project.no-print": 1})
-        # the step passes; the built-in suppressions measure (ticket 20) holds the count
-        self.assertEqual(v["verdict"], "red", text)
+        # the step passes; a new reasoned suppression goes to the person: the verdict is hold, not red
+        self.assertEqual(v["verdict"], "hold", text)
+        self.assertIn("measure suppressions", v["reason"])
         self.assertEqual((v["measures"]["suppressions"]["base"], v["measures"]["suppressions"]["head"],
                           v["measures"]["suppressions"]["status"]), (0, 1, "worse"))
 

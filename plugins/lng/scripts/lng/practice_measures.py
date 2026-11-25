@@ -253,7 +253,11 @@ def check(ctx):
     if not rows:
         return None
     ctx["verdict"]["measures"] = rows
-    return problem_of(rows, adapter, lang)
+    held = rows.get(SUPPRESSIONS)
+    if held and held["status"] == "worse":
+        # a reasoned new suppression is a decision for the person, not a defect: the gate turns green into hold
+        ctx["practice_hold"] = held["reason"]
+    return problem_of({n: r for n, r in rows.items() if n != SUPPRESSIONS}, adapter, lang)
 
 
 def final(root, base, head, adapter, run_dir, run):

@@ -165,6 +165,8 @@ def evaluate(ctx, cache=None):
     if problem and problem.get("verdict") != "hold":
         return red(problem)
     v["verdict"] = integrity.decide(ctx, v)
+    if v["verdict"] == "green" and ctx.get("practice_hold"):
+        v.update(verdict="hold", why=ctx["practice_hold"])
     if problem:
         if v["verdict"] != "tests-review":
             return red(problem)

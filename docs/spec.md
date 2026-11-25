@@ -369,7 +369,7 @@ This replaces the choice between "added lines only" (misses regressions outside 
 
 A finding is suppressed only by `lng-allow: <id> <reason>` on the same line or the line before. The id must be a known entry, and the reason must not be empty. A suppression that breaks this is itself a finding of `lng.suppression-without-reason`.
 
-The same base entry also catches foreign suppressions without a reason text, in every profile's comment forms: `noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `#[allow(...)]`, `NOLINT`, `//nolint`, `@SuppressWarnings`, `#pragma warning disable`. Like any finding, only new ones are red. The number of suppressions is also a built-in measure (13.8).
+The same base entry also catches foreign suppressions without a reason text, in every profile's comment forms: `noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `#[allow(...)]`, `NOLINT`, `//nolint`, `@SuppressWarnings`, `#pragma warning disable`. Like any finding, only new ones are red. The number of suppressions is also a built-in measure (13.8): a unit that adds a reasoned `lng-allow` is not red but `hold`, so the person decides on every new suppression.
 
 ### 13.7 Layers and no weakening
 

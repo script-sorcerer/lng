@@ -177,7 +177,7 @@ class BuiltinTest(MeasureCase):
         self.f.commit(self.wt, "src/new.py", "def g():\n    # lng-allow: project.no-print the CLI prints\n"
                                              "    print('x')\n")
         text, v = self.stop()
-        self.assertEqual(v["verdict"], "red")
+        self.assertEqual(v["verdict"], "hold", text)
         self.assertEqual({k: v["measures"]["suppressions"][k] for k in ("base", "head", "status")},
                          {"base": 0, "head": 1, "status": "worse"})
         self.assertEqual(v["practice"]["suppressed"], {"project.no-print": 1})
