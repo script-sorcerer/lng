@@ -14,7 +14,7 @@ A dict built by `gate.cmd_gate` and filled during `gate.evaluate`:
 
 | Key | Value |
 |---|---|
-| `unit` | the contract (`units/<id>.json`): `run, id, title, goal, done, scope, checks, risk, tests, kind, base, planned_lane, inputs, forbidden_roots`, optional `interface, blind, tests_from` |
+| `unit` | the contract (`units/<id>.json`): `run, id, title, goal, done, scope, checks, risk, tests, kind, base, planned_lane, inputs, forbidden_roots, practice`, optional `interface, blind, tests_from` |
 | `adapter` | the adapter snapshot of the run (`runs/<run>/adapter.json`, read-only) |
 | `lang` | `en` or `ru`, from the adapter |
 | `attempt` | 1-based attempt number |
@@ -177,6 +177,19 @@ The anti-pattern catalog of spec section 13. `adapter.py` and `graph.py` import 
 - Engines (`practice_engines.py`): `register(engine, fn, version)` adds a scanner `fn(entry, root, files, applies)` → `{"status": "ok"|"skipped", "reason"?, "findings": [{file, line, text}]}`. The caller passes the files (the examples for verify, the tracked files for the gate). `scan(entry, root, files, applies)` dispatches; an engine without a scanner is `skipped`, never a pass. Only `pattern` is registered: a line regex in-process over the files that `applies`. Ticket 16 registers `structural` and `command` and adds the file skipping rules (binary, over 1 MiB, symlinks).
 - Verify: `practice.verify(entries, require=())` → `(results, ok)` with each result `{id, status: pass|fail|skipped|review, reason?}`. Each side runs in its own scratch dir with the examples at their `file=` paths: `Before` needs a finding, `After` none, and an example outside the entry's own `paths`, `exclude` or `languages` fails with that reason. `review` entries are not verified. Pass and fail are cached in `$LNG_HOME/practice/verify/<sha256>.json`, keyed by the engine, its `version`, the entry text and the profile table; `skipped` is never cached. `practice.verified(entry)` answers from that cache for the gate.
 - CLI: `lng practice show <id>`, `lng practice for <paths...> [--json]` (practice.off applied; severity `error`, `warn`, `review`, then id), `lng practice verify` (both layers; exit 1 on a fail or a required skipped engine). Each takes `--root` (default `.`) for the project layer and the adapter at `<root>/.claude/lng.json`.
+
+### Index and retrieval — `practice_index.py`
+
+Ticket 18. The derived index of spec 13.9; the markdown files stay the only source of truth.
+
+- Path: `$LNG_HOME/practice/<digest>.sqlite`. `practice_index.digest(entries)` is sha256 over `SCHEMA_VERSION` and the sorted `(source, hash)` pairs of both layers (before `practice.off`). A changed, added or removed entry gives a new digest and so a new file; old files are left in place (several projects share `$LNG_HOME`).
+- Schema: `meta(schema_version, digest)`; `entries(id, title, severity, engine, layer, source, hash, fields, problem, checklist, before, after)`, with `fields` the frontmatter as JSON and `before`/`after` the example lists as JSON; `entries_fts` FTS5 over `title, problem, checklist, examples` (Before and After texts), `tokenize = 'unicode61 remove_diacritics 2'`, `id` unindexed.
+- `open_index(entries, force=False)` → `(connection, None)` or `(None, reason)`. It opens the file read-only and checks the `meta` row; when the file is missing, stale, corrupt or `force` is set, `_build` writes a temp file in the same dir and renames it over the path. The reason is set when FTS5 is unusable (`LNG_NO_FTS=1`, no `sqlite3` module, `CREATE VIRTUAL TABLE ... fts5` fails) or the file cannot be written or opened; callers then scan the loaded entries and `notice` prints one line on stderr (stdout stays parseable with `--json`).
+- `catalog(entries)` returns the entries as the index stores them (fields, layer, source, hash), or `entries` in the scan. `lng practice for` filters that list with `practice.entries_for`, so the index and the scan give the same result by construction.
+- Search: `terms(query)` takes the unicode61-like tokens (`[^\W_]+`, lowercased, Latin diacritics removed; Cyrillic `ё`/`й` are kept, as unicode61 does). Each term is a prefix and an entry must hold all of them: FTS5 `"t1"* AND "t2"*`, ordered by `bm25`, then id. The scan (`search_scan`) matches the same set and ranks by the total count of matched tokens, descending, then id. No raw text reaches `MATCH`; an empty query finds nothing.
+- CLI: `lng practice search <words...> [--json]` (practice.off applied, as in `for`), `lng practice index` (forced rebuild; prints the path and the count; exit 1 with the notice when there is no FTS5). Both take `--root`. `practice.register` calls `practice_index.register(ps)`; `practice_index` imports `practice` only inside its commands.
+- Contract: `graph.contract` (used by `lng next` and `lng retry`, so a retry keeps the same key and its attempt count) adds `practice: {entries: [{id, title, severity, after}], more: [ids]}`: `practice.entries_for(practice.load_run(run_dir), unit.scope)`, the first `PRACTICE_CAP` (12) with the first `After` example cut to `AFTER_LINES` (40) lines plus a `... (N more lines)` line, the rest as ids in the same order. An invalid run copy stops the command. `agents/worker.md` step 4 tells the worker to read it; the dispatch prompt is unchanged.
+- Final: `lng final` adds `checklists: [{id, severity, title, checklist}]` to `final.json` for every run entry that applies to a changed file still present at the head (`changed_files(start, head)`), one per id, sorted by id, and prints them after the `final:` line, green or red.
 
 ## Tests
 

@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 from . import practice_engines as engines
+from . import practice_index
 from .common import load
 from .practice_format import (SEVERITY, applies, discover, languages_of, load_layer, parse_entry,  # noqa: F401
                               profiles)
@@ -159,7 +160,7 @@ def cmd_show(a):
 
 def cmd_for(a):
     entries, adapter = _context(a)
-    hits = entries_for(resolve(entries, adapter)[0], a.paths)
+    hits = entries_for(resolve(practice_index.catalog(entries), adapter)[0], a.paths)
     if a.json:
         print(json.dumps([{k: e[k] for k in ("id", "title", "severity", "engine", "layer")} for e in hits],
                          ensure_ascii=False, indent=2))
@@ -191,5 +192,6 @@ def register(sub):
     s.set_defaults(func=cmd_for)
     s = ps.add_parser("verify", help="Before must give a finding and After none, for every mechanical entry")
     s.set_defaults(func=cmd_verify)
+    practice_index.register(ps)
     for s in ps.choices.values():
         s.add_argument("--root", default=".", help="the project root holding .claude/lng/practice")
