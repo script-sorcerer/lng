@@ -36,8 +36,8 @@ def stack_packs():
     return found
 
 
-def words_re(words):
-    return re.compile(r"(?<![A-Za-z0-9])(" + "|".join(re.escape(w) for w in words) + r")(?![A-Za-z0-9])")
+def words_re(words, edge=(r"(?<![A-Za-z0-9])", r"(?![A-Za-z0-9])")):
+    return re.compile(edge[0] + "(" + "|".join(re.escape(w) for w in words) + ")" + edge[1])
 
 
 def forms():
@@ -50,7 +50,7 @@ def forms():
         for pack in stack_packs():
             for key, values in (pack.get("command_forms") or {}).items():
                 merge_lists(got.setdefault(key, []), values)
-        _FORMS = {"checks": words_re(got["check_words"]), "suites": words_re(got["suite_words"]),
+        _FORMS = {"checks": words_re(got["check_words"]), "suites": words_re(got["suite_words"], (r"\b", r"\b")),
                   "noise": re.compile("|".join(got["noise"])), "skip_dirs": set(got["skip_dirs"]),
                   "interpreters": set(got["interpreters"]), "wrappers": [w.split() for w in got["wrappers"]],
                   "script_runners": tuple(got["script_runners"])}

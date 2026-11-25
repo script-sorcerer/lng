@@ -1,10 +1,17 @@
 import ast
 import re
 
-ASSERT_CALL = re.compile(r"^(assert|fail$|raises$|expect)")
-SAME = ("assertEqual", "assertEquals", "assertIs", "assertListEqual", "assertDictEqual", "assertTupleEqual",
-        "assertSetEqual", "assertCountEqual", "assertMultiLineEqual", "assertSequenceEqual", "assertAlmostEqual",
-        "assertGreaterEqual", "assertLessEqual")
+NEVER = re.compile(r"(?!)")
+
+
+class Forms:
+    """The test framework's assertion calls, from the profile's tests.json: assert_calls (a regex on the called
+    name) and same_value_asserts (calls that compare their first two arguments)."""
+
+    def __init__(self, pack):
+        pack = pack or {}
+        self.call = re.compile(pack["assert_calls"]) if pack.get("assert_calls") else NEVER
+        self.same = tuple(pack.get("same_value_asserts", ()))
 
 
 def parse(text):
@@ -38,22 +45,22 @@ def body_nodes(node):
         yield from ast.walk(stmt)
 
 
-def asserts(node, helpers):
+def asserts(node, helpers, forms):
     for sub in body_nodes(node):
         if isinstance(sub, ast.Assert):
             return True
         if isinstance(sub, ast.Call):
             name = call_name(sub)
-            if ASSERT_CALL.match(name) or name in helpers:
+            if forms.call.match(name) or name in helpers:
                 return True
     return False
 
 
-def helpers(tree):
+def helpers(tree, forms):
     found = set()
     others = [(q.rsplit(".", 1)[-1], n) for q, n in functions(tree) if not n.name.startswith("test")]
     while True:
-        more = {name for name, n in others if name not in found and asserts(n, found)}
+        more = {name for name, n in others if name not in found and asserts(n, found, forms)}
         if not more:
             return found
         found |= more
@@ -75,7 +82,7 @@ def own_assert(call):
         and f.value.id in ("self", "cls"))
 
 
-def trivial(sub):
+def trivial(sub, forms):
     if isinstance(sub, ast.Assert):
         t = sub.test
         if inert([t]):
@@ -87,12 +94,12 @@ def trivial(sub):
     args = list(sub.args) + [k.value for k in sub.keywords if k.arg in (None, "first", "second", "expr", "obj")]
     if args and inert(args):
         return True
-    return call_name(sub) in SAME and len(sub.args) >= 2 and ast.dump(sub.args[0]) == ast.dump(sub.args[1])
+    return call_name(sub) in forms.same and len(sub.args) >= 2 and ast.dump(sub.args[0]) == ast.dump(sub.args[1])
 
 
-def count_asserts(node):
+def count_asserts(node, forms):
     return sum(1 for sub in body_nodes(node)
-               if isinstance(sub, ast.Assert) or (isinstance(sub, ast.Call) and ASSERT_CALL.match(call_name(sub))))
+               if isinstance(sub, ast.Assert) or (isinstance(sub, ast.Call) and forms.call.match(call_name(sub))))
 
 
 def changed_functions(head_tree, base_tree):
@@ -100,23 +107,24 @@ def changed_functions(head_tree, base_tree):
     return [(q, n) for q, n in functions(head_tree) if old.get(q) != ast.dump(n)]
 
 
-def test_hits(head_text, base_text):
+def test_hits(head_text, base_text, pack):
     tree = parse(head_text)
     if tree is None:
         return []
-    known = helpers(tree)
+    forms = Forms(pack)
+    known = helpers(tree, forms)
     hits = []
     base_tree = parse(base_text)
-    before = {q: count_asserts(n) for q, n in functions(base_tree)} if base_tree else {}
+    before = {q: count_asserts(n, forms) for q, n in functions(base_tree)} if base_tree else {}
     for q, node in changed_functions(tree, base_tree):
         if not node.name.startswith("test"):
             continue
-        if count_asserts(node) < before.get(q, 0):
+        if count_asserts(node, forms) < before.get(q, 0):
             hits.append(("weakened-test", node.lineno))
         for sub in body_nodes(node):
-            if trivial(sub):
+            if trivial(sub, forms):
                 hits.append(("trivial-assertion", sub.lineno))
-        if not asserts(node, known):
+        if not asserts(node, known, forms):
             hits.append(("no-assertion", node.lineno))
     return hits
 

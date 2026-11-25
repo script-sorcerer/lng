@@ -83,7 +83,7 @@ def assertions(root, base, head, files, diffs, pack):
         if packs.parses(pack):
             lines = text.splitlines()
             found += [(rule, f, n, lines[n - 1].strip() if n <= len(lines) else "")
-                      for rule, n in py.test_hits(text, show(root, base, f))]
+                      for rule, n in py.test_hits(text, show(root, base, f), pack)]
         else:
             found += generic_assertions(f, text, diffs[f]["added"], pack) + weakened(f, diffs[f], pack)
     return found

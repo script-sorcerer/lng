@@ -447,7 +447,7 @@ class ParserTest(unittest.TestCase):
 
 class StaticRulesTest(unittest.TestCase):
     def hits(self, text, base=None):
-        return py.test_hits(text, base)
+        return py.test_hits(text, base, PYTHON)
 
     def test_python_assertions(self):
         text = ("import unittest\n\n\nclass T(unittest.TestCase):\n"
