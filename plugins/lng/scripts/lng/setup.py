@@ -7,22 +7,22 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import packs
+from . import ci, packs
 from .adapter import DEFAULT_PATH, dumps, validate
 from .common import die, git, save
 from .runners import shell
 
 DOC_FILES = ("AGENTS.md", "README.md")
 CI_DIRS = (".github/workflows", ".gitea/workflows")
-BLOCK_MARKERS = ("|", "|-", "|+", ">", ">-", ">+")
-CHECK_WORDS = re.compile(r"\b(test|tests|lint|clippy|fmt|build|check|typecheck|tsc|pytest|ruff|mypy|vitest|jest|eslint)\b")
+CHECK_WORDS = re.compile(r"(?<![A-Za-z0-9])(test|tests|lint|clippy|fmt|build|check|typecheck|tsc|pytest|ruff|mypy|vitest|jest|eslint)(?![A-Za-z0-9])")
 NOISE = re.compile(r"^(sudo|apt|apt-get|brew|pip|pip3|curl|wget|echo|cd|rustup|mkdir|export|git|docker|source|set)\b"
-                   r"|^(npm|pnpm|yarn)\s+(ci|install|i|add|publish)\b|^uv\s+(sync|pip|tool)\b|^(pipx|cargo\s+install)\b|\b(pip3?|pipx)\s+install\b|(?<![-\w])(publish|deploy|release|push)\b")
+                   r"|^(npm|pnpm|yarn)\s+(ci|install|i|add|publish)\b|^uv\s+(sync|pip|tool)\b|^(pipx|cargo\s+install)\b|\b(pip3?|pipx)\s+install\b|(?<![-\w])(publish|deploy|release|push|upload)\b|installer|appimage|nsis|packag")
 SUITE_WORDS = re.compile(r"\b(test|tests|pytest|jest|vitest)\b")
 PLACEHOLDER = re.compile(r"^<.*>$")
 HEADING = re.compile(r"^#+\s*(.*)$")
 SECTION = re.compile(r"check|test|verif", re.I)
 PKG_MANAGERS = ("npm", "pnpm", "yarn")
+SKIP_DIRS = {"node_modules", "target", "dist", "build", "vendor", "venv", "docs", "tests", "test"}
 
 
 def stack_packs():
@@ -128,12 +128,14 @@ def family(cmd):
     for lead in (["uv", "run"], ["poetry", "run"], ["npx"], ["python3", "-m"], ["python", "-m"]):
         if words[:len(lead)] == lead:
             words = words[len(lead):]
+            while words and words[0].startswith("-"):
+                words = words[1:]
     if len(words) > 1 and words[0] in PKG_MANAGERS and words[1] != "run":
         words = [words[0], "run"] + words[1:]
     keep = 3 if len(words) > 1 and words[0] in PKG_MANAGERS else 2
     head = []
-    for w in words[:keep]:
-        if w.startswith("-"):
+    for k, w in enumerate(words[:keep]):
+        if k and not re.match(r"^[A-Za-z][\w:.-]*$", w):
             break
         head.append(w)
     return " ".join(head)
@@ -143,58 +145,12 @@ def is_check_command(cmd):
     return bool(cmd) and "${{" not in cmd and "<" not in cmd and bool(CHECK_WORDS.search(cmd)) and not NOISE.search(cmd)
 
 
-def run_lines(text):
-    lines = text.splitlines()
-    found, i = [], 0
-    while i < len(lines):
-        line = lines[i]
-        m = re.match(r"^(\s*)(- )?run:\s*(.*?)\s*$", line)
-        i += 1
-        if not m:
-            continue
-        key_indent = len(m.group(1)) + (2 if m.group(2) else 0)
-        value = m.group(3)
-        if value in BLOCK_MARKERS:
-            folded = value.startswith(">")
-            block = []
-            while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > key_indent):
-                block.append(lines[i].strip())
-                i += 1
-            lines_ = join_continuations(block)
-            found += [" ".join(lines_)] if folded and lines_ else lines_
-        elif value and not value.startswith("#"):
-            found.append(clean_value(value))
-    return found
-
-
-def clean_value(value):
-    value = re.sub(r"\s+#.*$", "", value).strip()
-    if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
-        value = value[1:-1]
-    return value
-
-
-def join_continuations(lines):
-    out, pending = [], ""
-    for line in lines:
-        if not line or line.startswith("#"):
-            continue
-        if line.endswith("\\"):
-            pending += line[:-1].rstrip() + " "
-            continue
-        out.append(pending + line)
-        pending = ""
-    if pending:
-        out.append(pending.strip())
-    return out
-
-
 def ci_commands(root):
     found = []
     for folder in CI_DIRS:
         for path in sorted((root / folder).glob("*.y*ml")):
             rel = path.relative_to(root).as_posix()
-            found += [(c, f"ci:{rel}") for c in run_lines(path.read_text(errors="replace"))]
+            found += ci.workflow_commands(path.read_text(errors="replace"), rel)
     return found
 
 
@@ -210,15 +166,20 @@ def doc_commands(root):
                 fenced = not fenced
             elif fenced and SECTION.search(section):
                 cmd = line.strip().removeprefix("$ ").strip()
-                if cmd and not cmd.startswith("#"):
-                    found.append((cmd, f"docs:{name}"))
+                m = ci.CD.match(cmd)
+                where = ci.resolve_dir("", m.group(1)) if m else ""
+                if cmd and not cmd.startswith("#") and where is not None:
+                    found.append((where, m.group(2) if m else cmd, f"docs:{name}"))
             elif not fenced and HEADING.match(line):
                 section = HEADING.match(line).group(1)
     return found
 
 
-def slug(cmd):
-    return re.sub(r"[^a-z0-9]+", "-", cmd.lower()).strip("-")[:32].strip("-")
+def slug(text, limit=32):
+    text = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if len(text) <= limit:
+        return text
+    return text[:limit].strip("-") if text[limit] == "-" else text[:limit].rsplit("-", 1)[0]
 
 
 def unique(name, stack, taken):
@@ -236,32 +197,73 @@ def merge_lists(target, extra):
             target.append(item)
 
 
+def pack_dirs(root, pack):
+    markers = pack.get("detect", {}).get("markers", [])
+    hit = marker_hit(root, markers)
+    if hit:
+        return [("", root, hit)]
+    found = []
+    for d in sorted(root.iterdir()):
+        if d.is_dir() and not d.name.startswith(".") and d.name not in SKIP_DIRS:
+            sub = marker_hit(d, markers)
+            if sub:
+                found.append((d.name, d, f"{d.name}/{sub}"))
+    return found
+
+
+def scope_cmd(cmd, rel):
+    return f"cd {rel} && {cmd}" if rel else cmd
+
+
+def scope_mask(mask, rel):
+    return mask if not rel or mask.startswith((".github", ".gitea")) else f"{rel}/{mask}"
+
+
+def scope_check(check, rel):
+    if not rel:
+        return check
+    out = dict(check, when=[f"{rel}/**"])
+    if "cmd" in out:
+        out["cmd"] = scope_cmd(out["cmd"], rel)
+    return out
+
+
+def scope_boot(entry, rel):
+    if not rel:
+        return entry
+    return dict(entry, when=[scope_mask(m, rel) for m in entry.get("when", [])], cmd=scope_cmd(entry["cmd"], rel),
+                **({"creates": f"{rel}/{entry['creates']}"} if "creates" in entry else {}))
+
+
 def propose(root):
     root = Path(root)
-    checks, boot = {}, []
-    lanes = {"hold": [], "wide": [], "exclusive": []}
-    tests = {}
-    templates = {}
-    default_when = []
-    fallback_when = ["**"]
+    state = {"checks": {}, "always": [], "templates": {}, "tool_when": {}, "default_when": []}
+    boot, lanes, tests = [], {"hold": [], "wide": [], "exclusive": []}, {}
     for pack in stack_packs():
-        marker = marker_hit(root, pack.get("detect", {}).get("markers", []))
-        if not marker:
-            continue
-        names = variables(root, pack)
-        for name, check in pack_checks(root, pack, names, f"marker:{marker}").items():
-            templates.setdefault(family(check.get("cmd", name)), (unique(name, pack["stack"], templates_names(templates)), check))
-        merge_lists(default_when, pack.get("when", []))
-        boot += pack_bootstrap(root, pack, names)
-        for key in lanes:
-            merge_lists(lanes[key], pack.get("lanes", {}).get(key, []))
-        add_tests(tests, fill(pack.get("tests", {}), names))
-    for cmd, source in ci_commands(root) + doc_commands(root):
-        if is_check_command(cmd) and cmd not in [c.get("cmd") for c in checks.values()]:
-            claim(checks, templates, cmd, source, default_when or fallback_when)
-    for _, (name, check) in templates.items():
-        checks[unique(name, "stack", checks)] = check
-    adapter = {"version": 1, "language": "en", "always": [], "checks": checks}
+        for word in pack.get("commands", []):
+            state["tool_when"].setdefault(word, pack.get("when", []))
+        for rel, path, marker in pack_dirs(root, pack):
+            names = variables(path, pack)
+            for name, check in pack_checks(path, pack, names, f"marker:{marker}").items():
+                key = (rel, family(check.get("cmd", name)))
+                label = unique(f"{slug(rel)}-{name}" if rel else name, pack["stack"], {n for n, _ in state["templates"].values()})
+                state["templates"].setdefault(key, (label, check))
+            if not rel:
+                merge_lists(state["default_when"], pack.get("when", []))
+            boot += [scope_boot(b, rel) for b in pack_bootstrap(path, pack, names)]
+            for key in lanes:
+                merge_lists(lanes[key], [scope_mask(m, rel) for m in pack.get("lanes", {}).get(key, [])])
+            add_tests(tests, fill(pack.get("tests", {}), names), rel)
+    found = ci_commands(root) + doc_commands(root)
+    seen = set()
+    for rel, cmd, source in found:
+        if is_check_command(cmd) and ci.plausible(cmd) and (rel, cmd) not in seen:
+            seen.add((rel, cmd))
+            claim(state, rel, cmd, source)
+    checks = state["checks"]
+    for (rel, _), (name, check) in state["templates"].items():
+        checks[unique(name, "stack", checks)] = scope_check(check, rel)
+    adapter = {"version": 1, "language": "en", "always": state["always"], "checks": checks}
     if boot:
         adapter["bootstrap"] = boot
     adapter["lanes"] = {k: v for k, v in lanes.items() if v}
@@ -270,29 +272,49 @@ def propose(root):
     return adapter
 
 
-def templates_names(templates):
-    return {name for name, _ in templates.values()}
-
-
-def add_tests(tests, extra):
+def add_tests(tests, extra, rel=""):
     if not extra:
         return
-    merge_lists(tests.setdefault("patterns", []), extra.get("patterns", []))
+    merge_lists(tests.setdefault("patterns", []), [scope_mask(m, rel) for m in extra.get("patterns", [])])
     for key in ("run", "report", "static"):
         if key in extra:
             tests.setdefault(key, extra[key])
 
 
-def claim(checks, templates, cmd, source, default_when):
-    fam = family(cmd)
-    if fam in templates:
-        name, template = templates.pop(fam)
-        checks[unique(name, "stack", checks)] = dict(template, cmd=cmd, source=source)
+def claim(state, rel, cmd, source):
+    checks = state["checks"]
+    key = (rel, family(cmd))
+    if key in state["templates"]:
+        name, template = state["templates"].pop(key)
+        checks[unique(name, "stack", checks)] = dict(scope_check(template, rel), cmd=scope_cmd(cmd, rel), source=source)
         return
-    check = {"cmd": cmd, "when": list(default_when), "timeout": 1800, "source": source}
+    name, check, guard = ci_check(state, rel, cmd, source)
+    name = unique(name, "ci", checks)
+    checks[name] = check
+    if guard:
+        state["always"].append(name)
+
+
+def ci_check(state, rel, cmd, source):
+    check = {"cmd": scope_cmd(cmd, rel), "timeout": 1800, "source": source}
+    script = ci.script_path(cmd)
+    scope = ci.tools_scope(script) if script else None
+    tool = family(cmd).split(" ")[0]
+    guard = False
+    if rel:
+        check["when"] = [f"{rel}/**"]
+    elif scope == "":
+        guard = True
+    elif scope:
+        check["when"] = [f"{scope}/**"]
+    elif tool in state["tool_when"]:
+        check["when"] = list(state["tool_when"][tool])
+    else:
+        check["when"] = list(state["default_when"]) or ["**"]
     if SUITE_WORDS.search(cmd):
         check["suite"] = True
-    checks[unique("ci-" + (slug(cmd) or "check"), "ci", checks)] = check
+    name = Path(script).stem.replace("_", "-") if script else "ci-" + (slug(family(cmd).replace(" run ", " ")) or "check")
+    return name, check, guard
 
 
 def first_binary(cmd):

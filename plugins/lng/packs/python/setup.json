@@ -1,6 +1,7 @@
 {
   "stack": "python",
   "detect": {"markers": ["pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg"]},
+  "commands": ["python", "python3", "pytest", "ruff", "mypy", "uv", "poetry"],
   "when": ["**/*.py", "pyproject.toml", "uv.lock"],
   "prefixes": {"uv.lock": "uv run ", "poetry.lock": "poetry run "},
   "checks": {
