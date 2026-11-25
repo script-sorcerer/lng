@@ -80,7 +80,9 @@ class SingleUnitTest(GateCase):
         r = self.f.lng("recheck", "--run", "r1", "--unit", "a")
         self.assertEqual(r.returncode, 0, r.stderr)
         v = self.f.verdict("a")
-        self.assertEqual(v["verdict"], "green", v)
+        self.assertEqual(v["verdict"], "hold", v)
+        self.assertIn("only because 1 mutants are marked equivalent", v["reason"])
+        self.assertEqual(v["mutation"]["score"], round(4 / 7, 4))
         self.assertEqual([m["id"] for m in v["mutation"]["equivalent"]], [target["id"]])
         self.assertIn("sign(0) is defined by the caller", self.f.lng("equivalent", "--run", "r1", "--unit", "a").stdout)
 
@@ -142,6 +144,38 @@ class SplitTest(GateCase):
         self.assertEqual(self.f.verdict("t")["verdict"], "green")
 
 
+class LoopholeTest(GateCase):
+    def run_a(self, code, body, imports="from src.calc import add, sign"):
+        self.f.set_adapter(adapter())
+        d = self.start([unit("a", ["src/**", "tests/**"], tests="mutation")])["a"]
+        wt = self.worktree(d)
+        self.f.commit(wt, "src/calc.py", code)
+        self.f.commit(wt, "tests/test_sign.py", test_module("Sign", body, imports))
+        return self.gate(wt, d)
+
+    def test_tests_that_watch_the_scratch_worktree_do_not_kill(self):
+        body = WEAK + ("        out = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=no'],\n"
+                       "                             capture_output=True, text=True).stdout\n"
+                       "        self.assertEqual(out, '')\n")
+        v, out = self.run_a(CALC.replace("def sign(x):\n    return 1 if x > 0 else 0\n", SIGN), body,
+                            "import subprocess\nfrom src.calc import sign")
+        self.assertEqual(v["verdict"], "red", v)
+        self.assertEqual(v["mutation"]["counts"]["survived"], 6)
+
+    def test_changed_code_without_mutants_is_red(self):
+        v, out = self.run_a(CALC + "\nfrom os import path as joined\n",
+                            "    def test_joined(self):\n        self.assertTrue(hasattr(calc, 'joined'))\n",
+                            "from src import calc")
+        self.assertEqual(v["verdict"], "red", v)
+        self.assertIn("gave no mutant", out["reason"])
+
+    def test_switching_mutations_off_is_red(self):
+        v, out = self.run_a(CALC.replace("def sign(x):\n    return 1 if x > 0 else 0\n",
+                                         SIGN.replace("else 0\n", "else 0  # pragma: no mutate\n")), STRONG)
+        self.assertEqual(v["verdict"], "red", v)
+        self.assertIn("switch mutations off", out["reason"])
+
+
 class GeneratorTest(unittest.TestCase):
     def test_python_mutants_cover_the_four_kinds_on_changed_lines_only(self):
         text = ('def f(x):\n    """x > 1"""\n    log("a < b")  # c > d\n    if x >= 2 and ok:\n'
@@ -165,6 +199,13 @@ class GeneratorTest(unittest.TestCase):
         found = gen.builtin("m.py", "def f(a, b):\n    return -a + b * g(-2)\n", {2}, PYTHON)
         self.assertEqual([(m["old"], m["new"]) for m in found if m["kind"] == "arithmetic"], [("+", "-"), ("*", "/")])
 
+    def test_ids_carry_the_enclosing_function(self):
+        text = "def g(x):\n    return x > 0\n\n\ndef f(x):\n    return x > 0\n"
+        found = mutation.number(gen.builtin("m.py", text, {2, 6}, PYTHON), {"m.py": text}, PYTHON)
+        ids = [m["id"] for m in found if m["old"] == ">"]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertFalse(any(i.endswith("-2") for i in ids))
+
     def test_ids_follow_content_not_line_numbers(self):
         a = gen.builtin("m.py", "def f(x):\n    return x > 0\n", {2}, PYTHON)
         b = gen.builtin("m.py", "\n\ndef f(x):\n    return x > 0\n", {4}, PYTHON)
@@ -178,7 +219,8 @@ class SymbolTest(unittest.TestCase):
         text = "class Amount:\n    def scaled(self, k):\n        return k > 1\n\n\ndef _help():\n    return 2\n"
         m = {"file": "a.py", "line": 3}
         self.assertEqual(gen.symbol(m, text, gen.names(["class Amount"]), PYTHON), "Amount")
-        self.assertEqual(gen.symbol(m, text, gen.names(["def scaled(self, k)"]), PYTHON), "Amount.scaled")
+        self.assertEqual(gen.symbol(m, text, gen.names(["class Amount", "def scaled(self, k)"]), PYTHON), "Amount.scaled")
+        self.assertIsNone(gen.symbol(m, text, gen.names(["def scaled(self, k)"]), PYTHON))
         self.assertIsNone(gen.symbol({"file": "a.py", "line": 7}, text, ["Amount"], PYTHON))
 
     def test_brace_and_rust_symbols(self):
@@ -216,13 +258,15 @@ class BindingTest(unittest.TestCase):
                             ["tests/test_calc.py"], {"src/calc.py": {2}})
         self.assertEqual(cmd, "mutmut run --paths-to-mutate src/calc.py --use-patch-file /tmp/d.diff --runner "
                               "'python3 -m pytest -q tests/test_calc.py --junitxml=/dev/null' --no-progress; "
-                              "mutmut junitxml > /tmp/o/mutmut.xml")
+                              "mutmut junitxml --untested-policy=failure --suspicious-policy=failure > /tmp/o/mutmut.xml")
 
     def test_adapter_tool_overrides_the_pack(self):
         s = mutation.settings({"mutation": {"tool": "builtin", "threshold": 0.9}}, packs.load_pack("rust")["tests"])
         self.assertEqual((s["tool"], s["threshold"], s.get("cmd")), ("builtin", 0.9, None))
         self.assertEqual(mutation.validate({"mutation": {"tool": "pitest"}}), ["tests.mutation.tool: one of "
                                                                               "builtin, cargo-mutants, stryker, mutmut"])
+        for bad in (0, 1.5, "0.8", True):
+            self.assertTrue(mutation.validate({"mutation": {"threshold": bad}}), bad)
 
     def test_outcome_parsers(self):
         texts = {"src/lib.rs": "pub fn sign(x: i32) -> i32 {\n    if x > 0 { 1 } else { 0 }\n}\n"}
@@ -239,6 +283,8 @@ class BindingTest(unittest.TestCase):
                                                         {"status": "CompileError", "replacement": "<", "location": span}]}}}
         self.assertEqual([(m["kind"], m["status"]) for m in tools.stryker(stryker, texts)],
                          [("boundary", "survived"), ("boundary", "unviable")])
+        odd = {"files": {"src/lib.rs": {"mutants": [{"status": "Ignored", "replacement": ">=", "location": span}]}}}
+        self.assertEqual([m["status"] for m in tools.stryker(odd, texts)], ["survived"])
         xml = ('<testsuites><testsuite><testcase name="Mutant #1" file="src/lib.rs" line="2">'
                '<failure message="bad_survived">--- a\n+++ b\n-    if x > 0 { 1 }\n+    if x >= 0 { 1 }\n</failure>'
                '</testcase><testcase name="Mutant #2" file="src/lib.rs" line="2"/></testsuite></testsuites>')

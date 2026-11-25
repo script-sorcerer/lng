@@ -9,8 +9,7 @@ from .mutation_gen import classify, core, mutant
 
 TOOLS = ("builtin", "cargo-mutants", "stryker", "mutmut")
 CARGO = {"CaughtMutant": "killed", "MissedMutant": "survived", "Unviable": "unviable", "Timeout": "timeout"}
-STRYKER = {"Killed": "killed", "Timeout": "timeout", "Survived": "survived", "NoCoverage": "survived",
-           "CompileError": "unviable", "RuntimeError": "unviable"}
+STRYKER = {"Killed": "killed", "Timeout": "timeout", "CompileError": "unviable", "RuntimeError": "unviable"}
 
 
 class Unreadable(Exception):
@@ -68,9 +67,7 @@ def cargo(data, texts):
             if o.get("summary") != "Success":
                 raise Unreadable(f"cargo-mutants baseline: {o.get('summary')}")
             continue
-        m, status = scenario["Mutant"], CARGO.get(o.get("summary"))
-        if status is None:
-            continue
+        m, status = scenario["Mutant"], CARGO.get(o.get("summary"), "survived")
         lines = (texts.get(m["file"]) or "").splitlines()
         start, end = position(m["span"], "start"), position(m["span"], "end")
         old, new = segment(lines, start, end), m.get("replacement", "")
@@ -85,9 +82,7 @@ def stryker(data, texts):
     for path, f in data["files"].items():
         lines = (texts.get(path) or "").splitlines()
         for m in f.get("mutants", []):
-            status = STRYKER.get(m.get("status"))
-            if status is None:
-                continue
+            status = STRYKER.get(m.get("status"), "survived")
             start, end = position(m["location"], "start"), position(m["location"], "end")
             old, new = segment(lines, start, end), m.get("replacement") or m.get("mutatorName", "")
             found.append({**mutant(path, lines, start, end, old[:60], new[:60], classify(old, new)),
@@ -105,9 +100,7 @@ def mutmut(text, texts):
     found = []
     for case in ET.fromstring(text).iter("testcase"):
         failure, error, skipped = case.find("failure"), case.find("error"), case.find("skipped")
-        if skipped is not None:
-            continue
-        status = "survived" if failure is not None else "timeout" if error is not None else "killed"
+        status = "survived" if failure is not None or skipped is not None else "timeout" if error is not None else "killed"
         path, line = case.get("file") or "", int(case.get("line") or 0)
         old, new = diff_pair((failure if failure is not None else error).text if status != "killed" else "")
         lines = (texts.get(path) or "").splitlines()
@@ -116,12 +109,25 @@ def mutmut(text, texts):
     return found
 
 
-def parse(tool, path, texts):
+def relative(path, wt):
+    p = str(path).replace("\\", "/")
+    for prefix in (str(Path(wt).resolve()) + "/", str(wt) + "/", "./"):
+        p = p[len(prefix):] if p.startswith(prefix) else p
+    return p
+
+
+def parse(tool, path, texts, wt="."):
     try:
         text = Path(path).read_text()
         if tool == "mutmut":
-            return mutmut(text, texts)
-        data = json.loads(text)
-        return cargo(data, texts) if tool == "cargo-mutants" else stryker(data, texts)
+            found = mutmut(text, {**texts, **{str(Path(wt) / f): t for f, t in texts.items()}})
+        else:
+            data = json.loads(text)
+            if tool == "stryker":
+                data["files"] = {relative(f, wt): v for f, v in data["files"].items()}
+            found = cargo(data, texts) if tool == "cargo-mutants" else stryker(data, texts)
+        for m in found:
+            m["file"] = relative(m["file"], wt)
+        return found
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
         raise Unreadable(f"{path}: {e}")

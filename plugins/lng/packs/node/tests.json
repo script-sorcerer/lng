@@ -116,7 +116,10 @@
     "builtin": {
       "none": "undefined",
       "nothing": ""
-    }
+    },
+    "suppress": [
+      "Stryker\\s+(?:disable|restore)"
+    ]
   },
   "raise_at": {
     "pattern": "\\(((?:[A-Za-z]:)?[^\\s():]+\\.[cm]?[jt]sx?):\\d+:\\d+\\)|\\bat ((?:[A-Za-z]:)?/[^\\s():]+\\.[cm]?[jt]sx?):\\d+:\\d+",

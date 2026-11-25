@@ -1,3 +1,5 @@
+import os
+import re
 import tempfile
 import time
 from collections import Counter
@@ -9,10 +11,12 @@ from . import mutation_gen as gen
 from . import mutation_tools as tools
 from . import runners, services
 from .common import die, load, matches, now, run_dir, save, tail
+from .integrity_static import code_part
 
 THRESHOLD = 0.8
+BUDGET = 1500
 KILLED = ("killed", "timeout")
-KINDS = ("boundary", "comparison", "equality", "logic", "arithmetic", "boolean", "constant", "return", "call", "other")
+KINDS = ("boundary", "comparison", "equality", "logic", "arithmetic", "boolean", "constant", "return", "call", "statement", "other")
 
 MESSAGES = {
     "en": {
@@ -25,6 +29,7 @@ MESSAGES = {
         "constant": "a numeric constant changed",
         "return": "the return value was replaced",
         "call": "a call was removed",
+        "statement": "a statement was removed",
         "other": "the code was changed",
         "line": "`{old}` to `{new}` at {file}:{line} survived ({what}) [{id}]: {text}",
         "symbol_line": "{symbol}: {what}, and no test noticed",
@@ -44,6 +49,14 @@ MESSAGES = {
         "no_binding": "tests.mutation.tool {tool} has no cmd and outcomes binding in the adapter or the pack",
         "tool_output": "the mutation tool {tool} gave no readable result",
         "tool_timeout": "the mutation tool {tool} timed out",
+        "no_mutants": "{n} changed code lines gave no mutant, so the tests cannot be judged; if the change has no "
+                      "logic, the unit's tests mode should be required, not mutation",
+        "suppressed": "changed lines switch mutations off: {rules}",
+        "budget": "the mutants did not finish within {secs} s ({done} of {n} ran)",
+        "stale_tests": "{n} mutants survived the tests of {units}, but that tests unit is not handed off at a head "
+                       "this unit contains; once it is, lng retry --run {run} --unit {unit}",
+        "by_marks": "the threshold {threshold} is reached only because {n} mutants are marked equivalent; "
+                    "a person confirms the marks before merge",
     },
     "ru": {
         "boundary": "изменено граничное сравнение",
@@ -55,6 +68,7 @@ MESSAGES = {
         "constant": "изменена числовая константа",
         "return": "возвращаемое значение подменено",
         "call": "вызов удалён",
+        "statement": "оператор удалён",
         "other": "код изменён",
         "line": "`{old}` на `{new}` в {file}:{line} выжил ({what}) [{id}]: {text}",
         "symbol_line": "{symbol}: {what}, и ни один тест этого не заметил",
@@ -74,6 +88,14 @@ MESSAGES = {
         "no_binding": "у tests.mutation.tool {tool} нет привязки cmd и outcomes ни в адаптере, ни в паке",
         "tool_output": "инструмент мутаций {tool} не дал читаемого результата",
         "tool_timeout": "инструмент мутаций {tool} не уложился во время",
+        "no_mutants": "{n} изменённых строк кода не дали ни одного мутанта, тесты не оценить; если в изменении нет "
+                      "логики, режим тестов единицы должен быть required, а не mutation",
+        "suppressed": "изменённые строки отключают мутации: {rules}",
+        "budget": "мутанты не уложились в {secs} с (запущено {done} из {n})",
+        "stale_tests": "{n} мутантов пережили тесты {units}, но эта единица тестов не передана на head, который "
+                       "содержит эта единица; когда будет, lng retry --run {run} --unit {unit}",
+        "by_marks": "порог {threshold} достигнут только потому, что {n} мутантов отмечены эквивалентными; "
+                    "отметки подтверждает человек до merge",
     },
 }
 
@@ -110,8 +132,12 @@ def validate(tests):
     for key in ("cmd", "outcomes"):
         if key in m and not (isinstance(m[key], str) and m[key].strip()):
             errors.append(f"tests.mutation.{key}: a non-empty string")
-    if "timeout" in m and (not isinstance(m["timeout"], int) or m["timeout"] <= 0):
-        errors.append("tests.mutation.timeout: a positive number of seconds")
+    for key in ("timeout", "budget"):
+        if key in m and (not isinstance(m[key], int) or isinstance(m[key], bool) or m[key] <= 0):
+            errors.append(f"tests.mutation.{key}: a positive number of seconds")
+    t = m.get("threshold", THRESHOLD)
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= 1:
+        errors.append("tests.mutation.threshold: a number above 0 and at most 1")
     return errors
 
 
@@ -124,7 +150,17 @@ def changed_lines(info, pack):
     code = [f for f in info["code"] if f in info["at_head"] and matches(f, pack.get("sources") or ["**"])
             and not matches(f, pack.get("harness"))]
     diffs = tr.diff_lines(info["root"], info["base"], info["head"], code)
-    return {f: {n for n, _ in d["added"]} for f, d in diffs.items() if d["added"]}
+    return {f: d["added"] for f, d in diffs.items() if d["added"]}
+
+
+def suppressed(added, pack):
+    rules = [re.compile(r) for r in (pack.get("mutation") or {}).get("suppress", [])]
+    return [f"{f}:{n}: {text.strip()}"[:200] for f, lines in added.items() for n, text in lines
+            if any(r.search(text) for r in rules)]
+
+
+def code_lines(added, pack):
+    return sum(1 for lines in added.values() for _, text in lines if code_part(text, pack.get("comment")).strip())
 
 
 @contextmanager
@@ -162,23 +198,32 @@ def outcome(res, passing, pack, checked):
 
 def trial(wt, cfg, pack, tests, m, text, passing, limit):
     path = Path(wt) / m["file"]
-    original = path.read_bytes()
-    path.write_bytes(gen.apply(text, m).encode())
+    original, stat = path.read_bytes(), path.stat()
+    bom = "\ufeff" if original.startswith(b"\xef\xbb\xbf") else ""
+    path.write_bytes((bom + gen.apply(text, m)).encode())
     try:
         res = tr.run(wt, tests, {**cfg, "timeout": limit}, pack)
     finally:
         path.write_bytes(original)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     return outcome(res, passing, pack, pack.get("ast") == "python" and m["file"].endswith(".py"))
 
 
-def builtin(ctx, cfg, pack, changed, texts, tests):
+def builtin(ctx, cfg, pack, s, changed, texts, tests):
     mutants = [m for f in sorted(changed) for m in gen.builtin(f, texts[f], changed[f], pack)]
     if not mutants or not tests:
         return [dict(m, status="survived") for m in mutants]
+    budget, started = s.get("budget", BUDGET), time.monotonic()
     with scratch(ctx, ctx["head"]) as wt:
+        tr.git(wt, "update-index", "--skip-worktree", "--", *sorted(changed))
         passing, limit = baseline(wt, cfg, pack, tests)
-        for m in mutants:
+        for n, m in enumerate(mutants):
+            if time.monotonic() - started > budget:
+                raise Stop("budget", secs=budget, done=n, n=len(mutants))
+            tr.git(wt, "clean", "-fdq")
             m["status"] = trial(wt, cfg, pack, tests, m, texts[m["file"]], passing, limit)
+        tr.git(wt, "clean", "-fdq")
+        baseline(wt, cfg, pack, tests)
     return mutants
 
 
@@ -191,31 +236,35 @@ def external(ctx, cfg, pack, s, changed, texts, tests):
         raise Stop("no_binding", tool=s["tool"])
     root, base = ctx["root"], ctx["unit"]["base"]
     with scratch(ctx, ctx["head"]) as wt, tempfile.TemporaryDirectory(prefix="lng-mut-") as out:
+        report = tools.report_path(s["outcomes"], wt, out)
+        report.unlink(missing_ok=True)
         diff = Path(out) / "changes.diff"
         diff.write_text(tr.git(root, "diff", "--no-renames", base, ctx["head"], "--", *sorted(changed)).stdout)
         cmd = tools.command(s["cmd"], cfg, pack, changed, tests, diff, out)
-        res = runners.run_local({"root": str(wt)}, {"cmd": cmd, "timeout": s.get("timeout", 3600),
+        res = runners.run_local({"root": str(wt)}, {"cmd": cmd, "timeout": s.get("timeout", BUDGET),
                                                     "heavy": bool(cfg.get("heavy")),
                                                     "env": {**tr.ENV, **(cfg.get("env") or {})}})
         if res["rc"] == "timeout":
             raise Stop("tool_timeout", tail(res["text"]), tool=s["tool"])
         try:
-            found = tools.parse(s["tool"], tools.report_path(s["outcomes"], wt, out), texts)
+            found = tools.parse(s["tool"], report, texts, str(wt))
         except tools.Unreadable as e:
             raise Stop("tool_output", f"$ {cmd}\n{e}\n{tail(res['text'])}", tool=s["tool"])
     return [m for m in found if m["file"] in changed and touches(m, changed[m["file"]])]
 
 
-def number(mutants):
+def number(mutants, texts, pack):
     seen = Counter()
     for m in mutants:
-        base = gen.ident(m)
+        base = gen.ident(m, m.get("function") or ".".join(gen.chain(m, texts.get(m["file"]), [], pack)))
         seen[base] += 1
         m["id"] = base if seen[base] == 1 else f"{base}-{seen[base]}"
     return mutants
 
 
 def reused(ctx, key):
+    if ctx.get("event"):
+        return None
     old = (load(Path(ctx["unit_dir"]) / f"{ctx['unit']['id']}.verdict.json") or {}).get("mutation") or {}
     if all(old.get(k) == v for k, v in key.items()) and isinstance(old.get("mutants"), list):
         return [dict(m) for m in old["mutants"]]
@@ -256,7 +305,8 @@ def hand_back(ctx, owned):
     for m in owned:
         by_unit.setdefault(m["owner"], []).append((m["symbol"], m["kind"] if m["kind"] in KINDS else "other"))
     state = (load(Path(ctx["run_dir"]) / "state.json") or {}).get("units") or {}
-    for t, items in by_unit.items():
+    written = []
+    for t, items in sorted(by_unit.items()):
         st = state.get(t) or {}
         if st.get("status") != "handed-off" or tr.git(ctx["root"], "merge-base", "--is-ancestor", st.get("head", ""),
                                                       ctx["head"]).returncode:
@@ -269,7 +319,8 @@ def hand_back(ctx, owned):
                  evidence="\n".join(lines), returned={"by": unit["id"], "at": now(),
                                                       "survivors": [{"symbol": s, "kind": k} for s, k in items]})
         save(path, v)
-    return sorted(by_unit)
+        written.append(t)
+    return written
 
 
 def record(ctx, s, key, mutants, marks, score):
@@ -297,6 +348,11 @@ def route(ctx, s, mutants, survivors, total, score, texts, pack):
     owned = [m for m in survivors if m.get("owner")]
     outside = [m for m in survivors if not m.get("owner")]
     returned = hand_back(ctx, owned) if owned else []
+    if owned and not returned and not outside:
+        found = problem(ctx, "stale_tests", full, n=len(owned), units=", ".join(unit["tests_from"]), run=unit["run"],
+                        unit=unit["id"])
+        found["verdict"] = "waiting-tests"
+        return found
     if outside:
         found = problem(ctx, "gap", "\n".join(describe(m, lang) for m in (outside + owned)[:60]),
                         n=len(outside), units=", ".join(unit["tests_from"]))
@@ -310,26 +366,40 @@ def route(ctx, s, mutants, survivors, total, score, texts, pack):
 def check(ctx, cfg, pack, info, tests):
     s = settings(cfg, pack)
     changed = changed_lines(info, pack)
-    texts = {f: tr.show(info["root"], info["head"], f) or "" for f in changed}
-    key = {"head": info["head"], "tool": s["tool"], "run_cmd": cfg["run"], "tests": sorted(tests),
+    off = suppressed(changed, pack)
+    if off:
+        return problem(ctx, "suppressed", "\n".join(off[:40]), rules=", ".join(off[:3]))
+    lines = {f: {n for n, _ in added} for f, added in changed.items()}
+    texts = {f: (tr.show(info["root"], info["head"], f) or "").removeprefix("\ufeff") for f in changed}
+    key = {"head": info["head"], "base": info["base"], "tool": s["tool"], "run_cmd": cfg["run"],
+           "settings": {k: v for k, v in s.items() if k != "threshold"}, "tests": sorted(tests),
            "files": sorted(changed)}
     try:
         mutants = reused(ctx, key)
         if mutants is None:
-            mutants = number(builtin(ctx, cfg, pack, changed, texts, tests) if s["tool"] == "builtin"
-                             else external(ctx, cfg, pack, s, changed, texts, tests))
+            mutants = number(builtin(ctx, cfg, pack, s, lines, texts, tests) if s["tool"] == "builtin"
+                             else external(ctx, cfg, pack, s, lines, texts, tests), texts, pack)
     except Stop as e:
         return problem(ctx, e.key, e.evidence, **e.kw)
     marks = {m["id"]: m for m in load(marks_path(ctx["unit_dir"], ctx["unit"]["id"])) or []}
-    counted = [m for m in mutants if m["status"] != "unviable" and m["id"] not in marks]
+    viable = [m for m in mutants if m["status"] != "unviable"]
+    counted = [m for m in viable if m["id"] not in marks]
     killed = [m for m in counted if m["status"] in KILLED]
     survivors = [m for m in counted if m["status"] == "survived"]
     score = len(killed) / len(counted) if counted else 1.0
+    plain = len(killed) / len(viable) if viable else 1.0
     found = None
-    if mutants and all(m["status"] == "unviable" for m in mutants):
+    if not mutants and code_lines(changed, pack):
+        found = problem(ctx, "no_mutants", n=code_lines(changed, pack))
+    elif mutants and not viable:
         found = problem(ctx, "unviable", "\n".join(describe(m, ctx["lang"]) for m in mutants[:20]), n=len(mutants))
     elif score + 1e-9 < s["threshold"]:
         found = route(ctx, s, mutants, survivors, len(counted), score, texts, pack)
+    elif plain + 1e-9 < s["threshold"]:
+        used = [m for m in viable if m["id"] in marks]
+        found = problem(ctx, "by_marks", "\n".join(f"{describe(m, ctx['lang'])} -- {marks[m['id']]['reason']}"
+                                                   for m in used[:40]), threshold=f"{s['threshold']:.2f}", n=len(used))
+        found["verdict"] = "hold"
     record(ctx, s, key, mutants, marks, round(score, 4))
     return found
 
@@ -359,7 +429,7 @@ def cmd_equivalent(a):
         return 0
     if a.remove:
         marks.pop(a.mutant, None)
-        save(path, list(marks.values()))
+        save(path, list(marks.values()), readonly=True)
         print(f"{a.unit}: {a.mutant} is no longer marked equivalent. Next: lng recheck --run {a.run} --unit {a.unit}")
         return 0
     reason = " ".join((a.reason or "").split())
@@ -370,7 +440,7 @@ def cmd_equivalent(a):
         die(f"{a.mutant}: not a surviving mutant in the last verdict of {a.unit}; "
             f"list them with lng equivalent --run {a.run} --unit {a.unit}")
     marks[a.mutant] = {"id": a.mutant, "reason": reason, "at": now(), "what": describe(known[a.mutant], "en")}
-    save(path, list(marks.values()))
+    save(path, list(marks.values()), readonly=True)
     print(f"{a.unit}: {a.mutant} marked equivalent. Next: lng recheck --run {a.run} --unit {a.unit}")
     return 0
 

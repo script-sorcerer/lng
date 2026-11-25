@@ -119,6 +119,9 @@ def py_nodes(path, text, lines, changed):
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and node.lineno in changed:
             start, end = span(lines, node)
             found.append(mutant(path, lines, start, end, ast.unparse(node.value)[:60], "pass", "call"))
+        elif isinstance(node, (ast.Raise, ast.Assign, ast.AugAssign)) and node.lineno in changed:
+            start, end = span(lines, node)
+            found.append(mutant(path, lines, start, end, ast.unparse(node)[:60], "pass", "statement"))
     return found
 
 
@@ -244,13 +247,13 @@ def brace_end(lines, start, comment):
 
 def brace_chain(text, line, wanted, pack):
     lines = (text or "").split("\n")
-    decls = [re.compile(d) for d in pack.get("declarations", [])]
+    decls = [re.compile(d) for key in ("functions", "containers", "records") for d in pack.get(key, [])]
     found = []
     for name in wanted:
         rx = re.compile(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])")
         for i, raw in enumerate(lines):
-            code = masked(raw, pack.get("comment"))
-            if not rx.search(code) or not (any(d.search(code) for d in decls) or NAME.search(code)):
+            code = masked(raw, pack.get("comment")).strip().rstrip("{").strip()
+            if not rx.search(code) or not any(d.search(code) for d in decls):
                 continue
             end = brace_end(lines, i, pack.get("comment"))
             if end and i + 1 <= line <= end:
@@ -276,7 +279,10 @@ def chain(m, text, wanted, pack):
 
 def symbol(m, text, wanted, pack):
     names_in = chain(m, text, wanted, pack)
-    hits = [i for i, n in enumerate(names_in) if n in wanted]
-    if not hits:
-        return None
-    return ".".join(names_in[:hits[-1] + 1]) if pack.get("symbols") == "python" else names_in[hits[-1]]
+    if m.get("function") or pack.get("symbols") == "python":
+        listed = 0
+        while listed < len(names_in) and names_in[listed] in wanted:
+            listed += 1
+        return ".".join(names_in[:listed]) or None
+    hits = [n for n in names_in if n in wanted]
+    return hits[-1] if hits else None

@@ -76,7 +76,11 @@
     "outcomes": "{out}/mutants.out/outcomes.json",
     "builtin": {
       "nothing": ""
-    }
+    },
+    "suppress": [
+      "mutants::skip",
+      "cfg_attr\\([^)]*mutants"
+    ]
   },
   "raise_at": {
     "pattern": "panicked at ([^\\s:]+\\.rs):\\d+",
