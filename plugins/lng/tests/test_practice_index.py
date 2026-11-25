@@ -118,6 +118,18 @@ class FallbackTest(IndexCase):
         self.assertEqual(self.ids("search", "nothing-like-this")[0], [])
         self.assertEqual(self.ids("search", "print leak", no_fts=True)[0], ["project.alpha", "project.zeta"])
 
+    def test_an_unusable_index_dir_falls_back_to_the_scan(self):
+        expected = self.ids("for", "src/x.py")[0], self.ids("search", "prints")[0]
+        for p in sorted((self.f.home / "practice").glob("*"), reverse=True):
+            p.unlink() if p.is_file() else p.rmdir()
+        (self.f.home / "practice").rmdir()
+        (self.f.home / "practice").write_text("not a dir")
+        got = self.ids("for", "src/x.py"), self.ids("search", "prints")
+        self.assertEqual((got[0][0], got[1][0]), expected)
+        for _, notice in got:
+            self.assertEqual(len(notice.strip().splitlines()), 1, notice)
+            self.assertIn("cannot use", notice)
+
     def test_index_without_fts_fails_with_the_notice(self):
         r = self.run_practice("index", no_fts=True)
         self.assertEqual(r.returncode, 1)

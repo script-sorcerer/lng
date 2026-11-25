@@ -117,14 +117,14 @@ def open_index(entries, force=False):
     if problem:
         return None, problem
     path, want = index_path(entries), digest(entries)
-    con = None if force else _fresh(path, want)
-    if con is not None:
-        return con, None
     try:
+        con = None if force else _fresh(path, want)
+        if con is not None:
+            return con, None
         _build(entries, path)
+        con = _fresh(path, want)
     except (OSError, sqlite3.Error) as e:
-        return None, f"cannot write {path}: {e}"
-    con = _fresh(path, want)
+        return None, f"cannot use {path}: {e}"
     return (con, None) if con is not None else (None, f"cannot open {path}")
 
 
