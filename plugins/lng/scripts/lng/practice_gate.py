@@ -39,7 +39,7 @@ MESSAGES = {
         "after": "After:",
         "not_checked": "Not checked (catalog problems, not yours): {items}",
         "suppression": ("A suppression needs a known entry id and a reason on the same line or the line before: "
-                        "`lng-allow: <id> <reason>`. Fix the marker, or fix the code and drop it."),
+                        "`{mark} <id> <reason>`. Fix the marker, or fix the code and drop it."),
     },
     "ru": {
         "new": "practice: {id} в {file}:{line}: {text}{more}",
@@ -52,7 +52,7 @@ MESSAGES = {
         "after": "Как надо:",
         "not_checked": "Не проверено (проблемы каталога, не твои): {items}",
         "suppression": ("Подавление требует известный id записи и причину на той же строке или строкой выше: "
-                        "`lng-allow: <id> <reason>`. Исправь отметку или исправь код и убери её."),
+                        "`{mark} <id> <reason>`. Исправь отметку или исправь код и убери её."),
     },
 }
 
@@ -264,7 +264,7 @@ def _evidence(lang, red, by_id, summary):
         entry = by_id.get(uid)
         lines += ["", msg(lang, "problem", id=uid)]
         if entry is None:
-            lines.append(msg(lang, "suppression"))
+            lines.append(msg(lang, "suppression", mark=suppress.MARK))
             continue
         lines.append(entry["sections"]["Problem"].strip())
         after = entry["sections"]["After"]
