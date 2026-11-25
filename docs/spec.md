@@ -356,7 +356,7 @@ The engines scan files tracked by git at the checked commit. They skip binary fi
 
 ### 13.5 The gate step
 
-The step runs after the structure checks and before the adapter's checks, on every stop of `lng:worker`:
+The step runs after the structure checks and the lane, before test integrity and the adapter's checks, on every stop of `lng:worker` and `lng:test-author` and on `lng recheck`:
 1. Scan the whole tree at the worker's head, not only the diff: a diff can change behaviour in code it does not touch (ADR 0026's reason).
 2. Scan the whole tree at the unit's base. Base results are cached per base commit and catalog digest, so this runs once per base.
 3. Compare by finding key: entry id, path (mapped through git rename detection from base to head), the matched line with whitespace normalized, and the occurrence index of that text in the file. A line number is not part of the key, so moved code is not new.

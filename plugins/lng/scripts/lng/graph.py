@@ -363,6 +363,10 @@ def cmd_collect(a):
             "blocked": lambda: f"{a.unit}: the worker stopped with a question: {v['reason']}. Answer with SendMessage or ask the person",
         }
         line = lines.get(v["verdict"], lambda: f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")()
+        from .practice_gate import not_checked
+        note = not_checked(v.get("practice"))
+        if note:
+            line += f"\n{a.unit}: practice: {note}"
     save(rd / "state.json", state)
     print(line)
     return 0
