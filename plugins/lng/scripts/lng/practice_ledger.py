@@ -53,6 +53,7 @@ HEX_RE = re.compile(r"\b(?:0x)?(?=[0-9a-f]*\d)[0-9a-f]{7,64}\b", re.I)
 NUMBER_RE = re.compile(r"\d+")
 LEDGER_ORIGIN_RE = re.compile(r"ledger:([0-9a-f]{%d})\b" % HASH_LEN)
 PRACTICE_RED_RE = re.compile(r"^practice: (\S+) ")
+MEASURE = "measure:"
 
 
 def signature(text):
@@ -144,11 +145,18 @@ def _clip(text, n):
     return text if len(text) <= n else text[:n - 3] + "..."
 
 
-def _practice_red(ctx, v):
-    """The entry id when the red reason is the practice step's (spec 13.5), else ""."""
+def _rule_red(ctx, v):
+    """What existing rule gave the red: the entry id when the reason is the practice step's (spec 13.5),
+    `measure:<name>` when it is a ratchet row's of `v["measures"]` (spec 13.8), else ""."""
+    reason = v.get("reason") or ""
     memo = (ctx.get("practice_memo") or {}).get("problem") or {}
-    m = PRACTICE_RED_RE.match(v.get("reason") or "")
-    return m.group(1) if m and memo.get("reason") == v.get("reason") else ""
+    m = PRACTICE_RED_RE.match(reason)
+    if m and memo.get("reason") == reason:
+        return m.group(1)
+    rows = v.get("measures") if isinstance(v.get("measures"), dict) else {}
+    hits = sorted(name for name, r in rows.items() if isinstance(r, dict) and r.get("status") in ("worse", "skipped")
+                  and r.get("reason") and str(r["reason"]) in reason)
+    return f"{MEASURE}{hits[0]}" if hits else ""
 
 
 def rows_of(ctx, v, project):
@@ -162,7 +170,7 @@ def rows_of(ctx, v, project):
         if sig:
             rows.append(dict(common_fields, kind="red", signature=sig, hash=sig_hash(sig),
                              example=_clip(v.get("reason"), EXAMPLE_MAX),
-                             evidence=_clip(v.get("evidence"), EVIDENCE_MAX), entry_id=_practice_red(ctx, v)))
+                             evidence=_clip(v.get("evidence"), EVIDENCE_MAX), entry_id=_rule_red(ctx, v)))
     new = ((v.get("practice") or {}).get("new") or {})
     for uid, slot in sorted(new.items()):
         sig = f"practice: {uid}"
@@ -207,10 +215,10 @@ def read(project, path=None):
 
 
 def covered(entries, rows):
-    """Hashes no proposal may name: a signature of a practice finding of an existing entry, or one an entry was
-    drafted from (`ledger:<hash>` in its origin)."""
+    """Hashes no proposal may name: a signature of a practice finding of an existing entry, a measure's red (the
+    measure already holds it), or one an entry was drafted from (`ledger:<hash>` in its origin)."""
     ids = {e["id"] for e in entries}
-    hashes = {r["hash"] for r in rows if r["entry_id"] and r["entry_id"] in ids}
+    hashes = {r["hash"] for r in rows if r["entry_id"] and (r["entry_id"] in ids or r["entry_id"].startswith(MEASURE))}
     for e in entries:
         origin = e.get("origin")
         for o in [origin] if isinstance(origin, str) else origin or []:

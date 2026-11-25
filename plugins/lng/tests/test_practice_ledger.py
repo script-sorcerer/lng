@@ -73,6 +73,17 @@ class ProposalsTest(unittest.TestCase):
         self.assertEqual(ledger.proposals([{"id": "project.no-print", "origin": "review"}], rows), [])
         self.assertEqual(len(ledger.proposals([], rows)), 1, "an entry that is gone no longer covers it")
 
+    def test_a_measure_red_is_covered_by_its_measure(self):
+        reason = "measure warn:project.todo: 0 → 1 (better: lower, tolerance 0)"
+        ctx = {"unit": {"run": "r1", "id": "a"}, "attempt": 1}
+        v = {"verdict": "red", "reason": reason, "at": "t",
+             "measures": {"warn:project.todo": {"status": "worse", "reason": reason}}}
+        tagged = ledger.rows_of(ctx, v, "p")
+        self.assertEqual([r["entry_id"] for r in tagged], ["measure:warn:project.todo"])
+        rows = tagged + [dict(tagged[0], unit="b")]
+        self.assertEqual(ledger.proposals([], rows), [])
+        self.assertEqual(len(ledger.proposals([], [dict(r, entry_id="") for r in rows])), 1)
+
     def test_process_reds_are_not_proposed(self):
         rows = [row("r1", "a", "uncommitted changes"), row("r1", "b", "uncommitted changes"),
                 row("r1", "c", "HEAD does not contain the base 1a2b3c4d5e6f"),
@@ -205,9 +216,10 @@ class PracticeFindingsTest(Case):
     def test_practice_reds_are_covered_and_findings_are_recorded(self):
         self.assertEqual(self.stop("a", "def f():\n    print(1)\n")["verdict"], "red")
         self.assertEqual(self.stop("b", "def g():\n    print(2)\n    print(3)\n")["verdict"], "red")
-        self.assertEqual(self.stop("c", "# TODO later\n")["verdict"], "green")
+        self.stop("c", "# TODO later\n")  # green, or red by the warn ratchet where measures exist
         rows = ledger.read(ledger.project_key(self.f.integ), self.f.home / "ledger.sqlite")
-        self.assertEqual(sorted((r["unit"], r["kind"], r["entry_id"], r["count"]) for r in rows),
+        self.assertEqual(sorted((r["unit"], r["kind"], r["entry_id"], r["count"]) for r in rows
+                                if r["unit"] != "c" or r["kind"] == "finding"),
                          [("a", "finding", "project.no-print", 1), ("a", "red", "project.no-print", 1),
                           ("b", "finding", "project.no-print", 2), ("b", "red", "project.no-print", 1),
                           ("c", "finding", "project.todo", 1)])
