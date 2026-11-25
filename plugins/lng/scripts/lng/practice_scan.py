@@ -52,7 +52,8 @@ def scan_all(entries, root, adapter, files=None, known_ids=()):
     `tracked_files(root)`). A result is {"status": "ok"|"skipped"|"error", "reason"?, "findings",
     "suppressed", "skipped_files"}. A skipped scan of an engine in practice.require becomes "error".
     Findings under a valid `lng-allow` move to "suppressed"; malformed markers are findings of
-    suppress.SUPPRESSION_ID, added to that entry's result or to a result of their own ("builtin": True).
+    suppress.SUPPRESSION_ID, added to that entry's result (only in the files the entry applies to) or to a
+    result of their own ("builtin": True), and none when practice.off turns the entry off.
     Callers decide which entries to pass (practice.off applied, only verified ones for the gate). A marker's
     id is known when it is a scanned entry, a practice.off id or in `known_ids`: pass every catalog id there,
     so that a marker for an entry left out of this scan (unverified, say) is not called malformed."""
@@ -77,6 +78,14 @@ def scan_all(entries, root, adapter, files=None, known_ids=()):
     known = {e["id"] for e in entries} | _off_ids(adapter) | set(known_ids) | {suppress.SUPPRESSION_ID}
     allows, malformed = suppress.collect(root, classified[0], known)
     suppress.apply(results, allows)
+    # Malformed markers belong to the suppression entry: when it is scanned, only in the files it applies to
+    # (its exclude keeps docs and the catalog out); when practice.off turns it off, nowhere; otherwise (no such
+    # entry, or one the caller left out) in every readable file, as a builtin result.
+    own_entry = next((e for e in entries if e["id"] == suppress.SUPPRESSION_ID), None)
+    if suppress.SUPPRESSION_ID in _off_ids(adapter):
+        malformed = []
+    elif own_entry is not None:
+        malformed = [f for f in malformed if fits(own_entry, f["file"])]
     if malformed:
         own = results.setdefault(suppress.SUPPRESSION_ID, {
             "status": "ok", "findings": [], "suppressed": [], "skipped_files": len(classified[1]), "builtin": True})

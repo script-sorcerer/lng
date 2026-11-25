@@ -21,20 +21,6 @@
   "test_def": "^\\s*#\\[(?:tokio::)?test\\]",
   "test_start": "^\\s*#\\[(?:tokio::)?test\\]",
   "assertion": "\\b(?:assert|assert_eq|assert_ne|assert_matches|debug_assert|panic)!|#\\[should_panic|\\.unwrap\\(\\)|\\.expect\\(",
-  "rules": [
-    {
-      "id": "skip",
-      "pattern": "#\\[ignore\\b"
-    },
-    {
-      "id": "catch-all",
-      "pattern": "\\bcatch_unwind\\b"
-    },
-    {
-      "id": "trivial-assertion",
-      "pattern": "\\bassert!\\(\\s*true\\s*\\)|\\bassert_eq!\\(\\s*([^,()]+?)\\s*,\\s*\\1\\s*\\)"
-    }
-  ],
   "snapshots": {
     "patterns": [
       "**/snapshots/*.snap"

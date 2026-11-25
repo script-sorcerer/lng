@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 
 from fixture import sh, unit
-from test_practice import PracticeCase, entry
+from test_practice import PracticeCase, base_entries, base_for, entry, own
+
+from lng import graph  # noqa: E402  (test_practice puts scripts/ on sys.path)
 
 WAIT = "lng.wait-without-timeout"
 RU_PROBLEM = ("## Problem\n\nОжидание без таймаута вешает проверку: сервис ждёт ответа вечно.\n\n"
@@ -57,8 +59,9 @@ class IndexTest(IndexCase):
         self.assertEqual(path.parent, self.f.home / "practice")
         con = sqlite3.connect(path)
         self.assertEqual(con.execute("SELECT schema_version, digest FROM meta").fetchall(), [(1, path.stem)])
-        self.assertEqual(con.execute("SELECT count(*) FROM entries").fetchone()[0], 6)
-        self.assertEqual(con.execute("SELECT count(*) FROM entries_fts").fetchone()[0], 6)
+        count = len(base_entries()) + len(layer_files())
+        self.assertEqual(con.execute("SELECT count(*) FROM entries").fetchone()[0], count)
+        self.assertEqual(con.execute("SELECT count(*) FROM entries_fts").fetchone()[0], count)
         self.assertEqual(list(path.parent.glob("*.sqlite*")), [path])
         self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
@@ -104,8 +107,10 @@ class FallbackTest(IndexCase):
                 self.assertEqual(notice, "")
                 self.assertIn("LNG_NO_FTS=1", scan_notice)
                 self.assertEqual(len(scan_notice.strip().splitlines()), 1)
-        self.assertEqual(self.ids("for", "src/x.py")[0],
-                         [WAIT, "project.zeta", "project.alpha", "project.ru-timeout", "project.beta"])
+        got = self.ids("for", "src/x.py")[0]
+        self.assertEqual(own(got), ["project.zeta", "project.alpha", "project.ru-timeout", "project.beta"])
+        self.assertEqual([i for i in got if i.startswith("lng.")], base_for("src/x.py"))
+        self.assertIn(WAIT, got)
 
     def test_scan_search_finds_the_same_entries(self):
         for query in ("prints", "print leak", "compose wait", "таймаут", "bind"):
@@ -116,7 +121,7 @@ class FallbackTest(IndexCase):
                 self.assertEqual(sorted(scan), sorted(fts))
                 self.assertIn("scanning", notice)
         self.assertEqual(self.ids("search", "nothing-like-this")[0], [])
-        self.assertEqual(self.ids("search", "print leak", no_fts=True)[0], ["project.alpha", "project.zeta"])
+        self.assertEqual(own(self.ids("search", "print leak", no_fts=True)[0]), ["project.alpha", "project.zeta"])
 
     def test_an_unusable_index_dir_falls_back_to_the_scan(self):
         expected = self.ids("for", "src/x.py")[0], self.ids("search", "prints")[0]
@@ -147,7 +152,7 @@ class FallbackTest(IndexCase):
         path = self.f.repo / ".claude/lng.json"
         path.write_text(json.dumps({"version": 1, "checks": {}, "practice": {
             "off": [{"id": WAIT, "reason": "no compose"}]}}))
-        self.assertEqual(self.ids("search", "compose")[0], [])
+        self.assertNotIn(WAIT, self.ids("search", "compose")[0])
 
 
 class ContractTest(IndexCase):
@@ -172,13 +177,15 @@ class ContractTest(IndexCase):
         self.commit_layer()
         c = self.contracts([unit("a", ["src/**"]), unit("b", ["crates/**"]), unit("c", ["docs/a.txt"])])
         expected, _ = self.ids("for", "src/**")
-        self.assertEqual([e["id"] for e in c["a"]["practice"]["entries"]], expected)
-        self.assertEqual(c["a"]["practice"]["more"], [])
+        self.assertEqual([e["id"] for e in c["a"]["practice"]["entries"]], expected[:graph.PRACTICE_CAP])
+        self.assertEqual(c["a"]["practice"]["more"], expected[graph.PRACTICE_CAP:])
         zeta = next(e for e in c["a"]["practice"]["entries"] if e["id"] == "project.zeta")
         self.assertEqual(zeta, {"id": "project.zeta", "title": "no print", "severity": "error",
                                 "after": "def f():\n    return 1\n"})
-        self.assertEqual([e["id"] for e in c["b"]["practice"]["entries"]], [WAIT, "project.rusty"])
-        self.assertEqual(c["c"]["practice"], {"entries": [], "more": []})
+        self.assertEqual(own(e["id"] for e in c["b"]["practice"]["entries"]), ["project.rusty"])
+        self.assertIn(WAIT, [e["id"] for e in c["b"]["practice"]["entries"]])
+        self.assertEqual(own(e["id"] for e in c["c"]["practice"]["entries"]), [])
+        self.assertEqual([e["id"] for e in c["c"]["practice"]["entries"]], base_for("docs/a.txt"))
 
     def test_the_contract_caps_entries_and_truncates_after(self):
         long_after = "".join(f"x{i} = {i}\n" for i in range(60))
@@ -188,8 +195,8 @@ class ContractTest(IndexCase):
         ids = [e["id"] for e in c["entries"]] + c["more"]
         expected, _ = self.ids("for", "src/**")
         self.assertEqual(ids, expected)
-        self.assertEqual(len(c["entries"]), 12)
-        self.assertEqual(len(c["more"]), len(expected) - 12)
+        self.assertEqual(len(c["entries"]), graph.PRACTICE_CAP)
+        self.assertEqual(len(c["more"]), len(expected) - graph.PRACTICE_CAP)
         m = next(e for e in c["entries"] if e["id"] == "project.m00")
         lines = m["after"].splitlines()
         self.assertEqual(len(lines), 41)
@@ -218,7 +225,8 @@ class ContractTest(IndexCase):
         self.assertTrue(lines[0].startswith("final: red"), r.stdout)
         self.assertIn("checklists for the 2 changed files", r.stdout)
         shown = [line.split()[1] for line in lines if line.split()[:1] in (["error"], ["warn"], ["review"])]
-        self.assertEqual(shown, sorted([WAIT, "project.zeta", "project.alpha", "project.beta", "project.ru-timeout"]))
+        self.assertEqual(own(shown), sorted(["project.zeta", "project.alpha", "project.beta", "project.ru-timeout"]))
+        self.assertEqual([i for i in shown if i.startswith("lng.")], sorted(set(base_for("src/x.py", "src/y.py"))))
         self.assertIn("- Is SQL bound?", r.stdout)
         self.assertIn("- Does every `compose up` that uses `--wait` also set `--wait-timeout`?", r.stdout)
         self.assertNotIn("Rusty check?", r.stdout)

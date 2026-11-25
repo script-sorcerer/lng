@@ -1,9 +1,15 @@
 import json
 import os
 import stat
+import sys
 import unittest
+from pathlib import Path
 
 from fixture import Case, base_adapter, sh, unit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+from lng import practice as practice_mod  # noqa: E402  imported after the sys.path insert
 
 PY_BEFORE = "def f():\n    print('debug')\n"
 PY_AFTER = "def f():\n    return 1\n"
@@ -21,6 +27,21 @@ def entry(uid="project.no-print", before=PY_BEFORE, after=PY_AFTER, file="src/x.
         f"## Before\n\n```py file={file}\n{before}```\n\n"
         f"## After\n\n```py file={file}\n{after}```\n\n"
         "## Checklist\n\n- No print left?\n"))
+
+
+def base_entries():
+    entries, errors = practice_mod.load_layers()
+    assert not errors, errors
+    return entries
+
+
+def base_for(*paths):
+    """The base catalog's ids for paths, in `lng practice for` order: the tests do not pin the catalog's size."""
+    return [e["id"] for e in practice_mod.entries_for(base_entries(), paths)]
+
+
+def own(ids):
+    return [i for i in ids if not i.startswith("lng.")]
 
 
 class PracticeCase(Case):
@@ -120,8 +141,10 @@ class VerifyTest(PracticeCase):
     def test_base_catalog_verifies(self):
         r = self.practice("verify")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        statuses = dict(line.split()[1::-1] for line in r.stdout.split("verify:")[0].splitlines())
+        mechanical = {e["id"] for e in base_entries() if e["engine"] != "review"}
+        self.assertEqual({i for i, s in statuses.items() if s == "pass"}, mechanical)
         self.assertIn("pass     lng.wait-without-timeout", r.stdout)
-        self.assertNotIn("fail", r.stdout.split("verify:")[0])
 
     def test_before_that_does_not_trigger_fails(self):
         self.layer({"x.md": entry(before="def f():\n    return 2\n")})
@@ -162,12 +185,13 @@ class VerifyTest(PracticeCase):
         self.assertEqual(self.practice("verify").returncode, 0)
         cache = self.f.home / "practice" / "verify"
         first = set(os.listdir(cache))
-        self.assertEqual(len(first), 2)
+        mechanical = sum(e["engine"] != "review" for e in base_entries())
+        self.assertEqual(len(first), mechanical + 1)
         self.assertEqual(self.practice("verify").returncode, 0)
         self.assertEqual(set(os.listdir(cache)), first)
         self.layer({"x.md": entry(after="def f():\n    print(2)\n")})
         self.assertEqual(self.practice("verify").returncode, 1)
-        self.assertEqual(len(os.listdir(cache)), 3)
+        self.assertEqual(len(os.listdir(cache)), mechanical + 2)
 
 
 class AdapterTest(PracticeCase):
@@ -199,7 +223,7 @@ class AdapterTest(PracticeCase):
         self.layer({"x.md": entry()})
         r = self.adapter_check()
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("practice 1 base and 1 project entries", r.stdout)
+        self.assertIn(f"practice {len(base_entries())} base and 1 project entries", r.stdout)
 
     def test_adapter_and_project_layer_are_in_lane_hold_by_default(self):
         r = self.f.plan([unit("a", [".claude/lng/practice/**"]), unit("b", ["src/**"]),
@@ -229,7 +253,8 @@ class PlanTest(PracticeCase):
         r = self.f.plan([unit("a", ["src/**"])])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         files, target = self.copied()
-        self.assertEqual(files, ["base/wait-without-timeout.md", "project/x.md"])
+        base = sorted(e["source"] for e in base_entries())
+        self.assertEqual(files, base + ["project/x.md"])
         self.assertFalse((target / "project/x.md").stat().st_mode & stat.S_IWUSR)
         self.assertEqual(json.loads((target / "off.json").read_text()), [])
         off = [{"id": "lng.wait-without-timeout", "reason": "no compose here"}]
@@ -238,7 +263,7 @@ class PlanTest(PracticeCase):
         r = self.f.plan([unit("a", ["src/**"])])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         files, target = self.copied()
-        self.assertEqual(files, ["project/x.md"])
+        self.assertEqual(files, [f for f in base if f != "base/wait-without-timeout.md"] + ["project/x.md"])
         self.assertIn("project.renamed", (target / "project/x.md").read_text())
         self.assertEqual(json.loads((target / "off.json").read_text()), off)
 
@@ -264,30 +289,38 @@ class ForAndShowTest(PracticeCase):
     def ids(self, *paths):
         r = self.practice("for", *paths, "--json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        return [e["id"] for e in json.loads(r.stdout)]
+        got = json.loads(r.stdout)
+        order = [(practice_mod.SEVERITY.index(e["severity"]), e["id"]) for e in got]
+        self.assertEqual(order, sorted(order), "sorted by severity, then id")
+        return [e["id"] for e in got]
 
     def test_for_matches_paths_and_languages_sorted_by_severity_then_id(self):
-        wait = "lng.wait-without-timeout"
-        self.assertEqual(self.ids("src/x.py"), [wait, "project.not-tests", "project.zeta", "project.alpha",
-                                                "project.beta"])
-        self.assertEqual(self.ids("src/x.rs"), ["project.rusty", "project.beta"])
-        self.assertEqual(self.ids("src/tests/t.py"), [wait, "project.zeta", "project.alpha", "project.beta"])
-        self.assertEqual(self.ids("docs/a.txt"), [])
+        cases = {"src/x.py": ["project.not-tests", "project.zeta", "project.alpha", "project.beta"],
+                 "src/x.rs": ["project.rusty", "project.beta"],
+                 "src/tests/t.py": ["project.zeta", "project.alpha", "project.beta"],
+                 "docs/a.txt": [], "ci/up.sh": []}
+        for path, mine in cases.items():
+            with self.subTest(path):
+                got = self.ids(path)
+                self.assertEqual(own(got), mine)
+                self.assertEqual([i for i in got if i.startswith("lng.")], base_for(path))
+        self.assertIn("lng.wait-without-timeout", self.ids("src/x.py"))
+        self.assertIn("lng.wait-without-timeout", self.ids("ci/up.sh"))
+        self.assertNotIn("lng.wait-without-timeout", self.ids("src/x.rs"))
         self.assertIn("project.rusty", self.ids("src/**"))
-        self.assertEqual(self.ids("ci/up.sh"), ["lng.wait-without-timeout"])
 
     def test_for_applies_practice_off(self):
         path = self.f.repo / ".claude/lng.json"
         path.write_text(json.dumps(dict(base_adapter(), practice={
             "off": [{"id": "lng.wait-without-timeout", "reason": "no compose"}]})))
-        self.assertEqual(self.ids("ci/up.sh"), [])
+        self.assertEqual(self.ids("ci/up.sh"), [i for i in base_for("ci/up.sh") if i != "lng.wait-without-timeout"])
         r = self.practice("show", "lng.wait-without-timeout")
         self.assertEqual(r.returncode, 0)
         self.assertIn("off: no compose", r.stdout)
 
     def test_a_bracket_in_a_file_name_is_literal(self):
         self.layer({"f.md": entry(uid="project.ts-only", languages=["node"], paths=["**/*.ts"], file="app/x.ts")})
-        self.assertEqual(self.ids("app/[id]/page.css"), [])
+        self.assertEqual(own(self.ids("app/[id]/page.css")), [])
         self.assertIn("project.ts-only", self.ids("app/[id]/page.ts"))
         self.assertIn("project.ts-only", self.ids("app/**"))
 

@@ -2,8 +2,9 @@
 
 A finding is suppressed when its own line or the line before carries `lng-allow:` with a known entry id and
 a non-empty reason. A marker that breaks either rule suppresses nothing and is itself a finding of
-SUPPRESSION_ID, whether or not the catalog has that entry. Foreign suppressions (`noqa` and the like) are
-the base entry's business (ticket 19), not this module's.
+SUPPRESSION_ID. Foreign suppressions without a reason (`noqa` and the like) are found by that base entry's
+pattern, not by this module; `practice_scan.scan_all` limits the malformed markers to the files the entry
+applies to when it is scanned.
 """
 from pathlib import Path
 

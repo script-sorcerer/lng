@@ -12,7 +12,9 @@ SCOPES = {"base": "lng.", "project": "project."}
 ID_RE = re.compile(r"^(lng|project)\.[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEVERITY = ("error", "warn", "review")
 REQUIRED = ("id", "title", "languages", "paths", "severity", "engine", "origin", "occurrences")
-OPTIONAL = ("exclude", "rule", "justification")
+OPTIONAL = ("exclude", "rule", "justification", "integrity")
+INTEGRITY_FILES = ("tests", "code", "harness")
+RULE_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SECTIONS = ("Problem", "Before", "After", "Checklist")
 FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^##\s+(\S.*?)\s*$")
@@ -146,6 +148,12 @@ def _fields(meta, layer, table):
             errors += engines.validate_rule(engine, meta.get("rule"))
         if engine == "review" and meta.get("severity") != "review":
             errors.append("severity: a review entry has severity review")
+        regex = (meta.get("rule") or {}).get("regex") if engine == "pattern" and isinstance(meta.get("rule"), dict) else None
+        if isinstance(regex, dict):
+            allowed = set(table) if langs == ["any"] else set(langs if _strings(langs) else [])
+            errors += [f"rule.regex.{name}: not a profile in languages" for name in sorted(set(regex) - allowed)]
+    if "integrity" in meta:
+        errors += _integrity(meta["integrity"], engine)
     origin = meta.get("origin")
     if "origin" in meta and not ((isinstance(origin, str) and origin.strip()) or _strings(origin)):
         errors.append("origin: where the class was seen (a string or a list of strings)")
@@ -155,6 +163,20 @@ def _fields(meta, layer, table):
             errors.append("occurrences: a positive count")
         elif n < 2 and not (isinstance(meta.get("justification"), str) and meta["justification"].strip()):
             errors.append("occurrences: a class is two occurrences; a single one needs a justification")
+    return errors
+
+
+def _integrity(value, engine):
+    """`integrity: {files, name}`: the entry is also a static rule of test integrity (spec 9.4, 13.2)."""
+    if not isinstance(value, dict) or set(value) != {"files", "name"}:
+        return ["integrity: an object {files, name}"]
+    errors = []
+    if value["files"] not in INTEGRITY_FILES:
+        errors.append(f"integrity.files: one of {', '.join(INTEGRITY_FILES)}")
+    if not isinstance(value["name"], str) or not RULE_NAME_RE.match(value["name"]):
+        errors.append("integrity.name: the rule name test integrity reports, lowercase kebab")
+    if engine != "pattern":
+        errors.append("integrity: only a pattern entry is a static rule of test integrity")
     return errors
 
 

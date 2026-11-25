@@ -16,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import integrity_run as irun
+from . import integrity_static as static
 from . import practice
 from . import practice_engines as engines
 from . import practice_scan
@@ -24,6 +25,9 @@ from . import practice_suppress as suppress
 from .common import load, save
 
 SCHEMA = 1
+# The stubs a tests unit writes into its interface files are the point of the split (spec 9.2), not a stub left
+# behind: this entry's new findings there are not counted.
+STUB_ID = "lng.stub-left"
 SHOWN = 5
 TEXT_MAX = 200
 AFTER_LINES = 40  # as the contract cuts After (graph.AFTER_LINES)
@@ -192,7 +196,9 @@ def _check(ctx):
     if not entries:
         return {}, None
     known = {e["id"] for e in catalog} | off_ids
-    candidates = [e for e in entries if e["severity"] in ("error", "warn") and e["engine"] != "review"]
+    # An entry that is a static rule of test integrity (`integrity`) is left to that step when it owns it.
+    candidates = [e for e in entries if e["severity"] in ("error", "warn") and e["engine"] != "review"
+                  and not static.owned(e, adapter)]
     need = practice.required(adapter)
     summary = {"new": {}, "base": {}, "fixed": {}, "suppressed": {}, "skipped": [], "unverified": []}
     results, _ = practice.verify(candidates, need) if candidates else ([], True)
@@ -232,6 +238,10 @@ def _check(ctx):
     head_keys = keyed(at_head)
     base_keys = keyed(at_base, renames(root, base, head))
     new = [f for k, f in head_keys.items() if k not in base_keys]
+    stubs = test_stubs(ctx["unit"], new)
+    if stubs:
+        new = [f for f in new if f not in stubs]
+        summary["stubs"] = len(stubs)
     summary["base"] = _counts([f for k, f in head_keys.items() if k in base_keys])
     summary["fixed"] = _counts([f for k, f in base_keys.items() if k not in head_keys])
     summary["suppressed"] = {uid: len(r["suppressed"]) for uid, r in sorted(at_head.items()) if r.get("suppressed")}
@@ -244,6 +254,14 @@ def _check(ctx):
     if not red:
         return summary, None
     return summary, {"reason": _reason(lang, red), "evidence": _evidence(lang, red, by_id, summary)}
+
+
+def test_stubs(unit, findings):
+    """The findings of STUB_ID in the interface files of a `kind: tests` unit: the stubs it is there to write."""
+    if unit.get("kind") != "tests":
+        return []
+    files = {i.get("file") for i in unit.get("interface") or [] if isinstance(i, dict)}
+    return [f for f in findings if f["id"] == STUB_ID and f["file"] in files]
 
 
 def _reason(lang, red):
@@ -268,6 +286,8 @@ def _evidence(lang, red, by_id, summary):
             lines.append(msg(lang, "suppression", mark=suppress.MARK))
             continue
         lines.append(entry["sections"]["Problem"].strip())
+        if uid == suppress.SUPPRESSION_ID:
+            lines.append(msg(lang, "suppression", mark=suppress.MARK))
         after = entry["sections"]["After"]
         if after:
             ex = after[0]

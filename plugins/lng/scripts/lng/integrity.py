@@ -19,6 +19,7 @@ MESSAGES = {
     "en": {
         "tests_scope": "fix the tests inside the scope; never delete, skip or weaken a test to get green; ",
         "static": "static test rules failed: {rules}",
+        "static_catalog": "the practice catalog that holds the static test rules is invalid; the orchestrator re-runs lng plan",
         "scratch": "could not build the throwaway worktree at the base",
         "bootstrap": "the throwaway worktree at the base could not be prepared",
         "incomplete": "could not read every test result ({where}, report {report}); fix the test command or its output",
@@ -49,6 +50,7 @@ MESSAGES = {
     "ru": {
         "tests_scope": "исправь тесты внутри границ; никогда не удаляй, не пропускай и не ослабляй тест ради зелёного; ",
         "static": "статические правила тестов не прошли: {rules}",
+        "static_catalog": "каталог practice со статическими правилами тестов повреждён; оркестратор повторяет lng plan",
         "scratch": "не удалось создать временный worktree на базе",
         "bootstrap": "не удалось подготовить временный worktree на базе",
         "incomplete": "не удалось прочитать все результаты тестов ({where}, отчёт {report}); исправь команду тестов или её вывод",
@@ -135,8 +137,12 @@ def under_test(ctx, pack, info):
 
 def static_rules(ctx, cfg, pack, info):
     full = ctx["unit"]["tests"] in STRICT
+    entries, errors = st.catalog(ctx.get("run_dir"), ctx.get("adapter"))
+    if errors:
+        return problem(ctx, "static_catalog", "\n".join(errors)[:3000])
     found = st.hits(info["root"], info["base"], info["head"], info["tests"], ctx["files"],
-                    {"base": info["at_base"], "head": info["at_head"]}, under_test(ctx, pack, info), pack, full)
+                    {"base": info["at_base"], "head": info["at_head"]}, under_test(ctx, pack, info), pack, full,
+                    entries)
     if found:
         return problem(ctx, "static", evidence(found), rules=", ".join(sorted({x[0] for x in found})))
     return None

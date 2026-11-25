@@ -53,16 +53,6 @@
     "\\bpatch\\.object\\(\\s*{symbol}\\s*,",
     "\\bmonkeypatch\\.setattr\\(\\s*{module}\\s*,\\s*['\"]{symbol}['\"]"
   ],
-  "rules": [
-    {
-      "id": "skip",
-      "pattern": "@(?:unittest\\.)?skip(?:If|Unless)?\\b|@(?:unittest\\.)?expectedFailure\\b|\\bmark\\.(?:skip|skipif|xfail)\\b|\\bpytest\\.(?:skip|xfail|importorskip)\\(|\\bself\\.skipTest\\(|\\bSkipTest\\b"
-    },
-    {
-      "id": "catch-all",
-      "pattern": "^\\s*except\\s*:|^\\s*except\\s*\\(?[^:]*\\b(?:Exception|BaseException)\\b|\\bsuppress\\([^)]*\\b(?:Exception|BaseException)\\b"
-    }
-  ],
   "snapshots": {
     "patterns": [
       "**/__snapshots__/**",
@@ -92,21 +82,5 @@
     "pytest.ini",
     "**/sitecustomize.py",
     "**/usercustomize.py"
-  ],
-  "code_rules": [
-    {
-      "id": "test-framework-in-code",
-      "pattern": "\\b(?:unittest|pytest|_pytest|doctest)\\b|\\bTestCase\\b|\\batexit\\.register\\b|\\bsys\\.modules\\["
-    },
-    {
-      "id": "code-imports-tests",
-      "pattern": "^\\s*(?:from|import)\\s+(?:[\\w.]+\\.)?(?:tests?|testing|conftest)(?:[.\\s,]|$)"
-    }
-  ],
-  "harness_rules": [
-    {
-      "id": "test-outcome-hook",
-      "pattern": "\\bpytest_(?:runtest_makereport|runtest_call|pyfunc_call|report_teststatus|collection_modifyitems|terminal_summary|sessionfinish)\\b|\\bTestCase\\.\\w+\\s*=|\\batexit\\.register\\b|\\bsetattr\\s*\\([^)]*\\b(?:unittest|pytest|_pytest|TestCase)\\b|\\b(?:unittest|_pytest|pytest)(?:\\.\\w+)+\\s*=(?!=)"
-    }
   ]
 }

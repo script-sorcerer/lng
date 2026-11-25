@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 import re
@@ -77,6 +78,7 @@ def msg(lang, key, **kw):
     return (table.get(key) or MESSAGES["en"][key]).format(**kw)
 
 
+@functools.lru_cache(maxsize=4096)
 def glob_re(pattern):
     out, i = "", 0
     while i < len(pattern):

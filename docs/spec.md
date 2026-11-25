@@ -217,7 +217,7 @@ Each language profile lists cheap, deterministic rules for test files:
 - deleted tests;
 - mass-updated snapshots.
 
-A hit is red, with the rule and line as evidence. These rules move into the practice catalog (section 13.11).
+A hit is red, with the rule and line as evidence. The line rules (skip and `.only`, a blanket catch, trivial assertions in Node and Rust, the framework in product code, product code importing tests, hooks on test outcomes) live in the practice catalog as entries with an `integrity` field (13.2, 13.11). Test integrity reads them from the run's catalog copy, with the base layer for an id the copy lacks; an id in `practice.off` is off here too. It keeps its own file selection: the added lines of test files (`integrity.files: tests`, modes `required` and `mutation`), of other changed files (`code`), or of harness files and test files (`harness`), comments stripped, the regex of the `tests.static` profile, reported under `integrity.name`. Assertions, mocks of the module under test, deleted tests and snapshots stay in the profile: they are not line rules.
 
 ### 9.5 Mutations on changed lines
 
@@ -335,7 +335,8 @@ Fields:
 - `engine`: exactly one, from 13.3;
 - `rule`: the engine's options, with a fixed shape per engine;
 - `origin`: where the class was seen (a review note, issue, commit, run id). Required;
-- `occurrences`: the observed count. A class is two occurrences; a single occurrence needs `justification`.
+- `occurrences`: the observed count. A class is two occurrences; a single occurrence needs `justification`;
+- `integrity` (optional, pattern entries only): `{files: "tests"|"code"|"harness", name}`. The entry is also a static rule of test integrity (9.4), reported there under `name`. The whole-tree step (13.5) leaves an entry of `code` or `harness` to test integrity always, because only the adapter's `tests.patterns` tell those files from tests, and an entry of `tests` when the adapter names `tests.static`. Severity governs only the whole-tree step: in test integrity a hit is red.
 
 Discovery reads every `*.md` in a layer directory except `README.md` and directories that start with `_`. A file without valid frontmatter is an error, never silently skipped.
 
@@ -343,7 +344,7 @@ Discovery reads every `*.md` in a layer directory except `README.md` and directo
 
 | Engine | `rule` | What it does |
 |---|---|---|
-| `pattern` | `{regex, flags?}` | A line regex over the files that match `paths` minus `exclude`, run in-process. |
+| `pattern` | `{regex, flags?}` | A line regex over the files that match `paths` minus `exclude`, run in-process. `regex` may be an object of profile name to regex (each name in `languages`): a file gets the regexes of the profiles whose sources match it, and a file of no listed profile gets none. This keeps one id for a class whose forms differ per language. |
 | `structural` | `{language, rule}` (an ast-grep rule as JSON) | Runs `ast-grep` with JSON output. One rule format covers more than twenty languages through tree-sitter. Optional tool: without it, the entry is `skipped` with the reason, never `pass`. `practice.require: ["structural"]` in the adapter makes a missing tool red. |
 | `command` | `{cmd, parse}` | Any project tool (a linter, a script). `parse` is a regex with the groups `file`, `line` and `msg`. This is how a project linter feeds the same baseline and suppression logic. |
 | `review` | none | No mechanical check. The checklist reaches the worker and the final report. |
@@ -369,7 +370,9 @@ This replaces the choice between "added lines only" (misses regressions outside 
 
 A finding is suppressed only by `lng-allow: <id> <reason>` on the same line or the line before. The id must be a known entry, and the reason must not be empty. A suppression that breaks this is itself a finding of `lng.suppression-without-reason`.
 
-The same base entry also catches foreign suppressions without a reason text, in every profile's comment forms: `noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `#[allow(...)]`, `NOLINT`, `//nolint`, `@SuppressWarnings`, `#pragma warning disable`. Like any finding, only new ones are red. The number of suppressions is also a built-in measure (13.8).
+The same base entry also catches foreign suppressions without a reason text, in every profile's comment forms: `noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `#[allow(...)]`, `NOLINT`, `//nolint`, `@SuppressWarnings`, `#pragma warning disable`. The reason is text after the suppression on the same line (ESLint's `-- reason`, Rust's `reason = "..."`); a suppression with nothing after it is a finding. Like any finding, only new ones are red. The number of suppressions is also a built-in measure (13.8).
+
+Malformed `lng-allow` markers are found by lng itself, not by the entry's regex. When the entry is scanned, they count only in the files the entry applies to, so its `exclude` keeps documentation (`**/*.md`) and the catalog out; when `practice.off` turns it off, they do not count; without the entry (or when it is not verified) they count in every file.
 
 ### 13.7 Layers and no weakening
 
@@ -420,6 +423,13 @@ Each entry is checked by `verify` and by a planted-violation test.
 | `lng.test-outcome-hook`, `lng.test-framework-in-code`, `lng.code-imports-tests` | pattern, per profile | error |
 
 The last row comes from `packs/*/tests.json` (`rules`, `code_rules`, `harness_rules`). Test integrity (section 9) then reads its static rules from the catalog, so there is one rule system. `tests/test_redteam.py` stays green unchanged.
+
+As built (ticket 19):
+- The former `rules` are `lng.skipped-test` (`skip`), `lng.focused-test` (`only`), `lng.test-catch-all` (`catch-all`, severity `warn` in the whole-tree step: a test that catches one error to inspect it has the same line form) and `lng.test-trivial-assertion` (`trivial-assertion`), with `integrity.files: tests`. The former `code_rules` and `harness_rules` are the last row, with `integrity.files` `code` and `harness`; the whole-tree step never scans them (13.2).
+- `lng.empty-catch` is a pattern entry: one-line empty handlers only. A structural entry would be `skipped` on every machine without ast-grep and add a "Not checked" line to every unit; a project with the tool can add one.
+- `lng.stub-left` is not counted in the interface files of a `kind: tests` unit: there the stubs are the point (9.2).
+- A comment on the same line counts as the reason for `lng.ignored-failure` and `lng.empty-catch`, as for suppressions.
+- The cost on `adam-ai-client` and on this repository is in `docs/internals.md` (Practice, Cost).
 
 ### 13.12 Not adopted and known limits
 
