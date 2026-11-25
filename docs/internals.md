@@ -239,16 +239,31 @@ Cost: `practice_scan.scan_all` with every mechanical base entry, the pattern eng
 
 | Repository | Files (readable) | Scan |
 |---|---|---|
-| `adam-ai-client` at `eaea11bc` | 435 (402; 33 binary) | 0.57 s |
-| lng at this commit | 96 (96) | see the row below the table |
+| `adam-ai-client` at `eaea11bc` | 435 (402; 33 binary) | 0.62 s |
+| lng at `47af23f` (this branch) | 94 (94) | 0.15 s |
 
 Findings per entry (whole tree, before any baseline; `owned` entries included, though the gate leaves them to test integrity):
 
 | Entry | Severity | client | lng |
 |---|---|---|---|
-FINDINGS_TABLE
+| `lng.code-imports-tests` | error | 0 | 0 |
+| `lng.debug-output` | warn | 7 | 0 |
+| `lng.empty-catch` | error | 3 | 0 |
+| `lng.focused-test` | error | 0 | 0 |
+| `lng.ignored-failure` | error | 0 | 0 |
+| `lng.secret-literal` | error | 0 | 0 |
+| `lng.skipped-test` | error | 1 | 9 |
+| `lng.sleep-in-tests` | error | 10 | 5 |
+| `lng.stub-left` | error | 0 | 0 |
+| `lng.suppression-without-reason` | error | 5 | 48 |
+| `lng.test-catch-all` | warn | 4 | 0 |
+| `lng.test-framework-in-code` | error | 0 | 5 |
+| `lng.test-outcome-hook` | error | 0 | 3 |
+| `lng.test-trivial-assertion` | error | 0 | 0 |
+| `lng.todo-without-ticket` | warn | 0 | 1 |
+| `lng.wait-without-timeout` | error | 0 | 1 |
 
-Tuning from the client: `lng.secret-literal` had 6 hits, all Cyrillic fake passwords in Rust test modules, so an assigned value must be ASCII (0 now); `lng.debug-output` dropped `eprintln!` (the client's logger writes with it). The rest are real instances of their class on legacy code; only new ones are red. `lng.suppression-without-reason` finds 41 bare `# noqa: E402` in lng's own tests, which is the rule as specified (13.6), so new lng code gives the reason. `lng.test-framework-in-code` finds 5 lines in lng's own integrity code that name `unittest`: the reason the `code` class is never scanned over the whole tree.
+Tuning from the client: `lng.secret-literal` had 6 hits, all Cyrillic fake passwords in Rust test modules, so an assigned value must be ASCII (0 now); `lng.debug-output` dropped `eprintln!` (the client's logger writes with it). The rest are real instances of their class on legacy code; only new ones are red: an `error` entry in the practice step, a `warn` entry through the built-in ratchet (`warn:<id>`, tolerance 0, ticket 20). So `warn` marks an entry whose old findings may stay, not one whose new findings pass; the gate and measure fixtures that print or leave a TODO turn `lng.debug-output` and `lng.todo-without-ticket` off. `lng.suppression-without-reason` finds 48 bare `# noqa: E402` (and similar) in lng's own tests, which is the rule as specified (13.6), so new lng code gives the reason. `lng.test-framework-in-code` finds 5 lines in lng's own integrity code that name `unittest`: the reason the `code` class is never scanned over the whole tree. The one `lng.todo-without-ticket`, the one `lng.wait-without-timeout` and four of the five `lng.sleep-in-tests` are planted lines in the case table of `tests/test_practice_base.py`, inside string literals: the pattern engine reads lines, not syntax.
 
 ### Ledger and proposals — `practice_ledger.py`
 
