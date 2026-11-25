@@ -254,6 +254,17 @@ For risky work, the person reads the tests, not the code. Tests are shorter, and
 
 Red first and mutations prove that tests are sensitive to the implementation, not that they check the right behaviour. If the test author misreads the spec, the tests and the implementation can be wrong together. Only mechanisms A and B address that, and B only for lanes 2 and 3.
 
+Known gaps, found by a red team and left open on purpose:
+- Trust boundary. Workers run as the same user as lng. The gate audits each worker's transcript and is red when it touches the run directory (other than reading its own contract) or runs an orchestrator command (`lng merge`, `approve`, `equivalent`, `evidence` and so on). A script that writes there without naming the path still gets through. lng stops mistakes and lazy gaming, not a worker that sets out to forge a verdict.
+- Old tests whose expected values change. In lane 1, a worker can rewrite an old assertion to match broken code: no person reads that diff. Lanes 2–3 show it in `tests-review`, and mode `mutation` often catches it.
+- Static rules are pattern lists. Framework patching through computed names (`getattr(__import__("unit" + "test"), ...)`) passes them.
+- A test that checks the source text, or a hash of it, instead of behaviour passes red first and kills mutants. Only mechanisms A and B catch it.
+- Python stubs that bind a real callable (`parse = float`, re-exports, decorators) pass the stub check. The tests unit still has to fail on its stubs, so this gains little.
+- An implementation unit's scope is not checked against test patterns. The planner keeps test files out of `I`'s scope; frozen tests cover only test files that exist at `I`'s base.
+- Moving a test file in mode `none` is red ("tests that existed at the base are gone"), because ids carry the module path and renames are not followed.
+- The suite at the base runs at every gate that runs tests. For a slow suite, `tests.compare_suite: false` turns that off, and with it the check for tests that vanish from unchanged files.
+- Test runs use a tree without `.git`. A suite that needs git sets `tests.git: true`, and a test can then tell the red-first graft from the head.
+
 ## 10. Graph
 
 - `lng plan <file>` validates the graph:

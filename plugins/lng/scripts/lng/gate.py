@@ -5,6 +5,7 @@ from pathlib import Path
 
 from . import adapter as adapters
 from . import integrity, runners, services
+from . import integrity_blind as blind
 from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, load, matches, msg, now, out,
                      save, trace)
 
@@ -89,6 +90,9 @@ def evaluate(ctx, cache=None):
     problem = structure(ctx, v)
     if problem:
         return red(problem)
+    touched = blind.run_state_hits(ctx.get("transcript"), str(Path(ctx["unit_dir"]) / f"{unit['id']}.json"))
+    if touched:
+        return red({"reason": msg(ctx["lang"], "run_state", n=len(touched)), "evidence": "\n".join(touched[:20])})
     v["lane"] = ctx["lane"] = adapters.lane(ctx["adapter"], ctx["files"])
     problem = services.bootstrap(ctx)
     if problem:

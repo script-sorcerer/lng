@@ -20,6 +20,11 @@ VALUED = {"-g", "--glob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", 
           "-f", "--file", "--max-depth", "-d", "-M", "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
           "-mindepth", "-newer", "-size", "-mtime", "-E", "--exclude", "--exclude-dir", "--include"}
 FILTERS = {"-g", "--glob", "-name", "-iname", "--include"}
+COPIERS = {"cp", "rsync", "tar", "zip", "ditto", "scp", "cpio"}
+GIT_CONTENT = {"log", "whatchanged", "show", "diff", "archive"}
+NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--shortstat", "--numstat", "--summary",
+            "--oneline", "--format", "--pretty"}
+COMMIT_MESSAGE = re.compile(r"""(\bgit\s+commit\b[^|;&]*?\s-[a-zA-Z]*m\s*)("[^"$`\\]*"|'[^']*')""")
 WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec"}
 TRANSCRIPTS = "/.claude/projects/"
 
@@ -152,7 +157,7 @@ def program(words):
     words = [w for w in words if not re.match(r"^\w+=", w)]
     while words and os.path.basename(words[0]) in WRAPPERS:
         words = [w for w in words[1:] if not w.startswith("-")] if words[0] == "xargs" else words[1:]
-    if len(words) > 1 and words[0] == "git" and words[1] in ("grep", "log"):
+    if len(words) > 1 and words[0] == "git" and (words[1] == "grep" or words[1] in GIT_CONTENT):
         return [f"git-{words[1]}"] + words[2:]
     return words
 
@@ -162,8 +167,20 @@ def searched(words):
     flags = [a for a in args if a.startswith("-")]
     recursive = name != "grep" and name not in ("egrep", "fgrep") or any(
         f in ("--recursive", "-R") or (re.match(r"^-[a-zA-Z]+$", f) and set(f) & {"r", "R"}) for f in flags)
-    if name == "git-log":
-        return ("**", None) if {"-p", "--patch", "-u"} & set(flags) and "--" not in args else None
+    if name[4:] in GIT_CONTENT and name.startswith("git-"):
+        patch = name in ("git-show", "git-diff", "git-archive") or any(
+            f in ("-p", "--patch", "-u", "--patch-with-stat", "--patch-with-raw", "--cc", "-c")
+            or re.match(r"^(-U\d*|--unified(=\d+)?)$", f) for f in flags)
+        quiet = any(f.split("=", 1)[0] in NO_PATCH for f in flags) and not any(
+            f in ("-p", "--patch", "--patch-with-stat") for f in flags)
+        if not patch or quiet:
+            return None
+        if "--" in args:
+            return [(x, None) for x in args[args.index("--") + 1:]] or ("**", None)
+        revs = [x for x in args if not x.startswith("-")]
+        return None if revs and all(":" in x for x in revs) else ("**", None)
+    if name in COPIERS:
+        return [(x, None) for x in args if not x.startswith("-")]
     if name not in SEARCHERS and name != "git-grep" or not recursive:
         return None
     paths, pattern, skip, expression = [], None, False, False
@@ -190,6 +207,7 @@ def searched(words):
 
 def bash_hit(scope, command, cwd):
     home = os.path.expanduser("~")
+    command = COMMIT_MESSAGE.sub(r"\1''", command)
     for h in scope.hidden:
         if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", command):
             return h
@@ -260,3 +278,29 @@ def audit(transcript, root, files, blind, own=None):
         return None
     scope = Scope(root, sorted(f for f in files if matches(f, blind)), blind)
     return [h for name, args in calls if isinstance(args, dict) for h in [hit(scope, name, args, transcript, own)] if h]
+
+
+WRITES = re.compile(r"\bchmod\b|\bchown\b|>|\btee\b|\bsed\s+-i|\b(?:cp|mv|rm|ln|touch|install|dd|truncate|rsync)\b"
+                    r"|\b(?:python3?|perl|ruby|node|bash|sh|zsh)\b")
+ORCHESTRATOR = re.compile(r"(?:^|[\s;&|(`$])(?:lng|lng_cli\.py)\s+(?!adapter\b|--help\b|-h\b)[a-z][\w-]*")
+
+
+def run_state_hits(transcript, own):
+    """Tool calls of a worker that touch lng run state (contracts, verdicts, approvals, marks) or run lng commands
+    that only the orchestrator runs. Reading its own contract is fine. Best effort: a script can still hide it."""
+    calls = tool_calls(transcript) if transcript else None
+    found = []
+    for name, args in calls or []:
+        if not isinstance(args, dict):
+            continue
+        texts = list(strings(args))
+        text = json.dumps(args, ensure_ascii=False)[:200]
+        command = args.get("command") if name == "Bash" and isinstance(args.get("command"), str) else ""
+        if command and ORCHESTRATOR.search(command):
+            found.append(f"{name} {text} runs an orchestrator command")
+            continue
+        own_only = not any(run_state(t, own) for t in texts)
+        touched = any(run_state(t, None) for t in texts)
+        if touched and not (own_only and (name in READS or name in AREAS or (command and not WRITES.search(command)))):
+            found.append(f"{name} {text} touches lng run state")
+    return found

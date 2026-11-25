@@ -187,6 +187,32 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(v["verdict"], "red", v)
         self.assertNotIn(True, [c.get("cached") for c in v["checks"] if c["name"] == "guard"])
 
+    def worker_with_calls(self, *commands, tool="Bash"):
+        self.f = self.fixture(split_adapter())
+        self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"])]).returncode, 0)
+        d = self.f.dispatch()["dispatch"][0]
+        own = d["prompt"].split()[1]
+        wt = self.f.worker(self.contract(d)["base"])
+        self.f.commit(wt, "lib/b.txt", "a\n")
+        calls = [{"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"x{n}", "name": tool,
+             "input": {"command": c.format(own=own)} if tool == "Bash" else {"file_path": c.format(own=own)}}]}}
+            for n, c in enumerate(commands)]
+        self.f.gate(wt, d["prompt"], said="DONE a", transcript=self.f.transcript(d["prompt"], calls))
+        return self.f.verdict("a")
+
+    def test_worker_reading_its_contract_is_green(self):
+        self.assertEqual(self.worker_with_calls("cat {own}", "jq .done {own}")["verdict"], "green")
+        self.assertEqual(self.worker_with_calls("{own}", tool="Read")["verdict"], "green")
+
+    def test_worker_touching_run_state_or_running_orchestrator_commands_is_red(self):
+        for cmd in ("chmod 644 {own}", "python3 -c \"open('{own}','w')\"", "lng equivalent --run r1 --unit a --mutant m1",
+                    "cat ~/.cache/lng/runs/r1/units/a.verdict.json", "lng approve --run r1 --unit a --quote yes"):
+            with self.subTest(cmd=cmd):
+                v = self.worker_with_calls(cmd)
+                self.assertEqual(v["verdict"], "red", v)
+                self.assertIn("orchestrator", v["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

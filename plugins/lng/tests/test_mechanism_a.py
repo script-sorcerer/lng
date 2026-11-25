@@ -139,7 +139,7 @@ class BlindTest(GateCase):
     def test_reading_other_units_run_state_is_red(self):
         v, out = self.run_t(("Bash", {"command": f"cat {self.f.home}/runs/r1/units/i.verdict.json"}))
         self.assertEqual(v["verdict"], "red")
-        self.assertIn("run state of other units", out["reason"])
+        self.assertIn("lng run state", out["reason"])
 
     def test_reading_the_blind_path_in_another_checkout_is_red(self):
         v, out = self.run_t(("Read", {"file_path": str(self.f.repo / "src/calc.py")}))
@@ -267,12 +267,16 @@ class BlindPathTest(unittest.TestCase):
         for cmd in ("git show HEAD:src/impl/core.py", f"sed -n 1,20p {self.root}/src/impl/core.py", "cat src/impl/*.py",
                     "cat src/impl/core.py|head", "python3 -c \"print(open('src/impl/core.py').read())\"",
                     "cd src/impl && cat core.py", "rg -n 'def '", "grep -rn parse .", "git grep parse",
-                    "git log -p", "find . -name '*.py' -exec cat {} +", "cat $PWD/src/impl/core.py"):
+                    "git log -p", "find . -name '*.py' -exec cat {} +", "cat $PWD/src/impl/core.py",
+                    "git show HEAD", "git diff HEAD~1 HEAD", "git log -U3", "git log --patch-with-stat",
+                    "git archive HEAD | tar -xO", "cp -r src /tmp/x"):
             with self.subTest(cmd=cmd):
                 self.assertTrue(bash(cmd))
         for cmd in ("ls /tmp/src", "python3 -m unittest -v tests/test_a.py", "PYTHONPATH=src python3 -m unittest",
                     "git add src tests", "mkdir -p src", "rg parse tests", "find . -name 'test_*.py'",
-                    "grep -n parse tests/test_a.py", "git log --oneline"):
+                    "grep -n parse tests/test_a.py", "git log --oneline",
+                    'git commit -qm "tests for src/impl/core.py"', "git diff --stat", "git diff -- tests",
+                    "git show --stat HEAD", "cp tests/a.py tests/b.py"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(bash(cmd))
 

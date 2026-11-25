@@ -16,7 +16,7 @@ You do one unit of work in your own worktree. Nobody trusts your words about bei
    - With `tests_from`: the tests are already written and frozen. Do not change them; they are outside your scope. Make them pass.
 6. You may run single fast tests. Do not run the full suite: the gate picks the checks from the changed files and runs them when you stop.
 7. Commit everything that belongs to the unit. The gate treats uncommitted work as red.
-8. If the gate sends you back with `VERDICT red`, fix exactly what `REASON` and `EVIDENCE` say, within `SCOPE`. Commit and finish again. Never weaken a test to get green. Do not edit the contract, the run directory (`~/.cache/lng`), the plugin or `.claude`.
+8. If the gate sends you back with `VERDICT red`, fix exactly what `REASON` and `EVIDENCE` say, within `SCOPE`. Commit and finish again. Never weaken a test to get green. Do not edit the contract, the run directory (`~/.cache/lng`), the plugin or `.claude`, and do not run `lng` commands: the gate audits your transcript and any of that is red. Reading your own contract is fine.
 9. After three red attempts the gate lets you go with `exhausted`: the plan is wrong, not the code. Do not work around it.
 
 Your last message is exactly one line:
