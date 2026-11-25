@@ -95,8 +95,8 @@ def validate(a):
                 errors.append("tests.patterns: a non-empty list of masks for test files")
             if not isinstance(tests.get("run"), str) or "{files}" not in tests.get("run", ""):
                 errors.append("tests.run: a command with {files}")
-            if tests.get("report", "junit") not in ("junit", "exit"):
-                errors.append("tests.report: junit or exit")
+            from .integrity import validate_tests
+            errors += validate_tests(tests)
             m = tests.get("mutation")
             if m is not None and not (isinstance(m, dict) and isinstance(m.get("threshold", 0.8), (int, float))
                                       and 0 <= m.get("threshold", 0.8) <= 1):

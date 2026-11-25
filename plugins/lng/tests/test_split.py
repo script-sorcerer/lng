@@ -11,12 +11,17 @@ FILES = {"src/__init__.py": "", "src/calc.py": "def other():\n    return 1\n", "
          "lib/b.txt": "b\n", ".gitignore": ".fail-here\n__pycache__/\n"}
 
 
+TEST_ADD = ("import unittest\nfrom src.add import add\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+
+
 def split_adapter():
     a = base_adapter()
     a["checks"] = {"guard": a["checks"]["guard"],
                    "suite": {"cmd": SUITE, "timeout": 60, "suite": True}}
     a["always"] = ["guard", "suite"]
-    a["tests"] = {"patterns": ["tests/**"], "run": "python3 -m unittest {files}", "report": "exit"}
+    a["tests"] = {"patterns": ["tests/**"], "run": "python3 -m unittest -v {files}", "report": "unittest",
+                  "static": "python"}
     return a
 
 
@@ -44,9 +49,7 @@ class SplitTest(Case):
 
         wt_t = self.f.worker(self.contract(first["t"])["base"])
         self.f.commit(wt_t, "src/add.py", "def add(a, b):\n    raise NotImplementedError\n")
-        self.f.commit(wt_t, "tests/test_add.py",
-                      "import unittest\nfrom src.add import add\n\n\nclass T(unittest.TestCase):\n"
-                      "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+        self.f.commit(wt_t, "tests/test_add.py", TEST_ADD)
         self.assertEqual(self.f.gate(wt_t, first["t"]["prompt"], agent_type="lng:test-author").stdout.strip(), "")
         vt = self.f.verdict("t")
         self.assertEqual(vt["verdict"], "green", vt)
@@ -92,7 +95,7 @@ class SplitTest(Case):
         d = self.f.dispatch()["dispatch"][0]
         wt = self.f.worker(self.contract(d)["base"])
         self.f.commit(wt, "src/add.py", "def add(a, b):\n    raise NotImplementedError\n")
-        self.f.commit(wt, "tests/test_add.py", "import unittest\n")
+        self.f.commit(wt, "tests/test_add.py", TEST_ADD)
         self.f.gate(wt, d["prompt"], agent_type="lng:test-author")
         self.f.lng("merge", "--run", "r1", "--unit", "t")
         di = self.f.dispatch()["dispatch"][0]

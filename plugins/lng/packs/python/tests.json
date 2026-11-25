@@ -1,0 +1,83 @@
+{
+  "report": "junit",
+  "run": "python3 -m pytest -q -p no:cacheprovider {files} --junitxml={report}",
+  "runnable": [
+    "**/test_*.py",
+    "**/*_test.py"
+  ],
+  "sources": [
+    "**/*.py"
+  ],
+  "stubs": [
+    "raise NotImplementedError",
+    "raise NotImplementedError()"
+  ],
+  "stub_markers": [
+    "\\bNotImplementedError\\b"
+  ],
+  "load_errors": [
+    "^(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|NameError)\\b",
+    "\\b(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError): ",
+    "module '[^']+' has no attribute",
+    "\\btakes \\d+ positional arguments? but \\d+ (?:was|were) given",
+    "\\bmissing \\d+ required (?:positional|keyword-only) arguments?",
+    "\\bgot an unexpected keyword argument\\b",
+    "(?<!'NoneType') object has no attribute '"
+  ],
+  "ast": "python",
+  "symbols": "python",
+  "test_def": "^\\s*(?:async\\s+)?def\\s+(?P<name>test\\w*)",
+  "module": "dotted",
+  "mock": [
+    "\\bpatch\\(\\s*['\"]{module}\\.{symbol}(?:\\.\\w+)*['\"]",
+    "\\bpatch\\(\\s*['\"]{module}['\"]",
+    "\\bmocker\\.patch\\(\\s*['\"]{module}\\.{symbol}(?:\\.\\w+)*['\"]",
+    "\\bmonkeypatch\\.setattr\\(\\s*['\"]{module}\\.{symbol}(?:\\.\\w+)*['\"]",
+    "\\bpatch\\.object\\(\\s*{module}\\s*,\\s*['\"]{symbol}['\"]",
+    "\\bpatch\\.object\\(\\s*{symbol}\\s*,",
+    "\\bmonkeypatch\\.setattr\\(\\s*{module}\\s*,\\s*['\"]{symbol}['\"]"
+  ],
+  "rules": [
+    {
+      "id": "skip",
+      "pattern": "@(?:unittest\\.)?skip(?:If|Unless)?\\b|@(?:unittest\\.)?expectedFailure\\b|\\bmark\\.(?:skip|skipif|xfail)\\b|\\bpytest\\.(?:skip|xfail|importorskip)\\(|\\bself\\.skipTest\\(|\\bSkipTest\\b"
+    },
+    {
+      "id": "catch-all",
+      "pattern": "^\\s*except\\s*:|^\\s*except\\s*\\(?[^:]*\\b(?:Exception|BaseException)\\b|\\bsuppress\\([^)]*\\b(?:Exception|BaseException)\\b"
+    }
+  ],
+  "snapshots": {
+    "patterns": [
+      "**/__snapshots__/**",
+      "**/*.ambr"
+    ],
+    "max_updated": 3
+  },
+  "mutation": {
+    "tool": "mutmut"
+  },
+  "comment": "#",
+  "raise_at": {
+    "pattern": "File \"([^\"]+)\", line \\d+|^([^\\s:]+\\.py):\\d+: ",
+    "pick": "last"
+  },
+  "harness": [
+    "**/conftest.py",
+    "pytest.ini",
+    "**/sitecustomize.py",
+    "**/usercustomize.py"
+  ],
+  "code_rules": [
+    {
+      "id": "test-framework-in-code",
+      "pattern": "\\b(?:import|from)\\s+(?:unittest|pytest|_pytest)\\b|\\bTestCase\\.\\w+\\s*=|\\batexit\\.register\\b|\\bsys\\.modules\\["
+    }
+  ],
+  "harness_rules": [
+    {
+      "id": "test-outcome-hook",
+      "pattern": "\\bpytest_(?:runtest_makereport|runtest_call|pyfunc_call|report_teststatus|collection_modifyitems|terminal_summary|sessionfinish)\\b|\\bTestCase\\.\\w+\\s*=|\\batexit\\.register\\b"
+    }
+  ]
+}
