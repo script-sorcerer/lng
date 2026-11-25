@@ -40,12 +40,13 @@ Non-goals:
 
 ## 4. Architecture
 
-Three layers. The core knows nothing about any stack.
+Four layers. The core knows nothing about any stack.
 
 | Layer | Contents | Lives in |
 |---|---|---|
 | Core | `lng.py` (gate and graph commands), worker and test-author agents, orchestrator and setup skills, hooks | the plugin |
-| Packs | stack detectors, check templates, report parsers, static test rules, mutation tool bindings | the plugin (`packs/`); rare stacks as separate plugins later |
+| Language profiles (former packs) | syntax only: test masks, report parsers, comment and stub forms, detection presets, mutation tool bindings | the plugin (`packs/`) |
+| Practice | the anti-pattern catalog and measures, the same for every project (section 13) | the plugin (`practice/`) plus the project layer |
 | Adapter | the project's checks and policy, as data | `.claude/lng.json` in the project repo |
 
 The model takes part in two places only: it proposes an adapter during setup (calibration then checks the proposal), and it splits work into units (`lng plan` then validates the graph). Everything else is a program.
@@ -164,6 +165,7 @@ Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
    - there are commits after the base;
    - every changed path matches `scope` (`--no-renames`, so a move from outside the scope counts).
 5. Lane from changed paths.
+   Then the practice step (section 13.5): new anti-pattern findings against the base and the measures marked `gate`.
 6. Test integrity for the unit's mode (section 9).
 7. Checks selected by the adapter, through their runners.
 8. Red → `{"decision":"block","reason":...}` in the fixed `UNIT / VERDICT / REASON / EVIDENCE / SCOPE` form. A background worker that already handed back does not continue on the block alone (live probe, 2026-11-25: the text lands in its transcript after the handback): `collect` prints the same text and the orchestrator sends it with `SendMessage`. Third red → `exhausted`: the plan is wrong, not the code.
@@ -210,7 +212,7 @@ Each pack lists cheap, deterministic rules for test files:
 - deleted tests;
 - mass-updated snapshots.
 
-A hit is red, with the rule and line as evidence.
+A hit is red, with the rule and line as evidence. These rules move into the practice catalog (section 13.11).
 
 ### 9.5 Mutations on changed lines
 
@@ -298,13 +300,137 @@ State is not kept in `${CLAUDE_PLUGIN_DATA}`. That variable does not reach Bash-
 
 The prototype on branch `spec/agent-loops-graphs` (`tools/loop/loop.py`, 20 tests) becomes the core of `scripts/lng.py`. Its `checks.json` becomes the client's `.claude/lng.json`. The branch then holds only the adapter, not a copy of the engine.
 
-## 13. Open questions
+## 13. Practice: anti-pattern catalog and measures
+
+The gate already answers "does it work, and are the tests honest". Practice answers "is it written well". It applies one set of rules to every project, and it is not tied to any library or framework. The model takes part in one place only: it drafts a new catalog entry from a repeated finding, and the entry still has to pass `verify` and the person's approval (13.10). Everything else is a program.
+
+The design follows the dictionary, retrieval, mechanical verification and checklist stages of Google's ECO (Lin et al., OSDI '26), as gov-platform's ADR 0026 did. It does not adopt ECO's profiling filter or its LLM edit stage. Compared with ADR 0026 it adds three things: entries reach the worker before it writes code, findings are compared with the unit's base instead of failing on legacy code, and repeated findings are counted so that they become entries.
+
+### 13.1 Layers after this change
+
+| Layer | Contents | Stack knowledge |
+|---|---|---|
+| Core | graph, gate, merge, runners, test integrity, practice engine | none |
+| Language profiles (former packs) | test file masks, report format, comment and suppression forms, stub forms, load-error patterns, declaration patterns, detection presets for setup | syntax only, never a framework or library |
+| Practice | the base catalog `lng.*`, built-in measures | none: an entry names the languages it applies to |
+| Adapter | the project's check commands, lanes, measures, project entries `project.*` | the project's facts |
+
+The Unreal pack leaves the plugin and becomes an example adapter in `docs/examples/`. The Node, Python and Rust packs stay as profiles. Their framework-specific static rules move into catalog entries (13.11).
+
+### 13.2 Entry format
+
+One markdown file per entry. The frontmatter is one JSON object between `---` lines, so the standard library parses it and lng gains no YAML dependency. The body has the sections `Problem`, `Before`, `After` and `Checklist`. `Before` and `After` are fenced examples whose info string names a file, for example ```` ```py file=src/x.py ````, so that `verify` can place them.
+
+Fields:
+- `id`: lowercase kebab, scoped: `lng.` for the base catalog, `project.` for project entries;
+- `title`;
+- `languages`: profile names, or `["any"]`;
+- `paths` and optional `exclude`: globs;
+- `severity`: `error` (a new finding is red), `warn` (counted, held by the ratchet in 13.8), or `review` (checklist only);
+- `engine`: exactly one, from 13.3;
+- `rule`: the engine's options, with a fixed shape per engine;
+- `origin`: where the class was seen (a review note, issue, commit, run id). Required;
+- `occurrences`: the observed count. A class is two occurrences; a single occurrence needs `justification`.
+
+Discovery reads every `*.md` in a layer directory except `README.md` and directories that start with `_`. A file without valid frontmatter is an error, never silently skipped.
+
+### 13.3 Engines
+
+| Engine | `rule` | What it does |
+|---|---|---|
+| `pattern` | `{regex, flags?}` | A line regex over the files that match `paths` minus `exclude`, run in-process. |
+| `structural` | `{language, rule}` (an ast-grep rule as JSON) | Runs `ast-grep` with JSON output. One rule format covers more than twenty languages through tree-sitter. Optional tool: without it, the entry is `skipped` with the reason, never `pass`. `practice.require: ["structural"]` in the adapter makes a missing tool red. |
+| `command` | `{cmd, parse}` | Any project tool (a linter, a script). `parse` is a regex with the groups `file`, `line` and `msg`. This is how a project linter feeds the same baseline and suppression logic. |
+| `review` | none | No mechanical check. The checklist reaches the worker and the final report. |
+
+The engines scan files tracked by git at the checked commit. They skip binary files, files over 1 MiB and symlinks, and report the skipped count.
+
+### 13.4 Verify
+
+`lng practice verify` checks every `pattern`, `structural` and `command` entry: its `Before` example must produce at least one finding, and its `After` example must produce none. It runs in a scratch directory, with each example at the file name its fence gives. The plugin's tests run it over the base catalog. `lng adapter check` and `lng plan` refuse a project layer with a failing entry. The gate never runs an entry that has not been verified; results are cached by the entry's content hash.
+
+### 13.5 The gate step
+
+The step runs after the structure checks and before the adapter's checks, on every stop of `lng:worker`:
+1. Scan the whole tree at the worker's head, not only the diff: a diff can change behaviour in code it does not touch (ADR 0026's reason).
+2. Scan the whole tree at the unit's base. Base results are cached per base commit and catalog digest, so this runs once per base.
+3. Compare by finding key: entry id, path (mapped through git rename detection from base to head), the matched line with whitespace normalized, and the occurrence index of that text in the file. A line number is not part of the key, so moved code is not new.
+4. A key at the head that is not at the base, with severity `error` → red. The reason names the entry, the location and the matched line; the evidence is the entry's `Problem` and `After`.
+5. Findings already at the base are not the worker's. The final report lists them as a count per entry.
+
+This replaces the choice between "added lines only" (misses regressions outside the diff) and "the whole codebase" (red on every legacy repository).
+
+### 13.6 Suppressions
+
+A finding is suppressed only by `lng-allow: <id> <reason>` on the same line or the line before. The id must be a known entry, and the reason must not be empty. A suppression that breaks this is itself a finding of `lng.suppression-without-reason`.
+
+The same base entry also catches foreign suppressions without a reason text, in every profile's comment forms: `noqa`, `type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `#[allow(...)]`, `NOLINT`, `//nolint`, `@SuppressWarnings`, `#pragma warning disable`. Like any finding, only new ones are red. The number of suppressions is also a built-in measure (13.8).
+
+### 13.7 Layers and no weakening
+
+The base catalog lives in the plugin under `practice/`. The project layer lives in `.claude/lng/practice/` and only adds entries: its ids must start with `project.`. A base entry that does not fit a project is turned off in the adapter, `practice.off: [{"id", "reason"}]`, and the reason is required. `.claude/lng.json` and `.claude/lng/practice/**` are in lane `hold` by default, so turning a rule off, or adding one, always passes through the person. `lng plan` copies both layers into the run directory with the adapter. A worker cannot change the rules it is checked by.
+
+### 13.8 Measures with a ratchet
+
+`measures` in the adapter: `{name: {cmd, parse, better: "lower"|"higher", tolerance, when: "gate"|"final"}}`. `parse` is a regex with a `value` group. A measure runs at the base and at the head, in scratch trees, and the base value is cached. A head value worse than the base by more than `tolerance` is red. Built-in measures need no tool: findings per `warn` entry, and the number of suppressions. Setup proposes external measures when the tool is installed: `lizard` for complexity (many languages) and `jscpd` for duplication. Heavy measures use `when: "final"` and run only in `lng final`.
+
+### 13.9 Index and retrieval
+
+The markdown files are the only source of truth. A derived SQLite index is built with the standard library's `sqlite3` (checked here: SQLite 3.53.4, FTS5, bm25, Cyrillic with `unicode61 remove_diacritics 2`). It lives at `~/.cache/lng/practice/<digest>.sqlite`, where the digest covers the paths and content hashes of both layers, and it is rebuilt when the digest changes. Without FTS5 the commands scan the files in memory and print a one-line notice.
+
+Commands:
+- `lng practice for <paths>`: the entries whose `paths`, `exclude` and `languages` match. Deterministic: sorted by severity, then id.
+- `lng practice search <query>`: FTS5 with bm25.
+- `lng practice show <id>`.
+- `lng practice verify`.
+
+`lng next` puts `lng practice for <unit scope>` into the contract: the ids, titles and `After` examples, up to a cap (the rest by id). The worker therefore sees the rules before it writes code. `lng final` adds the `review` checklists for the changed files to the report for the person.
+
+### 13.10 Learning from repeated findings
+
+Every red reason and every gate finding goes into a ledger, `~/.cache/lng/ledger.sqlite`, keyed by project. Its signature is the reason with paths, numbers, hashes and quoted identifiers removed. Counting is a program:
+- `lng practice propose` lists signatures seen in at least two units that no entry covers, with their examples.
+- The orchestrator drafts a `project.` entry from one (the model writes the draft). `lng practice verify` must pass on it. The entry goes in as a unit in lane `hold`, so the person approves it.
+- `origin` is the run and the units, and `occurrences` is the ledger count.
+- Moving a project entry into the base catalog is a manual change in the plugin repository.
+
+### 13.11 Base catalog
+
+Each entry is checked by `verify` and by a planted-violation test.
+
+| Id | Engine | Severity |
+|---|---|---|
+| `lng.suppression-without-reason` | pattern | error |
+| `lng.skipped-test` | pattern, per profile forms | error |
+| `lng.focused-test` (`.only`, `fit`, `fdescribe`) | pattern | error |
+| `lng.stub-left` (`NotImplementedError`, `todo!()`, `unimplemented!()`, "not implemented" throws) outside test stubs | pattern | error |
+| `lng.todo-without-ticket` (`TODO`, `FIXME`, `XXX`, `HACK` without an issue reference or URL) | pattern | warn |
+| `lng.empty-catch` | structural, with a pattern fallback for the common forms | error |
+| `lng.sleep-in-tests` | pattern over test masks | error |
+| `lng.wait-without-timeout` (from gov-platform `common.compose-wait-without-timeout`) | pattern | error |
+| `lng.secret-literal` (private key headers, well-known token prefixes, assigned password literals) | pattern | error |
+| `lng.ignored-failure` (`\|\| true`, `--no-verify`, `continue-on-error: true`, `set +e`) in scripts and CI files | pattern | error |
+| `lng.debug-output` (`console.log`, `print(`, `dbg!`, `println!` outside tests and CLI entry points) | pattern | warn |
+| `lng.fixed-loopback-port` (from gov-platform) | review | review |
+| `lng.test-outcome-hook`, `lng.test-framework-in-code`, `lng.code-imports-tests` | pattern, per profile | error |
+
+The last row comes from `packs/*/tests.json` (`rules`, `code_rules`, `harness_rules`). Test integrity (section 9) then reads its static rules from the catalog, so there is one rule system. `tests/test_redteam.py` stays green unchanged.
+
+### 13.12 Not adopted and known limits
+
+- Compiling entries into ESLint, clippy or ruff configuration (ADR 0026): it is tied to one tool each. A project's linter is a `command` check, or a `command` entry when its findings need the baseline.
+- ECO's profiling filter and LLM edit stage; embeddings in the index.
+- Regex entries have false positives. The baseline and `lng-allow` keep them from blocking legacy code, and `practice.off` is the way out, through the person.
+- Two identical lines in one file are told apart only by occurrence index, so deleting the first and adding a violation elsewhere can hide one finding.
+- The whole-tree scan costs time on large repositories. The pattern engine runs in-process, base results are cached, and ticket 19 measures the cost on the client repository.
+
+## 14. Open questions
 
 - `remote:ci`: chosen: the scratch ref is `refs/lng/ci/<run>/<unit>` on the adapter's remote, and CI systems are reached only through adapter command templates, so no vendor is built in. Still open: the concrete `status` and `log` commands for Gitea Actions and GitHub.
 - The docs do not state the `subagent_type` string for a plugin agent in the Agent tool. `lng:worker` is the likely form; ticket 1 checks it.
 - Mapping a mutant to its enclosing public symbol needs per-stack symbol ranges. Which packs can do it cheaply (Python `ast`, Rust via `syn` or the compiler's JSON, TypeScript via the compiler API) is decided in ticket 11. Decided: Python maps exactly through `ast` from the standard library. Rust needs no parser: cargo-mutants names the enclosing function of every mutant (`function.function_name` in `outcomes.json`). Node/TypeScript (Stryker) and the built-in mutator on brace languages use a best-effort brace matcher over the pack's declaration patterns; the compiler API would need Node at gate time and is not used. A mutant that cannot be mapped goes to the orchestrator, never to `T`.
 
-## 14. Tickets
+## 15. Tickets
 
 | # | Ticket | Blocked by | Done when |
 |---|---|---|---|
@@ -321,3 +447,12 @@ The prototype on branch `spec/agent-loops-graphs` (`tools/loop/loop.py`, 20 test
 | 11 | Mutations on changed lines: bindings for cargo-mutants, Stryker and mutmut, built-in fallback, survivors back to `T` by symbol only, `waiting-tests`, `equivalent` marks | 8, 9 | a deliberately weak test leaves a survivor that returns to `T` without implementation lines; threshold respected |
 | 12 | Adapters for `adam-ai-client` and `adam-ai-server`; `tools/loop` removed from `spec/agent-loops-graphs` | 3, 7 | `/lng:setup` output confirmed by the person on both repos |
 | 13 | Unreal pack: build, automation tests headless, `exclusive` assets | 3, 4 | on the game project: an edit in `Source/**` runs the build and automation tests; two units on linked assets are serialized |
+| 14 | Language profiles: packs keep only syntax and detection; the Unreal pack becomes `docs/examples/unreal.lng.json`; section 4 table | — | all tests pass; no framework name in `scripts/lng/`; setup on the fixture repos gives the same proposals |
+| 15 | Catalog format and layers: loader, JSON frontmatter, id scopes, `origin`/`occurrences` rules, `practice.off` with reason, `.claude/lng/practice/**` in lane hold, both layers copied into the run; `lng practice show/for/verify` | — | a file without valid frontmatter is an error; a project entry with an `lng.` id is refused; `verify` fails an entry whose `Before` does not trigger or whose `After` does |
+| 16 | Engines `pattern`, `structural` (ast-grep, optional), `command`; skipped is never pass; `practice.require` | 15 | each engine finds its planted violation; without ast-grep a structural entry is `skipped`, and red when required |
+| 17 | Gate step: whole tree at head against the base, finding keys with rename mapping, base cache, red text with `Problem` and `After`; `lng-allow` suppressions | 16 | a new violation is red; one already at the base is not; moved code is not new; a suppression without a reason is red |
+| 18 | Index and retrieval: SQLite FTS5 derived index with digest rebuild and scan fallback, `search`; `lng next` puts matching entries into the contract; `lng final` adds checklists | 15 | the contract of a unit lists the entries for its scope; a changed entry rebuilds the index; without FTS5 the scan gives the same `for` result |
+| 19 | Base catalog (13.11) and migration of the test-integrity rules into it; cost measured on `adam-ai-client` | 14, 17 | every base entry passes `verify` and a planted-violation test; `tests/test_redteam.py` passes unchanged; the scan time on the client repository is recorded |
+| 20 | Measures with a ratchet: adapter `measures`, built-in counts, `when: final`; setup proposes lizard and jscpd when installed | 17 | a head worse than the base beyond tolerance is red; a missing tool is `skipped` |
+| 21 | Ledger and `lng practice propose`; graph skill steps for drafting an entry as a hold unit | 17, 18 | the same red reason in two units yields one proposal; a drafted entry that fails `verify` is refused |
+| 22 | Thin adapters for `adam-ai-client` and `adam-ai-server`; a live probe of the practice gate on `lng-probe` | 19, 20, 21 | both adapters hold only commands, lanes, measures and project entries; a live worker that adds a base violation gets it back and fixes it |
