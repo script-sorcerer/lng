@@ -27,8 +27,8 @@ MESSAGES = {
         "deleted": "tests that existed at the base are gone: {ids}",
         "p2p": "tests that passed at the base no longer pass: {ids}",
         "no_new": "tests {mode}: no new test; write at least one that fails before the change",
-        "not_red": "new tests do not fail at the base for the right reason (an assertion, not an import, "
-                   "collection or compile error): {ids}",
+        "not_red": "new tests do not fail at the base, so they do not depend on the change (they pass or are "
+                   "skipped there): {ids}",
         "not_red_split": "new tests do not fail on the stubs for the right reason (an assertion or the stub's "
                          "not-implemented, not an import, collection or compile error): {ids}",
         "new_fail": "new tests do not pass at the head: {ids}",
@@ -57,8 +57,8 @@ MESSAGES = {
         "deleted": "тесты, которые были на базе, пропали: {ids}",
         "p2p": "тесты, которые проходили на базе, больше не проходят: {ids}",
         "no_new": "тесты {mode}: нет нового теста; нужен хотя бы один, который падает до изменения",
-        "not_red": "новые тесты не падают на базе по правильной причине (assertion, а не ошибка импорта, "
-                   "сбора или компиляции): {ids}",
+        "not_red": "новые тесты не падают на базе, то есть не зависят от изменения (там они проходят или "
+                   "пропускаются): {ids}",
         "not_red_split": "новые тесты не падают на заглушках по правильной причине (assertion или not-implemented "
                          "заглушки, а не ошибка импорта, сбора или компиляции): {ids}",
         "new_fail": "новые тесты не проходят на head: {ids}",
@@ -272,7 +272,7 @@ def judge(ctx, info, base, cross, head, split, fresh):
         if bad:
             return problem(ctx, "not_red_split", outcomes(bad, now), ids=short(bad))
     if fresh:
-        bad = [i for i in new if first.get(i) not in tr.RIGHT]
+        bad = [i for i in new if first.get(i, "missing") not in tr.RIGHT + tr.MISSING_AT_BASE]
         if bad:
             return problem(ctx, "not_red", outcomes(bad, first) + "\n" + tr.output_tail(cross), ids=short(bad))
         bad = [i for i in new if now[i] != "pass"]

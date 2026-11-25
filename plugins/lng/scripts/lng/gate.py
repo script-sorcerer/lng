@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 from . import adapter as adapters
@@ -8,6 +10,9 @@ from . import integrity, runners, services
 from . import integrity_blind as blind
 from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, load, matches, msg, now, out,
                      save, trace)
+
+
+DEDUPE_SECS = float(os.environ.get("LNG_DEDUPE_SECS", "15"))
 
 
 def transcript_unit(path):
@@ -195,25 +200,50 @@ def cmd_gate(_):
         trace(decision="skip", why="stdin is not JSON")
         return 0
     seen = {"keys": sorted(event), "agent_type": event.get("agent_type"), "agent_id": event.get("agent_id"),
-            "cwd": event.get("cwd"), "background_tasks": event.get("background_tasks")}
+            "cwd": event.get("cwd"), "transcript": event.get("agent_transcript_path"),
+            "background_tasks": event.get("background_tasks")}
     if event.get("agent_type") not in WORKERS:
         trace(decision="skip", why="not an lng agent", **seen)
         return 0
     if own_background(event):
         trace(decision="skip", why="background tasks still running", **seen)
         return 0
+    decision = run_event(event, seen)
+    if decision:
+        print(json.dumps(decision, ensure_ascii=False))
+    return 0
+
+
+def checked_just_now(old, event, secs=None):
+    """One finish can fire SubagentStop twice; the second must not spend an attempt on the same head."""
+    if not old or old.get("agent_id") != event.get("agent_id") or old.get("verdict") in (None, "busy", "blocked"):
+        return False
+    head = git(event.get("cwd") or os.getcwd(), "rev-parse", "HEAD")
+    try:
+        age = time.time() - datetime.strptime(old["at"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (KeyError, ValueError):
+        return False
+    secs = DEDUPE_SECS if secs is None else secs
+    return head.returncode == 0 and head.stdout.strip() == old.get("head") and 0 <= age < secs
+
+
+def run_event(event, seen):
     ref = transcript_unit(event.get("agent_transcript_path"))
     unit = load(ref) if ref else None
     if not unit:
         trace(decision="skip", why="no LNG-UNIT line or contract", ref=ref, **seen)
-        return 0
+        return None
     unit_dir = Path(ref).parent
     run_dir = unit_dir.parent
     adapter = run_adapter(run_dir)
     if adapter is None:
         trace(decision="skip", why="no adapter snapshot in the run", ref=ref, **seen)
-        return 0
+        return None
     lang = adapter.get("language", "en")
+    old = load(verdict_path(unit_dir, unit["id"]))
+    if checked_just_now(old, event):
+        trace(decision="skip", why="same head checked seconds ago", unit=unit["id"], **seen)
+        return {"decision": "block", "reason": return_text(old, lang)} if old["verdict"] == "red" else None
     attempts = unit_dir / f"{unit['id']}.attempts"
     attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
     base_v = {"run": unit["run"], "unit": unit["id"], "attempt": attempt, "at": now(), "agent_id": event.get("agent_id")}
@@ -221,15 +251,45 @@ def cmd_gate(_):
     if said.startswith("BLOCKED"):
         save(verdict_path(unit_dir, unit["id"]), {**base_v, "verdict": "blocked", "reason": said.splitlines()[0][:2000]})
         trace(decision="blocked", unit=unit["id"], **seen)
-        return 0
+        return None
     ctx = {"unit": unit, "adapter": adapter, "lang": lang, "attempt": attempt, "cwd": event.get("cwd") or os.getcwd(),
            "run_dir": run_dir, "unit_dir": unit_dir, "agent_type": event.get("agent_type"),
            "transcript": event.get("agent_transcript_path"), "event": event}
     v = finish(ctx, base_v)
     trace(decision=v["verdict"], unit=unit["id"], attempt=attempt, reason=v.get("reason"), **seen)
-    if v["verdict"] == "red":
-        print(json.dumps({"decision": "block", "reason": return_text(v, lang)}, ensure_ascii=False))
-    return 0
+    return {"decision": "block", "reason": return_text(v, lang)} if v["verdict"] == "red" else None
+
+
+def last_stop(agent_id):
+    """The last stop of this agent that gate.log recorded, rebuilt as a hook event."""
+    from .common import HOME
+    path = HOME / "gate.log"
+    lines = path.read_text(errors="replace").splitlines() if path.exists() else []
+    for line in reversed(lines):
+        try:
+            x = json.loads(line)
+        except ValueError:
+            continue
+        if x.get("agent_id") == agent_id and x.get("cwd") and x.get("transcript") and x.get("agent_type") in WORKERS:
+            return {"agent_id": agent_id, "agent_type": x["agent_type"], "cwd": x["cwd"],
+                    "agent_transcript_path": x["transcript"]}
+    return None
+
+
+def replay(run_dir, unit_id):
+    state = load(Path(run_dir) / "state.json") or {"units": {}}
+    agent = (state["units"].get(unit_id) or {}).get("agent")
+    event = last_stop(agent) if agent else None
+    if event is None:
+        die(f"{unit_id}: no verdict, and gate.log has no stop of its agent {agent or '-'}: "
+            "tell the worker once: finish: commit and stop, the gate will check")
+    decision = run_event(event, {"agent_id": agent, "cwd": event["cwd"], "replayed": True})
+    v = load(verdict_path(Path(run_dir) / "units", unit_id))
+    if v is None:
+        die(f"{unit_id}: the replayed stop gave no verdict; see ~/.cache/lng/gate.log")
+    if decision:
+        v["return"] = decision["reason"]
+    return v
 
 
 def finish(ctx, base_v, cache=None):
@@ -260,6 +320,8 @@ def resume(run_dir, unit_id):
     unit_dir = run_dir / "units"
     unit = load(unit_dir / f"{unit_id}.json")
     old = load(verdict_path(unit_dir, unit_id))
+    if unit is not None and old is None:
+        return replay(run_dir, unit_id)
     if unit is None or old is None or not old.get("worktree"):
         die(f"{unit_id}: no verdict with a checked worktree to resume")
     root = old["worktree"]
@@ -284,6 +346,8 @@ def cmd_recheck(a):
     from .common import run_dir
     v = resume(run_dir(a.run), a.unit)
     print(f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")
+    if v.get("return"):
+        print(f"The worker did not get this return; send it with SendMessage, then lng started:\n{v['return']}")
     return 0
 
 

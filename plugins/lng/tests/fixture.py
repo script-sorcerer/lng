@@ -50,7 +50,7 @@ class Fixture:
         sh(self.repo, "git", "worktree", "add", "-q", "-b", "integ", str(self.integ))
         self.adapter_path = self.tmp / "lng.json"
         self.set_adapter(adapter or base_adapter())
-        self.env = {**os.environ, "LNG_HOME": str(self.home)}
+        self.env = {**os.environ, "LNG_HOME": str(self.home), "LNG_DEDUPE_SECS": "0"}
         self.workers = 0
 
     def set_adapter(self, adapter):

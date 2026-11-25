@@ -197,7 +197,7 @@ With the split:
 A test that passes without the implementation proves nothing.
 - With the split: the gate of `T` runs the new tests on `T`'s base, where the implementation does not exist yet. Each new test must fail.
 - Without the split: the gate builds a throwaway worktree at the base, copies in only the head's test files, and runs them. Each new test must fail there and pass on the head.
-- Failing for the right reason: the pack's report parser must classify the result as a test failure (pytest `failed`, JUnit `<failure>`), including a failure raised by a stub. A collection, import or compile error does not count. With the stubs from 9.2 the tests compile, so a typed stack can fail for the right reason too.
+- Failing for the right reason: on the stubs of a tests unit (9.2), the pack's report parser must classify the result as a test failure (pytest `failed`, JUnit `<failure>`), including a failure raised by a stub; a collection, import or compile error does not count, since the stubs make the tests load. Without the split, a test of a new name cannot load at the base, so there a load or import error counts as red first too; only a test that passes or is skipped at the base is red. The first live run showed why: the stricter rule pushed the worker to import the new name lazily with a fallback, which is a worse test.
 - Pass to pass: tests that existed at the base keep passing, and the number of collected tests does not drop.
 
 ### 9.4 Static rules

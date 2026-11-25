@@ -169,6 +169,14 @@ class GateTest(Case):
         self.assertEqual(self.f.gate(self.wt, self.prompt, background=[
             {"id": "b2", "type": "bash", "status": "running"}]).stdout, "")
 
+    def test_a_second_stop_event_on_the_same_head_spends_no_attempt(self):
+        self.f.env["LNG_DEDUPE_SECS"] = "60"
+        self.f.commit(self.wt, "src/a.txt", "bad\n")
+        first = json.loads(self.f.gate(self.wt, self.prompt).stdout)
+        second = json.loads(self.f.gate(self.wt, self.prompt).stdout)
+        self.assertEqual(second, first)
+        self.assertEqual(self.f.verdict("a")["attempt"], 1)
+
     def test_other_agents_and_interim_stops_are_ignored(self):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
         self.assertEqual(self.f.gate(self.wt, self.prompt, agent_type="general-purpose").stdout, "")

@@ -222,6 +222,21 @@ class Lifecycle(unittest.TestCase):
         self.f.gate(wt, d["prompt"], said=None, transcript=self.f.transcript(d["prompt"], said))
         self.assertEqual(self.f.verdict("a")["verdict"], "blocked")
 
+    def test_recheck_replays_a_skipped_stop_from_the_gate_log(self):
+        self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"])]).returncode, 0)
+        d = self.f.dispatch()["dispatch"][0]
+        self.lng("started", "--unit", "a", "--agent", "a1")
+        wt = self.f.worker(self.contract(d)["base"])
+        self.f.commit(wt, "lib/b.txt", "a\n")
+        self.f.gate(wt, d["prompt"], said="DONE a", background=[{"id": "b9", "type": "bash", "status": "running"}])
+        self.assertIsNone(self.f.verdict("a"))
+        r = self.lng("recheck", "--unit", "a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.f.verdict("a")["verdict"], "green")
+        self.lng("started", "--unit", "a", "--agent", "nobody")
+        (self.f.home / "runs/r1/units/a.verdict.json").unlink()
+        self.assertIn("tell the worker once", self.lng("recheck", "--unit", "a").stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

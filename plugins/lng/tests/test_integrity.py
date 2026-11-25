@@ -83,16 +83,15 @@ class RedFirstTest(GateCase):
         self.assertIn("do not fail at the base", out["reason"])
         self.assertIn("tests.test_sign.Sign.test_positive: pass", out["reason"])
 
-    def test_import_error_is_not_red_first(self):
+    def test_a_new_name_missing_at_the_base_is_red_first_without_the_split(self):
         d, wt = self.one()
         self.f.commit(wt, "src/calc.py", CALC + "\n\ndef mul(a, b):\n    return a * b\n")
         self.f.commit(wt, "tests/test_mul.py", test_module("Mul", "    def test_mul(self):\n"
                                                                   "        self.assertEqual(mul(2, 3), 6)\n",
                                                            imports="from src.calc import mul"))
         v, out = self.gate(wt, d)
-        self.assertEqual(v["verdict"], "red")
-        self.assertIn("do not fail at the base for the right reason", out["reason"])
-        self.assertIn("tests.test_mul.Mul.test_mul: missing", out["reason"])
+        self.assertEqual(v["verdict"], "green", out)
+        self.assertEqual(v["tests"]["red_first"], {"tests.test_mul.Mul.test_mul": "missing"})
 
     def test_breaking_an_untouched_old_test_is_red(self):
         d, wt = self.one()

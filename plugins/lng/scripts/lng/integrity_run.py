@@ -13,6 +13,8 @@ from .common import matches, tail
 
 REPORTS = ("junit", "unittest", "libtest", "exit")
 RIGHT = ("fail", "stub")
+# without the split, a new test may fail at the base because the name it tests does not exist there yet
+MISSING_AT_BASE = ("error", "load", "missing")
 WORST = ("load", "error", "fail", "stub", "skip", "pass")
 RULE = "=" * 70
 DASH = "-" * 70
