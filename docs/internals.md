@@ -29,6 +29,10 @@ A dict built by `gate.cmd_gate` and filled during `gate.evaluate`:
 
 structure → lane → `services.bootstrap(ctx)` → `integrity.before_checks(ctx)` → adapter checks through `runners.run_checks` (each check with `services` first calls `services.ensure(ctx, check)`) → pending manual checks give `manual-pending` → `integrity.after_checks(ctx, results)` → `integrity.decide(ctx, v)`.
 
+`gate.finish(ctx, base_v, cache)` runs `evaluate`, counts red attempts and writes the verdict. `gate.resume(run_dir, unit_id)` rebuilds `ctx` from the saved verdict (its `worktree` and `head`; refuses if the worktree moved), reuses checks that already passed for that head, and runs the same order again. `lng recheck --run R --unit U` exposes it. Use it after `lng evidence`, after a CI push is allowed, after a `busy` verdict, and when a `waiting-tests` unit's tests are ready. A red result on resume blocks no one (the worker is not stopping): `collect` reports it and the orchestrator sends `lng retry`.
+
+Adapter checks with `suite: true` are skipped for tests units (`kind: tests`).
+
 A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdict is `red`, which counts an attempt and blocks the worker with the return text. A problem may set another verdict (for example `waiting-tests`); then the worker is not blocked.
 
 ## Runners — `runners.py`, `runner_<kind>.py`
@@ -38,6 +42,13 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - A missing runner module is `fail` ("not implemented").
 - `runners.Busy` is raised when the heavy lock is not free in `LNG_LOCK_WAIT` seconds; the gate writes `busy` and spends no attempt.
 - Merge and final re-run only `local` checks on the integration branch; remote and manual results apply to the exact commit the gate checked.
+
+## Test-first split in the graph
+
+- `lng merge` on a `kind: tests` unit does not merge. It sets status `handed-off` with the checked `head`.
+- An edge from a handed-off tests unit counts as satisfied. `graph.base_for` gives the implementation unit a base that contains the integration tip and every handed-off tests head (fast-forward when possible, otherwise a synthesized merge commit under `refs/lng/<run>/<unit>-base`). The contract lists them in `tests_from`.
+- When the implementation merges, its handed-off tests units become `merged` too.
+- A handed-off tests unit can be reopened with `lng retry` (survivors, re-approval); the implementation then waits (`waiting-tests`, set by integrity) and gets a new base through `lng retry`.
 
 ## Services — `services.py`
 

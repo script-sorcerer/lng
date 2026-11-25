@@ -199,6 +199,35 @@ def dispatch(unit, path, adapter):
             "prompt": f"LNG-UNIT: {path}\nUnit {unit['id']}: {unit['title']}. The contract is in the file above."}
 
 
+def satisfied(plan, units, uid):
+    status = units[uid]["status"]
+    return status == "merged" or (status == "handed-off" and unit_of(plan, uid).get("kind") == "tests")
+
+
+def handed_tests(plan, units, unit):
+    return [e["from"] for e in plan.get("edges") or []
+            if e["to"] == unit["id"] and units[e["from"]]["status"] == "handed-off"]
+
+
+def base_for(plan, state, unit, tip):
+    integ = plan["integration_worktree"]
+    base = tip
+    for t_id in handed_tests(plan, state["units"], unit):
+        head = state["units"][t_id]["head"]
+        if git(integ, "merge-base", "--is-ancestor", base, head).returncode == 0:
+            base = head
+            continue
+        if git(integ, "merge-base", "--is-ancestor", head, base).returncode == 0:
+            continue
+        tree = git(integ, "merge-tree", "--write-tree", base, head)
+        if tree.returncode:
+            raise ValueError(f"the tests of {t_id} conflict with the integration tip; lng retry --unit {t_id}")
+        base = out(integ, "commit-tree", tree.stdout.split()[0], "-p", base, "-p", head,
+                   "-m", f"lng base for {unit['id']}: {t_id} on {tip[:12]}")
+        out(integ, "update-ref", f"refs/lng/{plan['run']}/{unit['id']}-base", base)
+    return base
+
+
 def active(status):
     return status not in ("pending", "merged")
 
@@ -217,7 +246,7 @@ def cmd_next(a):
     for u in plan["units"]:
         if units[u["id"]]["status"] != "pending":
             continue
-        if not all(e["from"] in merged for e in edges if e["to"] == u["id"]):
+        if not all(satisfied(plan, units, e["from"]) for e in edges if e["to"] == u["id"]):
             continue
         if set(hits.get(u["id"], [])) & taken:
             held.append(u["id"])
@@ -227,8 +256,13 @@ def cmd_next(a):
     picked = ready[:max(0, a.max - len(busy))]
     result = []
     for u in picked:
-        units[u["id"]].update(status="working", base=tip, dispatched=now())
-        result.append(dispatch(u, write_contract(rd, plan, u, tip), adapter))
+        try:
+            base = base_for(plan, state, u, tip)
+        except ValueError as e:
+            print(f"{u['id']}: {e}", file=__import__("sys").stderr)
+            continue
+        units[u["id"]].update(status="working", base=base, dispatched=now())
+        result.append(dispatch(u, write_contract(rd, plan, u, base), adapter))
     save(rd / "state.json", state)
     print(json.dumps({"dispatch": result, "waiting": len(ready) - len(picked), "exclusive_wait": held, "busy": busy,
                       "done": len(merged) == len(plan["units"])}, ensure_ascii=False, indent=2))
@@ -293,6 +327,13 @@ def cmd_merge(a):
     if not mergeable(rd, a.unit, v, a.approved):
         die(f"verdict {v['verdict']}: not mergeable" + (" (needs --approved after the person's yes)" if v["verdict"] == "hold" else ""))
     integ = plan["integration_worktree"]
+    if unit.get("kind") == "tests":
+        st.update(status="handed-off", head=v["head"], handed=now())
+        save(rd / "state.json", state)
+        users = [e["to"] for e in plan.get("edges") or [] if e["from"] == a.unit]
+        print(f"{a.unit}: tests handed off at {v['head'][:12]}; they reach the integration branch with "
+              f"{', '.join(users) or 'the implementation'}. Next: lng next --run {a.run}")
+        return 0
     if out(integ, "status", "--porcelain"):
         die(f"{integ}: uncommitted changes")
     before = out(integ, "rev-parse", "HEAD")
@@ -326,6 +367,8 @@ def cmd_merge(a):
         print(f"{a.unit}: merge undone, {st['integration']['reason']}. Next: lng retry --run {a.run} --unit {a.unit}")
         return 1
     st.update(status="merged", merge=merged_at, approved=bool(a.approved) or None)
+    for t_id in handed_tests(plan, state["units"], unit):
+        state["units"][t_id].update(status="merged", merge=merged_at)
     save(rd / "state.json", state)
     print(f"{a.unit}: merged {merged_at[:12]}")
     return 0
@@ -343,7 +386,7 @@ def cmd_retry(a):
         reason, evidence = st["integration"]["reason"], st["integration"]["evidence"]
     elif st["status"] == "conflict":
         reason, evidence = "merge conflict with the integration branch", ""
-    tip = out(plan["integration_worktree"], "rev-parse", "HEAD")
+    tip = base_for(plan, state, unit, out(plan["integration_worktree"], "rev-parse", "HEAD"))
     path = write_contract(rd, plan, unit, tip)
     st.update(status="working", base=tip, retried=now())
     save(rd / "state.json", state)

@@ -13,7 +13,9 @@ LOCK_WAIT = int(os.environ.get("LNG_LOCK_WAIT") or 1200)
 
 
 class Busy(Exception):
-    pass
+    def __init__(self, results=()):
+        super().__init__("heavy lock busy")
+        self.results = list(results)
 
 
 def acquire(lock, wait=None):
@@ -81,20 +83,20 @@ def run_one(ctx, check):
     return mod.run(ctx, check)
 
 
-def run_checks(ctx, checks, log_path, services=None):
+def run_checks(ctx, checks, log_path, services=None, cache=None):
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     results, failure = [], None
-    with open(log_path, "w") as log:
+    with open(log_path, "a" if cache else "w") as log:
         for check in checks:
+            if cache and check["name"] in cache:
+                results.append(dict(cache[check["name"]], cached=True))
+                continue
             started = time.monotonic()
-            if services is not None and check.get("services"):
-                problem = services(ctx, check)
-                if problem:
-                    res = {"rc": "service", "text": problem, "status": "fail"}
-                else:
-                    res = run_one(ctx, check)
-            else:
-                res = run_one(ctx, check)
+            try:
+                problem = services(ctx, check) if services is not None and check.get("services") else None
+                res = {"rc": "service", "text": problem, "status": "fail"} if problem else run_one(ctx, check)
+            except Busy:
+                raise Busy(results)
             text = res.get("text") or ""
             log.write(f"$ [{check.get('runner', 'local')}] {check.get('cmd') or check.get('ask')}\n{text}\nexit {res['rc']}\n\n")
             log.flush()

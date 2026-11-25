@@ -77,7 +77,7 @@ Facts from the Claude Code plugin docs that shape this layout:
 - A relative-path plugin in a local marketplace loads in place: edits take effect at the next session start or after `/reload-plugins`.
 - Install once on the machine (`claude plugin marketplace add ~/Projects/lng`, then `claude plugin install lng@lng`). Enable it per project through `enabledPlugins` in that project's `.claude/settings.json`. Projects that do not enable it are not affected.
 
-A worker cannot replace the gate or the adapter in its own worktree. The gate reads the adapter from `$CLAUDE_PROJECT_DIR`, the orchestrator's project root, and the code from the installed plugin.
+A worker cannot replace the gate or the adapter in its own worktree. `lng plan` copies the adapter into the run directory, read-only, and the gate reads that copy and the code from the installed plugin. A changed adapter takes effect at the next `lng plan`.
 
 ## 5. Adapter `.claude/lng.json`
 
@@ -189,6 +189,8 @@ With the split:
 - `T` runs as `lng:test-author`. Its `scope` is the test files plus signature-only stubs of the public interface that the contract lists in `interface` (file and signatures).
 - A stub has a declaration and a body that only raises "not implemented" in the stack's form (`todo!()`, `raise NotImplementedError`, `throw new NotImplementedException()`). The pack lists these forms, and the adapter may add more in `tests.stubs`. The gate of `T` rejects a stub body that does anything else.
 - `I` runs as `lng:worker`. Its `scope` is the stub files and the implementation, not the tests, so it cannot weaken them. The structure check already enforces this.
+- `T` never merges into the integration branch on its own: its tests fail by design and would turn every other unit red. `lng merge` on a green (or approved) `T` records a hand-off at `T`'s checked head. `I` starts from a base that contains that head (a merge commit of the integration tip and `T`, kept under `refs/lng/<run>/`), and `T`'s commits reach the integration branch with `I`'s merge.
+- Adapter checks marked `suite: true` run the whole test suite. The gate of `T` skips them; red first checks `T`'s tests instead.
 
 ### 9.3 Red first
 
@@ -242,7 +244,7 @@ For risky work, the person reads the tests, not the code. Tests are shorter, and
   - the test diff;
   - the trace from `done` to tests;
   - the evidence that the tests fail on the base.
-- The person approves in chat. Only after their explicit yes does the orchestrator run `lng approve --run R --unit T --quote "<their words>"`. lng records the quote, the time and the blob hash of every test file. Only then does `T` merge and `I` start. The program cannot tell who typed the command. The approval rests on the person's words in the conversation, and the quote keeps them next to the hashes.
+- The person approves in chat. Only after their explicit yes does the orchestrator run `lng approve --run R --unit T --quote "<their words>"`. lng records the quote, the time and the blob hash of every test file. Only then is `T` handed off and `I` starts. The program cannot tell who typed the command. The approval rests on the person's words in the conversation, and the quote keeps them next to the hashes.
 - Frozen tests: the gate of `I` checks that the test blobs equal the approved hashes. A later change to the tests, for example `T` adding tests for surviving mutants, needs approval again. That review shows only the new diff.
 - Without the split: a unit in lane 2 or 3 gets `tests-review` before merge, with the test diff shown separately from the code.
 - A unit in planned lane 2 or 3 with `tests: none` has no tests to approve. It gets `hold` before merge instead, and the person reviews the whole diff.

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import adapter as adapters
 from . import integrity, runners, services
-from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, git, load, matches, msg, now, out,
+from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, load, matches, msg, now, out,
                      save, trace)
 
 
@@ -67,10 +67,19 @@ def structure(ctx, v):
     return None
 
 
-def evaluate(ctx):
+def gate_checks(ctx):
+    unit = ctx["unit"]
+    checks = adapters.select_checks(ctx["adapter"], ctx["files"], unit.get("checks", []))
+    if unit.get("kind") == "tests":
+        checks = [c for c in checks if not c.get("suite")]
+    return checks
+
+
+def evaluate(ctx, cache=None):
     unit = ctx["unit"]
     v = {"run": unit["run"], "unit": unit["id"], "kind": unit.get("kind", "impl"), "attempt": ctx["attempt"],
          "at": now(), "base": unit["base"]}
+    ctx["verdict"] = v
 
     def red(problem):
         v.update(verdict=problem.get("verdict", "red"), reason=problem["reason"],
@@ -87,9 +96,15 @@ def evaluate(ctx):
     problem = integrity.before_checks(ctx)
     if problem:
         return red(problem)
-    checks = adapters.select_checks(ctx["adapter"], ctx["files"], unit.get("checks", []))
-    results, failure = runners.run_checks(ctx, checks, ctx["unit_dir"] / f"{unit['id']}.attempt-{ctx['attempt']}.log",
-                                          services=services.ensure)
+    if cache and cache.get("head") != ctx["head"]:
+        cache = None
+    try:
+        results, failure = runners.run_checks(ctx, gate_checks(ctx),
+                                              ctx["unit_dir"] / f"{unit['id']}.attempt-{ctx['attempt']}.log",
+                                              services=services.ensure, cache=cache and cache["passed"])
+    except runners.Busy as busy:
+        v["checks"] = busy.results
+        raise
     v["checks"] = results
     if failure:
         failed = results[-1]
@@ -163,26 +178,70 @@ def cmd_gate(_):
     ctx = {"unit": unit, "adapter": adapter, "lang": lang, "attempt": attempt, "cwd": event.get("cwd") or os.getcwd(),
            "run_dir": run_dir, "unit_dir": unit_dir, "agent_type": event.get("agent_type"),
            "transcript": event.get("agent_transcript_path"), "event": event}
-    try:
-        v = evaluate(ctx)
-    except runners.Busy:
-        save(verdict_path(unit_dir, unit["id"]), {**base_v, "verdict": "busy",
-                                                  "reason": msg(lang, "busy", secs=runners.LOCK_WAIT)})
-        trace(decision="busy", unit=unit["id"], **seen)
-        return 0
-    v["agent_id"] = event.get("agent_id")
-    if v["verdict"] == "red":
-        attempts.write_text(str(attempt))
-        if attempt >= MAX_ATTEMPTS:
-            v["verdict"] = "exhausted"
-            v["reason"] += msg(lang, "exhausted", n=MAX_ATTEMPTS)
-    save(verdict_path(unit_dir, unit["id"]), v)
+    v = finish(ctx, base_v)
     trace(decision=v["verdict"], unit=unit["id"], attempt=attempt, reason=v.get("reason"), **seen)
     if v["verdict"] == "red":
         print(json.dumps({"decision": "block", "reason": return_text(v, lang)}, ensure_ascii=False))
     return 0
 
 
+def finish(ctx, base_v, cache=None):
+    unit, unit_dir, lang = ctx["unit"], ctx["unit_dir"], ctx["lang"]
+    try:
+        v = evaluate(ctx, cache)
+    except runners.Busy:
+        partial = ctx.get("verdict") or {}
+        v = {**base_v, "verdict": "busy", "reason": msg(lang, "busy", secs=runners.LOCK_WAIT),
+             **{k: partial[k] for k in ("worktree", "head", "files", "lane", "checks", "kind") if k in partial}}
+        save(verdict_path(unit_dir, unit["id"]), v)
+        return v
+    v["agent_id"] = base_v.get("agent_id")
+    if ctx.get("transcript"):
+        v["transcript"] = ctx["transcript"]
+    if v["verdict"] == "red":
+        (unit_dir / f"{unit['id']}.attempts").write_text(str(ctx["attempt"]))
+        if ctx["attempt"] >= MAX_ATTEMPTS:
+            v["verdict"] = "exhausted"
+            v["reason"] += msg(lang, "exhausted", n=MAX_ATTEMPTS)
+    save(verdict_path(unit_dir, unit["id"]), v)
+    return v
+
+
+def resume(run_dir, unit_id):
+    run_dir = Path(run_dir)
+    unit_dir = run_dir / "units"
+    unit = load(unit_dir / f"{unit_id}.json")
+    old = load(verdict_path(unit_dir, unit_id))
+    if unit is None or old is None or not old.get("worktree"):
+        die(f"{unit_id}: no verdict with a checked worktree to resume")
+    root = old["worktree"]
+    if git(root, "rev-parse", "HEAD").stdout.strip() != old.get("head"):
+        die(f"{unit_id}: the worktree {root} moved from {str(old.get('head'))[:12]}; tell the worker to finish again")
+    adapter = run_adapter(run_dir)
+    attempts = unit_dir / f"{unit_id}.attempts"
+    attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
+    ctx = {"unit": unit, "adapter": adapter, "lang": adapter.get("language", "en"), "attempt": attempt, "cwd": root,
+           "run_dir": run_dir, "unit_dir": unit_dir,
+           "agent_type": "lng:test-author" if unit.get("kind") == "tests" else "lng:worker",
+           "transcript": old.get("transcript"), "event": {}}
+    cache = {"head": old["head"], "passed": {r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass"}}
+    base_v = {"run": unit["run"], "unit": unit_id, "attempt": attempt, "at": now(), "agent_id": old.get("agent_id")}
+    v = finish(ctx, base_v, cache)
+    trace(decision=v["verdict"], unit=unit_id, attempt=attempt, reason=v.get("reason"), resumed=True)
+    return v
+
+
+def cmd_recheck(a):
+    from .common import run_dir
+    v = resume(run_dir(a.run), a.unit)
+    print(f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")
+    return 0
+
+
 def register(sub):
     p = sub.add_parser("gate", help="SubagentStop hook: check a stopping worker")
     p.set_defaults(func=cmd_gate)
+    p = sub.add_parser("recheck", help="re-run the gate tail for a unit at its checked head, reusing passed checks")
+    p.add_argument("--run", required=True)
+    p.add_argument("--unit", required=True)
+    p.set_defaults(func=cmd_recheck)

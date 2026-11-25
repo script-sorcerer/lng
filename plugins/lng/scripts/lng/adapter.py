@@ -61,8 +61,9 @@ def validate(a):
             errors.append(f"{where}.when: a list of path masks")
         if "timeout" in c and (not isinstance(c["timeout"], int) or c["timeout"] <= 0):
             errors.append(f"{where}.timeout: a positive number of seconds")
-        if "heavy" in c and not isinstance(c["heavy"], bool):
-            errors.append(f"{where}.heavy: true or false")
+        for flag in ("heavy", "suite"):
+            if flag in c and not isinstance(c[flag], bool):
+                errors.append(f"{where}.{flag}: true or false")
         if "env" in c and not (isinstance(c["env"], dict) and all(isinstance(v, str) for v in c["env"].values())):
             errors.append(f"{where}.env: an object of strings")
         for s in c.get("services", []):
