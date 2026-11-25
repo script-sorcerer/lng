@@ -1,0 +1,29 @@
+{
+  "stack": "node",
+  "detect": {"markers": ["package.json"]},
+  "when": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "package.json"],
+  "managers": [
+    {"lock": "pnpm-lock.yaml", "run": "pnpm run", "bootstrap": "pnpm install --frozen-lockfile"},
+    {"lock": "yarn.lock", "run": "yarn run", "bootstrap": "yarn install --frozen-lockfile"},
+    {"lock": "package-lock.json", "run": "npm run", "bootstrap": "npm ci"}
+  ],
+  "default_run": "npm run",
+  "checks": {
+    "test": {"cmd": "{run} test", "timeout": 1800, "suite": true,
+             "detect": [{"script": "test", "not_contains": "no test specified"}]},
+    "lint": {"cmd": "{run} lint", "timeout": 600, "detect": [{"script": "lint"}]},
+    "typecheck": {"cmd": "{run} typecheck", "timeout": 900, "detect": [{"script": "typecheck"}]},
+    "build": {"cmd": "{run} build", "timeout": 1800, "detect": [{"script": "build"}]}
+  },
+  "bootstrap_creates": "node_modules",
+  "lanes": {
+    "hold": [".github/**", ".gitea/**", "**/migrations/**", "deploy/**", ".changeset/**"],
+    "wide": ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "tsconfig*.json"]
+  },
+  "tests": {
+    "patterns": ["**/tests/**", "**/__tests__/**", "**/*.test.ts", "**/*.test.tsx", "**/*.test.js", "**/*.spec.ts"],
+    "run": "{run} test -- {files}",
+    "report": "exit",
+    "static": "node"
+  }
+}
