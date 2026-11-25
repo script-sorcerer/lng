@@ -48,6 +48,13 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - `lng evidence --run R --unit U --check C (--pass|--fail) [--note ...] [--file PATH ...]` writes `units/<U>.evidence/<C>.<head>.json` (`head` is the checked commit of the unit's verdict) and copies files to `<C>.<head>.files/`. Then it calls `gate.resume` and prints the new verdict.
 - `run` looks only for a record of the same head. None (or a corrupt one) is `pending` with the check's `ask` as `note`; `pass` and `fail` follow the record. A record for an old head is never read, so a new commit asks again. Lane 3 still ends in `hold` through `integrity.decide`.
 
+### `runner_ssh.py`
+
+- `remote:ssh:<host>`: the host name must be a plain name (no leading dash). `ctx["head"]` is put under a temporary ref `refs/lng/ssh/<run>/<unit>`, bundled to a temp file, and streamed to `ssh -o BatchMode=yes ... -- <host> sh -c <script>`. The script checks the commit out in a scratch dir (removed on exit), verifies `rev-parse HEAD`, and runs `check["cmd"]` with `check["env"]`.
+- If the adapter has `remotes.<host>.fetch`, the host runs `git fetch <that> <sha>` instead (no bundle).
+- Pass needs all of: ssh exit 0, a nonce-marked line `HEAD <exact sha>`, a nonce-marked `EXIT 0`. Timeout (local kill of the ssh process group), exit 255 after success, a missing confirmation, a mismatching commit and every ssh error are `fail`.
+- The host must have `git` and a POSIX `sh`.
+
 ## Test-first split in the graph
 
 - `lng merge` on a `kind: tests` unit does not merge. It sets status `handed-off` with the checked `head`.

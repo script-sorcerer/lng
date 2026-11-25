@@ -103,6 +103,26 @@ def validate(a):
                 errors.append("tests.mutation: {tool, threshold 0..1}")
             if "stubs" in tests and not _strings(tests["stubs"]):
                 errors.append("tests.stubs: a list of stub body forms")
+    errors += validate_remotes(a)
+    return errors
+
+
+def validate_remotes(a):
+    errors = []
+    remotes = a.get("remotes", {})
+    if not isinstance(remotes, dict):
+        return ["remotes: an object of ssh host names"]
+    for host, r in remotes.items():
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", host):
+            errors.append(f"remotes.{host}: a host name from ~/.ssh/config")
+        elif not isinstance(r, dict):
+            errors.append(f"remotes.{host}: an object")
+        elif "fetch" in r and not (isinstance(r["fetch"], str) and r["fetch"].strip() and not r["fetch"].startswith("-")):
+            errors.append(f"remotes.{host}.fetch: a git remote the host can reach")
+    for name, c in (a.get("checks") or {}).items():
+        runner = c.get("runner") if isinstance(c, dict) else None
+        if isinstance(runner, str) and runner.startswith("remote:ssh:") and not runner[11:12].isalnum():
+            errors.append(f"checks.{name}.runner: a host name from ~/.ssh/config, not an option")
     return errors
 
 
