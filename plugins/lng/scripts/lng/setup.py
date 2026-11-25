@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from . import ci, packs
+from . import practice_measures
 from .adapter import DEFAULT_PATH, dumps, validate
 from .common import die, git, save
 from .runners import shell
@@ -300,6 +301,9 @@ def propose(root):
     adapter["lanes"] = {k: v for k, v in lanes.items() if v}
     if tests.get("patterns") and tests.get("run"):
         adapter["tests"] = tests
+    measures = practice_measures.propose()
+    if measures:
+        adapter["measures"] = measures
     return adapter
 
 
@@ -493,7 +497,9 @@ def cmd_calibrate(a):
     results = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs,
                                 boot_entries(adapter) if a.bootstrap else ())
     final = finalize(adapter, results)
-    print("\n".join(report(results, final)))
+    measured = practice_measures.calibrate(root, adapter.get("measures") or {}, set(a.skip or []))
+    final = practice_measures.finalize(final, measured)
+    print("\n".join(report(results, final) + practice_measures.report(measured)))
     errors = validate(final)
     if errors:
         print("final adapter is not valid:\n" + "\n".join(errors), file=sys.stderr)
@@ -515,7 +521,7 @@ def register(sub):
     d = actions.add_parser("detect", help="print a proposed adapter as JSON")
     d.add_argument("--root", default=".")
     d.set_defaults(func=cmd_detect)
-    c = actions.add_parser("calibrate", help="run every check twice on a clean HEAD in a throwaway worktree")
+    c = actions.add_parser("calibrate", help="run every check and measure twice on a clean HEAD in a throwaway worktree")
     c.add_argument("--root", required=True)
     c.add_argument("--adapter", required=True)
     c.add_argument("--out")
