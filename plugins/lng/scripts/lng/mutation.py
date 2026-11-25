@@ -9,7 +9,7 @@ from pathlib import Path
 from . import integrity_run as tr
 from . import mutation_gen as gen
 from . import mutation_tools as tools
-from . import runners, services
+from . import packs, runners, services
 from .common import die, load, matches, now, run_dir, save, tail
 from .integrity_static import code_part
 
@@ -206,7 +206,7 @@ def trial(wt, cfg, pack, tests, m, text, passing, limit):
     finally:
         path.write_bytes(original)
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    return outcome(res, passing, pack, pack.get("ast") == "python" and m["file"].endswith(".py"))
+    return outcome(res, passing, pack, packs.parses(pack, m["file"]))
 
 
 def builtin(ctx, cfg, pack, s, changed, texts, tests):

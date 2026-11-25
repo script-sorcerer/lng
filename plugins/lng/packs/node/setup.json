@@ -1,12 +1,24 @@
 {
   "stack": "node",
-  "detect": {"markers": ["package.json"]},
+  "detect": {"markers": ["package.json"], "scripts": {"file": "package.json", "key": "scripts"}},
   "commands": ["npm", "pnpm", "yarn", "npx", "node"],
+  "command_forms": {
+    "check_words": ["tsc", "vitest", "jest", "eslint"],
+    "suite_words": ["jest", "vitest"],
+    "wrappers": ["npx"],
+    "script_runners": ["npm", "pnpm", "yarn"],
+    "interpreters": ["node"],
+    "noise": ["^(?:npm|pnpm|yarn)\\s+(?:ci|install|i|add|publish)\\b"],
+    "skip_dirs": ["node_modules"]
+  },
   "when": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "package.json"],
   "managers": [
-    {"lock": "pnpm-lock.yaml", "run": "pnpm run", "bootstrap": "pnpm install --frozen-lockfile"},
-    {"lock": "yarn.lock", "run": "yarn run", "bootstrap": "yarn install --frozen-lockfile"},
-    {"lock": "package-lock.json", "run": "npm run", "bootstrap": "npm ci"}
+    {"lock": "pnpm-lock.yaml", "run": "pnpm run",
+     "bootstrap": {"when": ["pnpm-lock.yaml", "package.json"], "cmd": "pnpm install --frozen-lockfile", "creates": "node_modules"}},
+    {"lock": "yarn.lock", "run": "yarn run",
+     "bootstrap": {"when": ["yarn.lock", "package.json"], "cmd": "yarn install --frozen-lockfile", "creates": "node_modules"}},
+    {"lock": "package-lock.json", "run": "npm run",
+     "bootstrap": {"when": ["package-lock.json", "package.json"], "cmd": "npm ci", "creates": "node_modules"}}
   ],
   "default_run": "npm run",
   "checks": {
@@ -16,7 +28,6 @@
     "typecheck": {"cmd": "{run} typecheck", "timeout": 900, "detect": [{"script": "typecheck"}]},
     "build": {"cmd": "{run} build", "timeout": 1800, "detect": [{"script": "build"}]}
   },
-  "bootstrap_creates": "node_modules",
   "lanes": {
     "hold": [".github/**", ".gitea/**", "**/migrations/**", "deploy/**", ".changeset/**"],
     "wide": ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "tsconfig*.json"]

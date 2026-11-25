@@ -5,11 +5,14 @@ import unittest
 from pathlib import Path
 
 from fixture import Fixture, PLUGIN, unit
-from test_setup import detect, lng, make_repo
+from test_setup import lng, make_repo
 
 sys.path.insert(0, str(PLUGIN / "scripts"))
 
+from lng import packs  # noqa: E402
 from lng.adapter import select_checks, validate  # noqa: E402
+
+EXAMPLE = PLUGIN.parent.parent / "docs" / "examples" / "unreal.lng.json"
 
 FILES = {
     "Game.uproject": json.dumps({"FileVersion": 3, "Modules": [{"Name": "Game"}]}),
@@ -23,22 +26,33 @@ FILES = {
 }
 
 
-class UnrealPackTest(unittest.TestCase):
+def example():
+    return json.loads(EXAMPLE.read_text())
+
+
+class UnrealExampleTest(unittest.TestCase):
+    """Unreal is not a language profile: it ships as an example adapter in docs/examples."""
+
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
         self.root = make_repo(self.t.name, FILES)
-        self.adapter = detect(self.root)
+        self.adapter = example()
 
     def tearDown(self):
         self.t.cleanup()
 
-    def test_detect_proposes_build_automation_and_playtest(self):
+    def test_no_unreal_profile_in_the_plugin(self):
+        self.assertNotIn("unreal", packs.names())
+        r = lng("setup", "detect", "--root", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_example_has_build_automation_package_and_playtest(self):
         checks = self.adapter["checks"]
         self.assertEqual(sorted(checks), ["automation", "editor-build", "package", "playtest"])
         build, auto, play = checks["editor-build"], checks["automation"], checks["playtest"]
         self.assertIn("Build.sh", build["cmd"])
-        self.assertIn("GameEditor", build["cmd"])
-        self.assertIn("Game.uproject", build["cmd"])
+        self.assertIn("${UE_PROJECT}Editor", build["cmd"])
+        self.assertIn("$UE_PROJECT.uproject", build["cmd"])
         self.assertIn("UnrealEditor-Cmd", auto["cmd"])
         self.assertIn("Automation RunTests", auto["cmd"])
         for flag in ("-unattended", "-nullrhi"):
@@ -49,12 +63,13 @@ class UnrealPackTest(unittest.TestCase):
         for check in (build, auto):
             self.assertEqual(check["when"], ["Source/**", "*.uproject", "Plugins/**/Source/**"])
             self.assertTrue(check["env"]["UE_ROOT"].startswith("<"))
+            self.assertTrue(check["env"]["UE_PROJECT"].startswith("<"))
             self.assertTrue(check["heavy"])
         self.assertEqual(play["runner"], "manual")
         self.assertTrue(play["ask"])
         self.assertEqual(self.adapter["lanes"]["exclusive"], ["Content/**/*.uasset", "Content/**/*.umap"])
         self.assertEqual(validate(self.adapter), [])
-        self.assertTrue(all(c["source"] == "marker:Game.uproject" for c in checks.values()))
+        self.assertEqual(lng("adapter", "check", str(EXAMPLE)).returncode, 0)
 
     def names(self, files):
         return sorted(c["name"] for c in select_checks(self.adapter, files))
@@ -70,10 +85,8 @@ class UnrealPackTest(unittest.TestCase):
         self.assertEqual(self.names(["README.md"]), [])
 
     def test_calibrate_does_not_run_unfilled_engine_checks(self):
-        path = Path(self.t.name) / "in.json"
-        path.write_text(json.dumps(self.adapter))
         out = Path(self.t.name) / "out.json"
-        r = lng("setup", "calibrate", "--root", str(self.root), "--adapter", str(path), "--out", str(out))
+        r = lng("setup", "calibrate", "--root", str(self.root), "--adapter", str(EXAMPLE), "--out", str(out))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         final = json.loads(out.read_text())
         self.assertEqual(list(final["checks"]), ["playtest"])
@@ -84,9 +97,7 @@ class UnrealPackTest(unittest.TestCase):
 class UnrealExclusiveTest(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
-        src = Path(self.t.name) / "src"
-        src.mkdir()
-        self.f = Fixture(self.t.name, detect(make_repo(src, FILES)))
+        self.f = Fixture(self.t.name, example(), FILES)
 
     def tearDown(self):
         self.t.cleanup()

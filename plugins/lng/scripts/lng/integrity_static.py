@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 from . import integrity_python as py
+from . import packs
 from .common import matches
 from .integrity_run import diff_lines, show
 
@@ -79,7 +80,7 @@ def assertions(root, base, head, files, diffs, pack):
         text = show(root, head, f)
         if text is None:
             continue
-        if pack.get("ast") == "python":
+        if packs.parses(pack):
             lines = text.splitlines()
             found += [(rule, f, n, lines[n - 1].strip() if n <= len(lines) else "")
                       for rule, n in py.test_hits(text, show(root, base, f))]

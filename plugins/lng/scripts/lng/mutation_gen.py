@@ -4,6 +4,7 @@ import io
 import re
 import tokenize
 
+from . import packs
 from .integrity_static import code_part
 
 COMPARE = {">": ">=", ">=": ">", "<": "<=", "<=": "<", "==": "!=", "!=": "==", "===": "!==", "!==": "==="}
@@ -196,7 +197,7 @@ def generic(path, text, changed, pack):
 
 
 def builtin(path, text, changed, pack):
-    if pack.get("ast") == "python" and path.endswith(".py"):
+    if packs.parses(pack, path):
         return python(path, text, changed)
     return generic(path, text, changed, pack)
 
@@ -261,7 +262,8 @@ def brace_chain(text, line, wanted, pack):
     return [name for _, name in sorted(found)]
 
 
-def rust_chain(function_name):
+def reported_chain(function_name):
+    """The enclosing function a mutation tool reports itself (cargo-mutants: function.function_name), as names."""
     plain = re.sub(r"<impl (?:[^<>]* for )?([^<>]*)>", r"\1", function_name or "")
     parts = [p for p in re.sub(r"<[^<>]*>", "", plain).split("::") if p]
     return [re.sub(r"\W", "", p) for p in parts]
@@ -269,17 +271,17 @@ def rust_chain(function_name):
 
 def chain(m, text, wanted, pack):
     if m.get("function"):
-        return rust_chain(m["function"])
-    if pack.get("symbols") == "python" and m["file"].endswith(".py"):
+        return reported_chain(m["function"])
+    if packs.symbols(pack) == packs.PYTHON_AST and m["file"].endswith(".py"):
         return py_chain(text, m["line"])
-    if pack.get("symbols") == "braces":
+    if packs.symbols(pack) == packs.BRACES:
         return brace_chain(text, m["line"], wanted, pack)
     return []
 
 
 def symbol(m, text, wanted, pack):
     names_in = chain(m, text, wanted, pack)
-    if m.get("function") or pack.get("symbols") == "python":
+    if m.get("function") or packs.symbols(pack) == packs.PYTHON_AST:
         listed = 0
         while listed < len(names_in) and names_in[listed] in wanted:
             listed += 1
