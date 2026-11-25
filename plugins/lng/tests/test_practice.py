@@ -204,6 +204,12 @@ class AdapterTest(PracticeCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("planned lanes a=3, c=3", r.stdout)
 
+    def test_a_wildcard_scope_does_not_plan_as_hold_but_a_real_change_is_held(self):
+        from lng import adapter as adapters
+        self.assertEqual(adapters.planned_lane({}, {"scope": ["**/*.md"]}), 1)
+        self.assertEqual(adapters.planned_lane({}, {"scope": [".claude/lng/**"]}), 3)
+        self.assertEqual(adapters.lane({}, [".claude/lng/practice/x.md"]), 3)
+
 
 class PlanTest(PracticeCase):
     def commit_layer(self, files):

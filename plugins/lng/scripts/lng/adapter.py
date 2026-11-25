@@ -209,11 +209,15 @@ def lane(adapter, files):
 
 
 def planned_lane(adapter, unit):
-    from .common import overlap
+    """The default hold paths plan lane 3 only for a scope that names `.claude/`: a wildcard scope such as `**/*.md`
+    would otherwise overlap them in every project. The gate's `lane` still holds any real change to them."""
+    from .common import literal_prefix, overlap
     lanes = adapter.get("lanes") or {}
     scope = unit.get("scope", [])
-    hit = lambda masks: any(overlap(s, p) for s in scope for p in masks)
-    value = 3 if hit(hold_masks(adapter)) else 2 if hit(lanes.get("wide", [])) else 1
+    hit = lambda masks, among=scope: any(overlap(s, p) for s in among for p in masks)
+    named = [s for s in scope if literal_prefix(s).startswith(".claude/")]
+    held = hit(list(lanes.get("hold", []))) or hit(DEFAULT_HOLD, named)
+    value = 3 if held else 2 if hit(lanes.get("wide", [])) else 1
     if unit.get("risk") == "risky":
         value = max(value, 2)
     return value
