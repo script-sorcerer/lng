@@ -2,8 +2,10 @@ import re
 from pathlib import Path
 
 from . import adapter as adapters
+from . import integrity_blind as blind
 from . import integrity_python as py
 from . import integrity_run as tr
+from . import integrity_split as split
 from . import integrity_static as st
 from . import packs, services
 from .common import load, matches
@@ -33,6 +35,15 @@ MESSAGES = {
                      "bootstrap must prepare a fresh worktree",
         "upstream_missing": "the tests unit {unit} has no handed-off head",
         "upstream_fail": "the tests from {units} do not pass: {ids}",
+        "blind": "the test author read the implementation: {n} tool calls on blind paths",
+        "blind_scope": "this transcript cannot be repaired: stop with `BLOCKED read blind paths`, the orchestrator "
+                       "starts a new test author; ",
+        "no_transcript": "the unit has blind paths but its transcript cannot be read: {path}",
+        "strays": "a tests unit changes only test files, its interface stubs and {trace}: {files}",
+        "stubs": "interface stubs must only raise not-implemented: {rules}",
+        "trace_bad": "the trace file {path} is {why}",
+        "trace_missing": "missing; this unit must write it",
+        "trace_gaps": "the trace from done criteria to tests has gaps",
     },
     "ru": {
         "tests_scope": "исправь тесты внутри границ; никогда не удаляй, не пропускай и не ослабляй тест ради зелёного; ",
@@ -54,6 +65,15 @@ MESSAGES = {
                      "должен готовить свежий worktree",
         "upstream_missing": "у единицы тестов {unit} нет переданного head",
         "upstream_fail": "тесты из {units} не проходят: {ids}",
+        "blind": "автор тестов читал реализацию: {n} вызовов инструментов по скрытым путям",
+        "blind_scope": "этот транскрипт не исправить: остановись с `BLOCKED read blind paths`, оркестратор "
+                       "запустит нового автора тестов; ",
+        "no_transcript": "у единицы есть скрытые пути, но её транскрипт не читается: {path}",
+        "strays": "единица тестов меняет только тесты, заглушки интерфейса и {trace}: {files}",
+        "stubs": "заглушки интерфейса должны только бросать not-implemented: {rules}",
+        "trace_bad": "файл трассировки {path}: {why}",
+        "trace_missing": "его нет; эта единица должна его написать",
+        "trace_gaps": "в трассировке от критериев done к тестам есть пропуски",
     },
 }
 
@@ -116,13 +136,8 @@ def static_rules(ctx, cfg, pack, info):
     full = ctx["unit"]["tests"] in STRICT
     found = st.hits(info["root"], info["base"], info["head"], info["tests"], ctx["files"],
                     {"base": info["at_base"], "head": info["at_head"]}, under_test(ctx, pack, info), pack, full)
-    seen, lines = set(), []
-    for rule, f, n, text in found:
-        if (rule, f, n) not in seen:
-            seen.add((rule, f, n))
-            lines.append(f"{rule}: {f}:{n}: {text}"[:300])
-    if lines:
-        return problem(ctx, "static", "\n".join(lines[:40]), rules=", ".join(sorted({x[0] for x in found})))
+    if found:
+        return problem(ctx, "static", evidence(found), rules=", ".join(sorted({x[0] for x in found})))
     return None
 
 
@@ -265,7 +280,59 @@ def judge(ctx, info, base, cross, head, split, fresh):
     return None
 
 
+def evidence(found, limit=40):
+    seen, lines = set(), []
+    for rule, f, n, text in found:
+        if (rule, f, n) not in seen:
+            seen.add((rule, f, n))
+            lines.append(f"{rule}: {f}:{n}: {text}"[:300])
+    return "\n".join(lines[:limit])
+
+
+def blind_audit(ctx, cfg, pack, info):
+    masks = ctx["unit"].get("blind")
+    if not masks:
+        return None
+    hits = blind.audit(ctx.get("transcript"), info["root"], info["at_head"] | info["at_base"], masks)
+    if hits is None:
+        return problem(ctx, "no_transcript", path=str(ctx.get("transcript")))
+    if hits:
+        found = problem(ctx, "blind", "\n".join(hits[:40]), n=len(hits))
+        found["scope"] = msg(ctx["lang"], "blind_scope") + (ctx.get("verdict") or {}).get("scope", "")
+        return found
+    return None
+
+
+def author_scope(ctx, cfg, pack, info):
+    trace = split.trace_path(cfg, ctx["unit"]["id"])
+    stray = split.strays(ctx["unit"], info, trace)
+    return problem(ctx, "strays", "\n".join(stray), trace=trace, files=short(stray)) if stray else None
+
+
+def stubs(ctx, cfg, pack, info):
+    found = split.stub_hits(info["root"], info["base"], info["head"], ctx["unit"], info, pack)
+    return problem(ctx, "stubs", evidence(found), rules=", ".join(sorted({x[0] for x in found}))) if found else None
+
+
+def trace_format(ctx, cfg, pack, info):
+    path = split.trace_path(cfg, ctx["unit"]["id"])
+    data, why = split.read_trace(info["root"], info["head"], path) if path in ctx["files"] else (
+        None, msg(ctx["lang"], "trace_missing"))
+    info["trace"] = data
+    return problem(ctx, "trace_bad", path=path, why=why) if why else None
+
+
+def trace_check(ctx, cfg, pack, info):
+    red_first = (ctx["verdict"].get("tests") or {}).get("red_first", {})
+    ctx["verdict"]["tests"]["trace"] = info["trace"]
+    gaps = split.trace_gaps(info["trace"], ctx["unit"]["done"], red_first)
+    known = "new tests: " + (", ".join(sorted(red_first)) or "-")
+    return problem(ctx, "trace_gaps", "\n".join(gaps[:40] + [known])) if gaps else None
+
+
 def steps(ctx):
+    if ctx["unit"].get("kind") == "tests":
+        return [blind_audit, author_scope, stubs, trace_format, static_rules, runs, trace_check]
     return [static_rules, runs]
 
 
@@ -320,6 +387,8 @@ def validate_tests(tests):
         errors.append("tests.runnable: a list of masks for the test files the runner accepts")
     if "file_arg" in tests and not (isinstance(tests["file_arg"], str) and re.search(r"\{(path|stem)\}", tests["file_arg"])):
         errors.append("tests.file_arg: a template with {path} or {stem}")
+    if "trace" in tests and not (isinstance(tests["trace"], str) and "{unit}" in tests["trace"]):
+        errors.append("tests.trace: a path with {unit}")
     if "author_model" in tests and not isinstance(tests["author_model"], str):
         errors.append("tests.author_model: a model name")
     return errors
@@ -329,8 +398,19 @@ def validate_unit(unit, adapter):
     errors = []
     cfg = config(adapter) or {}
     mode, kind = unit.get("tests"), unit.get("kind", "impl")
+    done = unit.get("done")
+    if not isinstance(done, list) or not all(isinstance(d, str) and d.strip() for d in done) or len(set(done)) != len(done):
+        errors.append("done must be a list of distinct non-empty strings")
     if kind == "tests" and mode not in STRICT:
         errors.append("a tests unit needs tests required or mutation")
+    if kind == "tests" and cfg and unit.get("id"):
+        trace = split.trace_path(cfg, unit["id"])
+        scope = unit.get("scope") or []
+        if not matches(trace, scope):
+            errors.append(f"a tests unit writes its trace file {trace}: add it to scope")
+        for f in split.interface_files(unit) if isinstance(unit.get("interface"), list) else []:
+            if not matches(f, scope):
+                errors.append(f"interface file {f} must be in scope: the tests unit writes its stub")
     if mode in STRICT and cfg:
         if cfg.get("report", "junit") == "exit":
             errors.append(f"tests {mode} needs a report that names each test (junit, unittest, libtest); "

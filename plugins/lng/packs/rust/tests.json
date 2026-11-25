@@ -42,14 +42,32 @@
     "max_updated": 3
   },
   "comment": "//",
+  "quotes": "\"",
+  "erase": [
+    "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?use\\b[^;]*;"
+  ],
+  "prefixes": [
+    "^(?:#!?\\[[^\\]]*\\]\\s*)+"
+  ],
+  "functions": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:default\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:extern\\s+\\\"[^\\\"]*\\\"\\s+)?fn\\s+\\w+"
+  ],
+  "containers": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:unsafe\\s+)?(?:impl|trait|mod)\\b",
+    "^extern\\s+\\\"[^\\\"]*\\\"$"
+  ],
+  "records": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|union)\\b"
+  ],
   "declarations": [
-    "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:const\\s+)?fn\\b",
-    "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|trait|type|mod|union)\\b",
-    "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?use\\b",
-    "^\\s*impl\\b",
-    "^\\s*#\\[",
-    "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?\\w+\\s*:\\s*[^=]+,?\\s*$",
-    "^\\s*\\w+(?:\\s*\\([^)]*\\))?\\s*,?\\s*$"
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?fn\\s+\\w+.*\\)(?:\\s*->\\s*.+)?(?:\\s+where\\s+.+)?$",
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|union|type)\\s+\\w+.*$",
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:const|static)\\s+(?:mut\\s+)?\\w+\\s*:\\s*[^=]+=\\s*(?:-?\\d[\\d_.]*(?:[iuf]\\d+|usize|isize)?|\\\"[^\\\"]*\\\"|b\\\"[^\\\"]*\\\"|'.'|true|false)$",
+    "^const\\s+\\w+\\s*:\\s*[^=]+$",
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:mod|extern\\s+crate)\\s+\\w+(?:\\s+as\\s+\\w+)?$"
+  ],
+  "computed": [
+    "(?<![=!<>])=(?![=>])(?!\\s*(?:-?\\d|\\\"|'|true\\b|false\\b))"
   ],
   "symbols": "braces",
   "mutation": {

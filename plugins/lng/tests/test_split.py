@@ -15,6 +15,9 @@ TEST_ADD = ("import unittest\nfrom src.add import add\n\n\nclass T(unittest.Test
             "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
 
 
+TRACE = '{"t done": ["tests.test_add.T.test_add"]}\n'
+
+
 def split_adapter():
     a = base_adapter()
     a["checks"] = {"guard": a["checks"]["guard"],
@@ -38,7 +41,7 @@ class SplitTest(Case):
         return json.loads(Path(d["prompt"].split()[1]).read_text())
 
     def test_tests_unit_hands_off_and_merges_with_implementation(self):
-        t = unit("t", ["tests/test_add.py", "src/add.py"], tests="required", kind="tests",
+        t = unit("t", ["tests/test_add.py", "src/add.py", ".lng/trace/t.json"], tests="required", kind="tests",
                  interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}])
         i = unit("i", ["src/add.py"], tests="required")
         c = unit("c", ["lib/**"])
@@ -50,6 +53,7 @@ class SplitTest(Case):
         wt_t = self.f.worker(self.contract(first["t"])["base"])
         self.f.commit(wt_t, "src/add.py", "def add(a, b):\n    raise NotImplementedError\n")
         self.f.commit(wt_t, "tests/test_add.py", TEST_ADD)
+        self.f.commit(wt_t, ".lng/trace/t.json", TRACE)
         self.assertEqual(self.f.gate(wt_t, first["t"]["prompt"], agent_type="lng:test-author").stdout.strip(), "")
         vt = self.f.verdict("t")
         self.assertEqual(vt["verdict"], "green", vt)
@@ -88,7 +92,7 @@ class SplitTest(Case):
         self.assertEqual(self.f.lng("final", "--run", "r1").returncode, 0)
 
     def test_implementation_editing_tests_is_red(self):
-        t = unit("t", ["tests/test_add.py", "src/add.py"], tests="required", kind="tests",
+        t = unit("t", ["tests/test_add.py", "src/add.py", ".lng/trace/t.json"], tests="required", kind="tests",
                  interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}])
         i = unit("i", ["src/add.py"], tests="required")
         self.f.plan([t, i], [{"from": "t", "to": "i", "carries": "tests/test_add.py"}])
@@ -96,6 +100,7 @@ class SplitTest(Case):
         wt = self.f.worker(self.contract(d)["base"])
         self.f.commit(wt, "src/add.py", "def add(a, b):\n    raise NotImplementedError\n")
         self.f.commit(wt, "tests/test_add.py", TEST_ADD)
+        self.f.commit(wt, ".lng/trace/t.json", TRACE)
         self.f.gate(wt, d["prompt"], agent_type="lng:test-author")
         self.f.lng("merge", "--run", "r1", "--unit", "t")
         di = self.f.dispatch()["dispatch"][0]

@@ -216,7 +216,7 @@ STUB = "def add(a, b):\n    raise NotImplementedError\n"
 
 
 def split_units():
-    t = unit("t", ["tests/test_add.py", "src/add.py"], tests="required", kind="tests",
+    t = unit("t", ["tests/test_add.py", "src/add.py", ".lng/trace/t.json"], tests="required", kind="tests",
              interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}])
     return [t, unit("i", ["src/add.py"], tests="required")], [{"from": "t", "to": "i", "carries": "tests/test_add.py"}]
 
@@ -227,6 +227,7 @@ class SplitRedFirstTest(GateCase):
         wt = self.worktree(d)
         self.f.commit(wt, "src/add.py", STUB)
         self.f.commit(wt, "tests/test_add.py", test_module("Add", body, imports))
+        self.f.commit(wt, ".lng/trace/t.json", json.dumps({"t done": ["tests.test_add.Add.test_add"]}))
         return self.gate(wt, d, agent="lng:test-author")
 
     def test_failing_on_the_stub_is_right(self):

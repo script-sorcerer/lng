@@ -60,7 +60,7 @@ class PlanTest(Case):
         adapter["tests"] = {"patterns": ["tests/**"], "run": "python3 -m unittest -v {files}", "report": "unittest",
                             "static": "python", "author_model": "sonnet"}
         self.f.set_adapter(adapter)
-        t = unit("t", ["tests/**", "src/api.py"], tests="required", kind="tests",
+        t = unit("t", ["tests/**", "src/api.py", ".lng/trace/t.json"], tests="required", kind="tests",
                  interface=[{"file": "src/api.py", "signatures": ["def parse(x)"]}])
         i = unit("i", ["src/**"], tests="required")
         self.assertEqual(self.f.plan([t, i], [{"from": "t", "to": "i", "carries": "tests/test_api.py"}]).returncode, 0)

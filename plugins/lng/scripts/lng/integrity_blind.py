@@ -1,0 +1,254 @@
+import json
+import os
+import re
+import shlex
+from pathlib import Path
+
+from . import integrity_run as tr
+from .common import matches
+
+READS = {"Read": "file_path", "NotebookRead": "notebook_path", "NotebookEdit": "notebook_path",
+         "Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path"}
+AREAS = ("Grep", "Glob", "LS")
+QUIET = {"TodoWrite", "TodoRead", "BashOutput", "KillShell", "KillBash", "ToolSearch", "SubagentHandback"}
+WILD = re.compile(r"[*?\[{]")
+PARTS = re.compile(r"[:=,()'\"<>|;&`]")
+OPS = {"|", "||", "&&", ";", "&", "(", ")", ";;", "|&"}
+SEARCHERS = {"rg", "ag", "ack", "grep", "egrep", "fgrep", "find", "fd", "tree"}
+VALUED = {"-g", "--glob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", "-m", "--max-count", "-e", "--regexp",
+          "-f", "--file", "--max-depth", "-d", "-M", "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
+          "-mindepth", "-newer", "-size", "-mtime", "-E", "--exclude", "--exclude-dir", "--include"}
+FILTERS = {"-g", "--glob", "-name", "-iname", "--include"}
+WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec"}
+TRANSCRIPTS = "/.claude/projects/"
+
+
+def tool_calls(path):
+    try:
+        with open(path, errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    calls = []
+    for line in lines:
+        try:
+            m = json.loads(line).get("message") or {}
+        except (ValueError, AttributeError):
+            continue
+        content = m.get("content") if isinstance(m, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                calls.append((str(block.get("name") or ""), block.get("input") or {}))
+    return calls
+
+
+def first_commit(root):
+    return tr.git(root, "rev-list", "--max-parents=0", "HEAD").stdout.split()
+
+
+def roots(root):
+    found = {str(Path(root).resolve())}
+    for line in tr.git(root, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            found.add(str(Path(line[9:]).resolve()))
+    return sorted(found, key=len, reverse=True)
+
+
+def resolve(path):
+    m = WILD.search(path)
+    if not m:
+        return str(Path(path).resolve())
+    head, tail = os.path.split(path[:m.start()])
+    return os.path.join(str(Path(head or "/").resolve()), tail + path[m.start():])
+
+
+def absolute(path, cwd):
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(str(path))))
+
+
+class Scope:
+    def __init__(self, root, hidden, blind):
+        self.root, self.hidden, self.blind = str(Path(root).resolve()), hidden, blind
+        self.tops, self.origin, self.seen = roots(root), first_commit(root), {}
+
+    def checkout(self, path):
+        d = path if os.path.isdir(path) else os.path.dirname(path)
+        while d and d != os.path.dirname(d):
+            if d in self.seen:
+                return self.seen[d]
+            if os.path.exists(os.path.join(d, ".git")):
+                self.seen[d] = d if set(first_commit(d)) & set(self.origin) else None
+                return self.seen[d]
+            d = os.path.dirname(d)
+        return None
+
+    def tops_for(self, path):
+        extra = self.checkout(path) if not WILD.search(path) else None
+        return self.tops + ([extra] if extra and extra not in self.tops else [])
+
+    def files(self, path):
+        return [f"{t}/{h}" for t in self.tops_for(path) for h in self.hidden]
+
+    def read(self, path, cwd):
+        full = absolute(path, cwd)
+        for p in {full, resolve(full)}:
+            for top in self.tops_for(p):
+                if p.startswith(top + os.sep) and matches(p[len(top) + 1:], self.blind):
+                    return p[len(top) + 1:]
+        return None
+
+    def area(self, masks, where):
+        files = self.files(where)
+        return next((f.split("/", 1)[-1] for f in files for m in masks if matches(f, [m])), None)
+
+
+def braces(mask):
+    m = re.search(r"\{([^{}]*)\}", mask)
+    if not m:
+        return [mask]
+    return [y for alt in m.group(1).split(",") for y in braces(mask[:m.start()] + alt + mask[m.end():])]
+
+
+def area_masks(where, pattern=None, recursive=True):
+    d = resolve(where).rstrip("/")
+    if pattern:
+        tail = pattern if "/" in pattern else "**/" + pattern
+        return braces(tail if os.path.isabs(tail) else f"{d}/{tail}")
+    return [d, f"{d}/**"] if recursive else [d, f"{d}/*"]
+
+
+def tool_area(scope, name, args, cwd):
+    where = absolute(args.get("path") or cwd, cwd)
+    if name == "Glob":
+        pattern = str(args.get("pattern") or "**")
+        masks = braces(resolve(absolute(pattern, where))) if "/" in pattern else area_masks(where, pattern)
+    elif name == "LS":
+        masks = area_masks(where, recursive=False)
+    else:
+        masks = area_masks(where, str(args.get("glob") or "") or None)
+    return scope.area(masks, where)
+
+
+def commands(text, home, cwd):
+    text = re.sub(r"\$\{?PWD\}?", cwd, re.sub(r"\$\{?HOME\}?", home, text))
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        words = list(lex)
+    except ValueError:
+        words = text.split()
+    current = []
+    for w in words + [";"]:
+        if w in OPS:
+            if current:
+                yield current
+            current = []
+        else:
+            current.append(w)
+
+
+def program(words):
+    words = [w for w in words if not re.match(r"^\w+=", w)]
+    while words and os.path.basename(words[0]) in WRAPPERS:
+        words = [w for w in words[1:] if not w.startswith("-")] if words[0] == "xargs" else words[1:]
+    if len(words) > 1 and words[0] == "git" and words[1] in ("grep", "log"):
+        return [f"git-{words[1]}"] + words[2:]
+    return words
+
+
+def searched(words):
+    name, args = os.path.basename(words[0]), words[1:]
+    flags = [a for a in args if a.startswith("-")]
+    recursive = name != "grep" and name not in ("egrep", "fgrep") or any(
+        f in ("--recursive", "-R") or (re.match(r"^-[a-zA-Z]+$", f) and set(f) & {"r", "R"}) for f in flags)
+    if name == "git-log":
+        return ("**", None) if {"-p", "--patch", "-u"} & set(flags) and "--" not in args else None
+    if name not in SEARCHERS and name != "git-grep" or not recursive:
+        return None
+    paths, pattern, skip, expression = [], None, False, False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a in VALUED or any(a.startswith(f + "=") for f in VALUED if f.startswith("--")):
+            if a in FILTERS:
+                pattern = args[i + 1] if i + 1 < len(args) else None
+            elif a.startswith("--include="):
+                pattern = a.split("=", 1)[1]
+            skip = a in VALUED
+            expression |= name == "find"
+        elif a.startswith("-") or a in ("!", "(", ")"):
+            expression |= name == "find"
+        elif not expression:
+            paths.append(a)
+    needs_pattern = name in ("rg", "ag", "ack", "grep", "egrep", "fgrep", "git-grep") and not any(
+        a in ("-e", "--regexp", "-f", "--file") for a in args)
+    paths = paths[1:] if needs_pattern else paths
+    return [(p, pattern) for p in paths or ["."]]
+
+
+def bash_hit(scope, command, cwd):
+    home = os.path.expanduser("~")
+    for h in scope.hidden:
+        if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", command):
+            return h
+    for words in commands(command, home, cwd):
+        words = program(words)
+        if not words:
+            continue
+        if words[0] == "cd" and len(words) > 1:
+            cwd = absolute(words[1], cwd)
+            continue
+        areas = searched(words)
+        for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
+            found = scope.area(["**"], cwd) if where == "**" else scope.area(
+                area_masks(absolute(where, cwd), pattern), absolute(where, cwd))
+            if found:
+                return found
+        for w in words[1:]:
+            for part in [w] + PARTS.split(w):
+                if not part or part.startswith("-") or part in (".", "/"):
+                    continue
+                found = scope.read(part, cwd) or (WILD.search(part) and scope.area(
+                    braces(resolve(absolute(part, cwd))), absolute(part, cwd)))
+                if found:
+                    return found
+    return None
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from strings(v)
+
+
+def hit(scope, name, args, transcript=None):
+    cwd = scope.root
+    text = json.dumps(args, ensure_ascii=False)[:200]
+    if any(TRANSCRIPTS in s or (transcript and transcript in s) for s in strings(args)):
+        return f"{name} {text} touches agent transcripts"
+    if name in QUIET:
+        return None
+    if name in READS:
+        found = scope.read(args.get(READS[name]) or "", cwd)
+        return found and f"{name} {args.get(READS[name])}"
+    if name in AREAS:
+        found = tool_area(scope, name, args, cwd)
+        return found and f"{name} {text} reaches {found}"
+    if name == "Bash":
+        found = bash_hit(scope, str(args.get("command") or ""), cwd)
+        return found and f"Bash {str(args.get('command'))[:200]} reaches {found}"
+    return f"{name} {text}: only Read, Grep, Glob, LS, Bash and file edits can be audited while paths are blind"
+
+
+def audit(transcript, root, files, blind):
+    calls = tool_calls(transcript) if transcript else None
+    if calls is None:
+        return None
+    scope = Scope(root, sorted(f for f in files if matches(f, blind)), blind)
+    return [h for name, args in calls if isinstance(args, dict) for h in [hit(scope, name, args, transcript)] if h]
