@@ -213,6 +213,15 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(v["verdict"], "red", v)
                 self.assertIn("orchestrator", v["reason"])
 
+    def test_blocked_is_read_from_the_transcript_when_the_payload_lacks_it(self):
+        self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"])]).returncode, 0)
+        d = self.f.dispatch()["dispatch"][0]
+        wt = self.f.worker(self.contract(d)["base"])
+        said = [{"type": "assistant", "message": {"role": "assistant",
+                                                  "content": [{"type": "text", "text": "BLOCKED a: which API?"}]}}]
+        self.f.gate(wt, d["prompt"], said=None, transcript=self.f.transcript(d["prompt"], said))
+        self.assertEqual(self.f.verdict("a")["verdict"], "blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

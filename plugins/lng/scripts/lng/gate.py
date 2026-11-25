@@ -31,6 +31,26 @@ def transcript_unit(path):
     return None
 
 
+def last_said(path):
+    """The worker's last text, for hook payloads without last_assistant_message."""
+    if not path or not Path(path).exists():
+        return None
+    said = None
+    with open(path, errors="ignore") as f:
+        for line in f:
+            try:
+                m = json.loads(line).get("message") or {}
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            content = m.get("content")
+            texts = [content] if isinstance(content, str) else [
+                b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
+            said = next((t for t in reversed(texts) if t.strip()), said)
+    return said
+
+
 def run_adapter(run_dir):
     return load(Path(run_dir) / "adapter.json")
 
@@ -187,7 +207,7 @@ def cmd_gate(_):
     attempts = unit_dir / f"{unit['id']}.attempts"
     attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
     base_v = {"run": unit["run"], "unit": unit["id"], "attempt": attempt, "at": now(), "agent_id": event.get("agent_id")}
-    said = str(event.get("last_assistant_message") or "").strip()
+    said = str(event.get("last_assistant_message") or last_said(event.get("agent_transcript_path")) or "").strip()
     if said.startswith("BLOCKED"):
         save(verdict_path(unit_dir, unit["id"]), {**base_v, "verdict": "blocked", "reason": said.splitlines()[0][:2000]})
         trace(decision="blocked", unit=unit["id"], **seen)

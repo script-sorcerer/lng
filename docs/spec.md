@@ -263,6 +263,7 @@ Known gaps, found by a red team and left open on purpose:
 - An implementation unit's scope is not checked against test patterns. The planner keeps test files out of `I`'s scope; frozen tests cover only test files that exist at `I`'s base.
 - Moving a test file in mode `none` is red ("tests that existed at the base are gone"), because ids carry the module path and renames are not followed.
 - The suite at the base runs at every gate that runs tests. For a slow suite, `tests.compare_suite: false` turns that off, and with it the check for tests that vanish from unchanged files.
+- The hook timeout is 3600 s. A gate that waits for the heavy lock and runs long checks, red first and mutations can pass it; then there is no verdict, `collect` says `no-verdict` and nothing merges.
 - Test runs use a tree without `.git`. A suite that needs git sets `tests.git: true`, and a test can then tell the red-first graft from the head.
 
 ## 10. Graph
