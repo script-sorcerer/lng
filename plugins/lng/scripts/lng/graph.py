@@ -4,6 +4,7 @@ from pathlib import Path
 
 from . import adapter as adapters
 from . import integrity, practice, runners, services
+from . import practice_measures
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, msg, now, out, overlap,
                      run_dir, save)
 
@@ -570,11 +571,21 @@ def cmd_final(a):
         print("final: the heavy-check lock was busy; run lng final again later")
         return 3
     present = [f for f in files if (Path(integ) / f).is_file()]
+    measured, measure_red = practice_measures.final(integ, state["start"], head, adapter, rd, plan["run"])
     report = {"at": now(), "head": head, "open": open_units, "lane": adapters.lane(adapter, files),
-              "checks": results, "verdict": "green" if failure is None and not open_units else "red",
+              "checks": results, "verdict": "green" if failure is None and not open_units and not measure_red else "red",
               "evidence": failure and failure["evidence"], "checklists": checklists(rd, present)}
+    if measured:
+        report["measures"] = measured
+        if measure_red and not failure:
+            report["evidence"] = measure_red["reason"]
     save(rd / "final.json", report)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
+    if measured:
+        print(f"\nmeasures, run base {state['start'][:12]} against head {head[:12]}:")
+        print("\n".join(practice_measures.table(measured)))
+        if measure_red:
+            print(measure_red["reason"])
     if report["checklists"]:
         print(f"\nchecklists for the {len(present)} changed files, for the person's review:")
     for c in report["checklists"]:

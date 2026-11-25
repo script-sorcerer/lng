@@ -5,6 +5,7 @@ from pathlib import Path
 
 from . import practice_engines as engines
 from . import practice_index
+from . import practice_ledger
 from .common import load
 from .practice_format import (SEVERITY, applies, discover, languages_of, load_layer, parse_entry,  # noqa: F401
                               profiles)
@@ -53,7 +54,7 @@ def validate_adapter(section):
         if not isinstance(item.get("id"), str) or item["id"] not in base_ids:
             errors.append(f"{where}.id: {item.get('id')!r} is not a base entry")
     require = section.get("require", [])
-    mechanical = [e for e in engines.ENGINES if e != "review"]
+    mechanical = [e for e in engines.ENGINES if e != "review"] + ["measures"]
     if not isinstance(require, list) or not all(r in mechanical for r in require):
         errors.append(f"practice.require: a list of engines from {', '.join(mechanical)}")
     return errors
@@ -171,6 +172,8 @@ def cmd_for(a):
 
 
 def cmd_verify(a):
+    if a.file:
+        return practice_ledger.verify_file(a)
     entries, adapter = _context(a)
     results, ok = verify(entries, required(adapter))
     for r in results:
@@ -191,7 +194,9 @@ def register(sub):
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_for)
     s = ps.add_parser("verify", help="Before must give a finding and After none, for every mechanical entry")
+    s.add_argument("--file", help="verify one entry file (a draft) as a project entry instead of the layers")
     s.set_defaults(func=cmd_verify)
     practice_index.register(ps)
+    practice_ledger.register(ps)
     for s in ps.choices.values():
         s.add_argument("--root", default=".", help="the project root holding .claude/lng/practice")

@@ -7,7 +7,8 @@ base in a throwaway worktree (cached per base commit and catalog digest), and co
 (entry id, path mapped base -> head through git rename detection, the line text with whitespace normalized, the
 occurrence index of that text among the entry's findings in the file). A line number is not in the key, so
 moved code is not new. A new key of a `severity: error` entry (or a malformed `lng-allow` marker) is red; `warn`
-is only counted here (the ratchet is ticket 20). The verdict gets `practice`, see `summary` below.
+is only counted here: `ctx["practice_counts"]` feeds the ratchet of `practice_measures`. The verdict gets
+`practice`, see `summary` below.
 """
 import hashlib
 import json
@@ -171,6 +172,7 @@ def check(ctx):
         return memo["problem"]
     started = time.monotonic()
     summary, problem = {}, None
+    ctx.pop("practice_counts", None)
     try:
         summary, problem = _check(ctx)
     except Unreadable as e:
@@ -245,6 +247,7 @@ def _check(ctx):
     summary["base"] = _counts([f for k, f in head_keys.items() if k in base_keys])
     summary["fixed"] = _counts([f for k, f in base_keys.items() if k not in head_keys])
     summary["suppressed"] = {uid: len(r["suppressed"]) for uid, r in sorted(at_head.items()) if r.get("suppressed")}
+    ctx["practice_counts"] = ratchet_counts(head_keys, base_keys, at_head, at_base, severity)
     for f in new:
         sev = "error" if f["id"] == suppress.SUPPRESSION_ID else severity.get(f["id"], "error")
         slot = summary["new"].setdefault(f["id"], {"severity": sev, "count": 0})
@@ -262,6 +265,19 @@ def test_stubs(unit, findings):
         return []
     files = {i.get("file") for i in unit.get("interface") or [] if isinstance(i, dict)}
     return [f for f in findings if f["id"] == STUB_ID and f["file"] in files]
+
+
+def ratchet_counts(head_keys, base_keys, at_head, at_base, severity):
+    """The numbers of the built-in measures (practice_measures, spec 13.8), for entries scanned ok on both sides:
+    per `warn` entry its unsuppressed findings at the base and the head, and the suppressions (findings under a
+    valid lng-allow, plus findings of the suppression entry itself)."""
+    both = {uid for uid, r in at_head.items() if r.get("status") == "ok" and (at_base.get(uid) or {}).get("status") == "ok"}
+    head_n = Counter(k[0] for k in head_keys if k[0] in both)
+    base_n = Counter(k[0] for k in base_keys if k[0] in both)
+    held = lambda res, n: sum(len(res[uid].get("suppressed", [])) for uid in both) + n[suppress.SUPPRESSION_ID]
+    return {"warn": {uid: {"base": base_n[uid], "head": head_n[uid]}
+                     for uid in sorted(both) if severity.get(uid) == "warn"},
+            "suppressions": {"base": held(at_base, base_n), "head": held(at_head, head_n)}}
 
 
 def _reason(lang, red):

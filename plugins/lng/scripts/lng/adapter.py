@@ -125,6 +125,54 @@ def validate(a):
     errors += validate_remotes(a)
     from .practice import validate_adapter
     errors += validate_adapter(a.get("practice"))
+    errors += validate_measures(a.get("measures"))
+    return errors
+
+
+MEASURE_KEYS = {"cmd", "parse", "better", "tolerance", "when", "timeout", "runner"}
+MEASURE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+PERCENT = re.compile(r"^\s*\d+(?:\.\d+)?\s*%\s*$")
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate_measures(measures):
+    """Errors of `measures: {name: {cmd, parse, better, tolerance?, when?, timeout?, runner?}}` (spec 13.8)."""
+    if measures is None:
+        return []
+    if not isinstance(measures, dict):
+        return ["measures: an object of named measures"]
+    errors = []
+    for name, m in measures.items():
+        where = f"measures.{name}"
+        if not MEASURE_NAME.match(name) or name == "suppressions":
+            errors.append(f"{where}: a plain name (letters, digits, . _ -), not the built-in suppressions")
+        if not isinstance(m, dict):
+            errors.append(f"{where}: an object")
+            continue
+        errors += [f"{where}.{k}: unknown key" for k in sorted(set(m) - MEASURE_KEYS)]
+        if not isinstance(m.get("cmd"), str) or not m["cmd"].strip():
+            errors.append(f"{where}.cmd: a non-empty command")
+        parse = m.get("parse")
+        try:
+            if not isinstance(parse, str) or "value" not in re.compile(parse).groupindex:
+                errors.append(f"{where}.parse: a regex with a (?P<value>...) group")
+        except re.error as e:
+            errors.append(f"{where}.parse: not a valid regex: {e}")
+        if m.get("better") not in ("lower", "higher"):
+            errors.append(f"{where}.better: lower or higher")
+        tol = m.get("tolerance", 0)
+        if not ((_number(tol) and tol >= 0) or (isinstance(tol, str) and PERCENT.match(tol))):
+            errors.append(f"{where}.tolerance: a number of at least 0, or a percent of the base such as \"5%\"")
+        if m.get("when", "gate") not in ("gate", "final"):
+            errors.append(f"{where}.when: gate or final")
+        if "timeout" in m and not (_number(m["timeout"]) and m["timeout"] > 0):
+            errors.append(f"{where}.timeout: a positive number of seconds")
+        runner = m.get("runner", "local")
+        if not isinstance(runner, str) or not RUNNER_RE.match(runner) or runner == "manual":
+            errors.append(f"{where}.runner: local, remote:ssh:<host> or remote:ci:<name> (a manual check has no value)")
     return errors
 
 
