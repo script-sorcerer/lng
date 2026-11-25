@@ -20,7 +20,8 @@ except ImportError:  # a Python built without the sqlite3 module
     sqlite3 = None
 
 LEDGER = "ledger.sqlite"
-BUSY_MS = 5000
+BUSY_MS = 3000
+RETRY_SECS = 6
 EXAMPLE_MAX = 500
 EVIDENCE_MAX = 1500
 HASH_LEN = 12
@@ -71,7 +72,7 @@ def ledger_path():
     return common.HOME / LEDGER
 
 
-def connect(path=None):
+def connect(path=None, deadline=None):
     """A connection in autocommit mode with WAL and a busy timeout; the schema is created on first use."""
     if sqlite3 is None:
         raise RuntimeError("no sqlite3 module")
@@ -80,30 +81,35 @@ def connect(path=None):
     con = sqlite3.connect(str(path), timeout=BUSY_MS / 1000, isolation_level=None)
     try:
         con.execute(f"PRAGMA busy_timeout = {BUSY_MS}")
-        _retry(lambda: con.execute("PRAGMA journal_mode = WAL"))
-        _retry(lambda: con.executescript(SCHEMA))
+        deadline = deadline or time.monotonic() + RETRY_SECS
+        _retry(lambda: con.execute("PRAGMA journal_mode = WAL"), deadline)
+        _retry(lambda: con.executescript(SCHEMA), deadline)
     except BaseException:
         con.close()
         raise
     return con
 
 
-def _retry(fn, tries=20):
-    """Runs fn, retrying "database is locked": creating the file and switching to WAL can race the busy handler."""
-    for i in range(tries):
+def _retry(fn, deadline):
+    """Runs fn, retrying "database is locked" until the monotonic `deadline`: creating the file and switching to
+    WAL can race the busy handler. One deadline per write bounds the hook's wait on a stuck writer."""
+    i = 0
+    while True:
         try:
             return fn()
         except sqlite3.OperationalError as e:
-            if "locked" not in str(e) and "busy" not in str(e) or i == tries - 1:
+            i += 1
+            if "locked" not in str(e) and "busy" not in str(e) or time.monotonic() >= deadline:
                 raise
-            time.sleep(0.05 * (i + 1))
+            time.sleep(min(0.05 * i, 0.5))
 
 
 def write(rows, path=None):
     """Inserts rows (dicts with the table's columns) in one IMMEDIATE transaction; duplicates are ignored."""
     if not rows:
         return 0
-    con = connect(path)
+    deadline = time.monotonic() + RETRY_SECS
+    con = connect(path, deadline)
     try:
         def tx():
             con.execute("BEGIN IMMEDIATE")
@@ -121,7 +127,7 @@ def write(rows, path=None):
             except BaseException:
                 con.execute("ROLLBACK")
                 raise
-        return _retry(tx)
+        return _retry(tx, deadline)
     finally:
         con.close()
 

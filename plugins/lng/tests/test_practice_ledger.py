@@ -178,6 +178,43 @@ class GateLedgerTest(Case):
         self.assertIn('"ledger": "error"', log)
 
 
+class PracticeFindingsTest(Case):
+    """Reds of the practice step are tagged with their entry, so propose leaves them out; warn findings count too."""
+
+    def setUp(self):
+        from test_practice_gate import entry
+        super().setUp()
+        layer = self.f.integ / ".claude/lng/practice"
+        layer.mkdir(parents=True)
+        (layer / "no-print.md").write_text(entry())
+        (layer / "todo.md").write_text(entry(uid="project.todo", regex=r"\bTODO\b", severity="warn",
+                                             before="# TODO later\n", after="# done\n", problem="Untracked."))
+        sh(self.f.integ, "git", "add", "-A")
+        sh(self.f.integ, "git", "commit", "-qm", "practice layer")
+        r = self.f.plan([unit(u, [f"src/{u}/**"]) for u in "abc"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.prompts = {d["unit"]: d["prompt"] for d in self.f.dispatch()["dispatch"]}
+        self.base = json.loads(Path(self.prompts["a"].split()[1]).read_text())["base"]
+
+    def stop(self, uid, text):
+        wt = self.f.worker(self.base)
+        self.f.commit(wt, f"src/{uid}/x.py", text)
+        self.assertEqual(self.f.gate(wt, self.prompts[uid]).returncode, 0)
+        return self.f.verdict(uid)
+
+    def test_practice_reds_are_covered_and_findings_are_recorded(self):
+        self.assertEqual(self.stop("a", "def f():\n    print(1)\n")["verdict"], "red")
+        self.assertEqual(self.stop("b", "def g():\n    print(2)\n    print(3)\n")["verdict"], "red")
+        self.assertEqual(self.stop("c", "# TODO later\n")["verdict"], "green")
+        rows = ledger.read(ledger.project_key(self.f.integ), self.f.home / "ledger.sqlite")
+        self.assertEqual(sorted((r["unit"], r["kind"], r["entry_id"], r["count"]) for r in rows),
+                         [("a", "finding", "project.no-print", 1), ("a", "red", "project.no-print", 1),
+                          ("b", "finding", "project.no-print", 2), ("b", "red", "project.no-print", 1),
+                          ("c", "finding", "project.todo", 1)])
+        r = self.f.lng("practice", "propose", "--root", str(self.f.integ), "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, []), r.stderr)
+
+
 class FinishTest(unittest.TestCase):
     """gate.finish gives the same verdict whether the ledger works or not."""
 
