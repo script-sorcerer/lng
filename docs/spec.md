@@ -129,7 +129,7 @@ Rules:
 |---|---|---|
 | `local` | subprocess in the worker's worktree, own process group, timeout kills the group | default |
 | `remote:ssh:<host>` | the host gets the commit by `git bundle` over ssh, or fetches it from the adapter's `remotes.<host>.fetch` (a git remote the host can reach); it checks it out in a scratch dir, verifies it, then runs the command; a pass needs the host's confirmation of the exact commit and exit 0 | host is a name from `~/.ssh/config`; never a raw address in the adapter |
-| `remote:ci:<name>` | pushes the commit to a scratch ref, waits for that pipeline's result, reads its log | a push is outward-facing: the adapter must allow it, and the first push of a run needs the person's yes |
+| `remote:ci:<name>` | pushes the commit to `refs/lng/ci/<run>/<unit>` on the git remote named in the adapter's `ci.<name>`, waits for that pipeline's result through the adapter's `status` command template, reads its log through `log` | a push is outward-facing: `ci.<name>.allow_push` must be `true`, and the first push of a run waits (`pending`) for `lng ci-allow --run R --quote "<their words>"` |
 | `manual` | verdict `manual-pending` with the adapter's `ask` text; the person answers with `lng evidence --run R --unit U --check C --pass|--fail --note "..."` and optional `--file`s; the answer is stored for the checked commit only, so a new commit asks again | for playtests, hardware, visual approval |
 
 A remote or manual check never turns a red local result green. All checks of a unit must pass.
@@ -288,7 +288,7 @@ The prototype on branch `spec/agent-loops-graphs` (`tools/loop/loop.py`, 20 test
 
 ## 13. Open questions
 
-- Where is the scratch ref for `remote:ci` pushed, and which CI systems first (Gitea Actions for adam-ai, GitHub for the Revit plugin)?
+- `remote:ci`: chosen: the scratch ref is `refs/lng/ci/<run>/<unit>` on the adapter's remote, and CI systems are reached only through adapter command templates, so no vendor is built in. Still open: the concrete `status` and `log` commands for Gitea Actions and GitHub.
 - The docs do not state the `subagent_type` string for a plugin agent in the Agent tool. `lng:worker` is the likely form; ticket 1 checks it.
 - Mapping a mutant to its enclosing public symbol needs per-stack symbol ranges. Which packs can do it cheaply (Python `ast`, Rust via `syn` or the compiler's JSON, TypeScript via the compiler API) is decided in ticket 11.
 

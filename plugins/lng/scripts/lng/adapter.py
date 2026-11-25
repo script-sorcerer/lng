@@ -1,5 +1,6 @@
 import json
 import re
+import string
 from pathlib import Path
 
 from .common import die, load, matches, out
@@ -123,7 +124,41 @@ def validate_remotes(a):
         runner = c.get("runner") if isinstance(c, dict) else None
         if isinstance(runner, str) and runner.startswith("remote:ssh:") and not runner[11:12].isalnum():
             errors.append(f"checks.{name}.runner: a host name from ~/.ssh/config, not an option")
+    return errors + validate_ci(a.get("ci", {}))
+
+
+def validate_ci(ci):
+    if not isinstance(ci, dict):
+        return ["ci: an object of ci names"]
+    errors = []
+    for name, c in ci.items():
+        where = f"ci.{name}"
+        if not isinstance(c, dict):
+            errors.append(f"{where}: an object")
+            continue
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", name):
+            errors.append(f"{where}: a plain name")
+        if not isinstance(c.get("allow_push"), bool):
+            errors.append(f"{where}.allow_push: true or false (true lets lng push commits to the remote)")
+        if not isinstance(c.get("remote"), str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", c["remote"]):
+            errors.append(f"{where}.remote: the name of a git remote")
+        for key in ("status", "log"):
+            if key in c or key == "status":
+                errors += _template(f"{where}.{key}", c.get(key))
+        if "poll" in c and (isinstance(c["poll"], bool) or not isinstance(c["poll"], (int, float)) or c["poll"] <= 0):
+            errors.append(f"{where}.poll: a positive number of seconds")
     return errors
+
+
+def _template(where, value):
+    if not isinstance(value, str) or not value.strip():
+        return [f"{where}: a command template"]
+    try:
+        names = {n for _, n, _, _ in string.Formatter().parse(value) if n is not None}
+    except ValueError:
+        return [f"{where}: unbalanced braces"]
+    bad = sorted(names - {"ref", "sha", "run", "unit", "job", "remote"})
+    return [f"{where}: unknown placeholder {', '.join(bad)} (use ref, sha, run, unit, job, remote)"] if bad else []
 
 
 def select_checks(adapter, files, extra=()):
