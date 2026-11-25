@@ -131,6 +131,16 @@ class BlindTest(GateCase):
         self.assertIn("the test author read the implementation", out["reason"])
         self.assertIn("src/calc.py", out["reason"])
 
+    def test_reading_own_contract_is_not_a_run_state_hit(self):
+        own = lambda wt: ("Read", {"file_path": str(self.f.home / "runs/r1/units/t.json")})
+        v, _ = self.run_t(own)
+        self.assertNotIn("run state", v.get("reason", ""))
+
+    def test_reading_other_units_run_state_is_red(self):
+        v, out = self.run_t(("Bash", {"command": f"cat {self.f.home}/runs/r1/units/i.verdict.json"}))
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("run state of other units", out["reason"])
+
     def test_reading_the_blind_path_in_another_checkout_is_red(self):
         v, out = self.run_t(("Read", {"file_path": str(self.f.repo / "src/calc.py")}))
         self.assertEqual(v["verdict"], "red")

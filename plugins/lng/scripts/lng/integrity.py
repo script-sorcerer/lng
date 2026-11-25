@@ -294,7 +294,8 @@ def blind_audit(ctx, cfg, pack, info):
     masks = ctx["unit"].get("blind")
     if not masks:
         return None
-    hits = blind.audit(ctx.get("transcript"), info["root"], info["at_head"] | info["at_base"], masks)
+    own = str(Path(ctx["unit_dir"]) / f"{ctx['unit']['id']}.json")
+    hits = blind.audit(ctx.get("transcript"), info["root"], info["at_head"] | info["at_base"], masks, own)
     if hits is None:
         return problem(ctx, "no_transcript", path=str(ctx.get("transcript")))
     if hits:

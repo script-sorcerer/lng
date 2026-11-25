@@ -301,6 +301,8 @@ def cmd_collect(a):
                              f"{', '.join(v.get('files', [])[:5])}). After their yes: lng merge --run {a.run} --unit {a.unit} --approved"),
             "tests-review": lambda: (f"{a.unit}: {v['reason']}. Run lng review --run {a.run} --unit {a.unit} and show its output to the person; after their explicit yes: "
                                      f"lng approve --run {a.run} --unit {a.unit} --quote \"<their words>\", then lng merge"),
+            "interface-gap": lambda: (f"{a.unit}: mutants survived outside the tests unit's interface ({v['reason']}). "
+                                      f"Extend the interface in the plan, lng plan, then lng retry --run {a.run} --unit <tests unit>"),
             "manual-pending": lambda: (f"{a.unit}: {v['reason']}. Ask the person; they answer with "
                                        f"lng evidence --run {a.run} --unit {a.unit} --check <name> --pass|--fail --note \"...\""),
             "waiting-tests": lambda: f"{a.unit}: waiting for its tests unit to be green again: {v['reason']}",
@@ -380,6 +382,8 @@ def cmd_merge(a):
         state["units"][t_id].update(status="merged", merge=merged_at)
     save(rd / "state.json", state)
     print(f"{a.unit}: merged {merged_at[:12]}")
+    for e in (v.get("mutation") or {}).get("equivalent") or []:
+        print(f"  equivalent {e['id']}: {e['reason']}")
     return 0
 
 

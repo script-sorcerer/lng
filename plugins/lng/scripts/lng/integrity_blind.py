@@ -4,6 +4,7 @@ import re
 import shlex
 from pathlib import Path
 
+from . import common
 from . import integrity_run as tr
 from .common import matches
 
@@ -227,11 +228,18 @@ def strings(value):
             yield from strings(v)
 
 
-def hit(scope, name, args, transcript=None):
+def run_state(s, own):
+    rest = s.replace(own, "") if own else s
+    return str(common.HOME / "runs") in rest or ".cache/lng/runs" in rest
+
+
+def hit(scope, name, args, transcript=None, own=None):
     cwd = scope.root
     text = json.dumps(args, ensure_ascii=False)[:200]
     if any(TRANSCRIPTS in s or (transcript and transcript in s) for s in strings(args)):
         return f"{name} {text} touches agent transcripts"
+    if any(run_state(s, own) for s in strings(args)):
+        return f"{name} {text} touches the run state of other units"
     if name in QUIET:
         return None
     if name in READS:
@@ -246,9 +254,9 @@ def hit(scope, name, args, transcript=None):
     return f"{name} {text}: only Read, Grep, Glob, LS, Bash and file edits can be audited while paths are blind"
 
 
-def audit(transcript, root, files, blind):
+def audit(transcript, root, files, blind, own=None):
     calls = tool_calls(transcript) if transcript else None
     if calls is None:
         return None
     scope = Scope(root, sorted(f for f in files if matches(f, blind)), blind)
-    return [h for name, args in calls if isinstance(args, dict) for h in [hit(scope, name, args, transcript)] if h]
+    return [h for name, args in calls if isinstance(args, dict) for h in [hit(scope, name, args, transcript, own)] if h]
