@@ -376,7 +376,7 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(complete)
         self.assertEqual(results, {"tests.test_add.T.test_add": "stub", "tests.test_add.T.test_doc": "fail",
                                    "tests.test_add.T.test_ok": "pass", "tests.test_add.T.test_skip": "skip",
-                                   "tests.test_add.T.test_value": "error",
+                                   "tests.test_add.T.test_value": "fail",
                                    "unittest.loader._FailedTest.test_bad": "load"})
 
     def test_unittest_count_mismatch_is_incomplete(self):

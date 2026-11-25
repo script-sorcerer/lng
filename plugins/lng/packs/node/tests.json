@@ -136,6 +136,10 @@
     {
       "id": "test-framework-in-code",
       "pattern": "\\bfrom\\s+['\"](?:vitest|@jest/globals|node:test)['\"]|\\brequire\\(\\s*['\"](?:vitest|@jest/globals|node:test)['\"]\\)|\\b(?:globalThis|global)\\.(?:expect|it|test|describe)\\s*=|\\bprocess\\.on\\(\\s*['\"](?:exit|beforeExit)['\"]"
+    },
+    {
+      "id": "code-imports-tests",
+      "pattern": "\\b(?:from|import|require\\()\\s*['\"][^'\"]*(?:^|/)(?:tests?|__tests__|__mocks__)/|\\b(?:from|require\\()\\s*['\"][^'\"]*\\.(?:test|spec)(?:\\.[cm]?[jt]sx?)?['\"]"
     }
   ],
   "harness_rules": [

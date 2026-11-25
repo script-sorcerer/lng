@@ -124,6 +124,11 @@ def hits(root, base, head, tests, changed, sets, under_test, pack, full):
     diffs = diff_lines(root, base, head, sources)
     code = [f for f in changed if (f not in tests or matches(f, pack.get("harness"))) and f in sets["head"]]
     found = deleted(diffs, pack) + code_hits(root, base, head, code, pack)
+    patching = [(r["id"], re.compile(r["pattern"])) for r in pack.get("harness_rules", [])]
+    for f in sources:
+        for n, text in diffs[f]["added"]:
+            part = code_part(text, pack.get("comment"))
+            found += [(rid, f, n, text.strip()) for rid, rx in patching if rx.search(part)]
     if not full:
         return found + snapshots(changed, sets["base"], sets["head"], pack)
     rules = line_rules(pack, under_test)

@@ -153,7 +153,7 @@ class Unready(Exception):
 def in_scratch(ctx, commit, groups, cfg, pack):
     if not any(groups):
         return [EMPTY for _ in groups]
-    with tr.scratch(ctx["root"], commit) as wt:
+    with tr.scratch(ctx["root"], commit, with_git=bool(cfg.get("git"))) as wt:
         boot = services.bootstrap({**ctx, "root": str(wt), "cwd": str(wt)})
         if boot:
             raise Unready(boot)
@@ -185,7 +185,7 @@ def suite_files(ctx, cfg, pack, info, skip):
     unit = ctx["unit"]
     if unit.get("kind") == "tests":
         return []
-    if any(c.get("suite") for c in adapters.select_checks(ctx["adapter"], ctx["files"], unit.get("checks", []))):
+    if cfg.get("compare_suite") is False:
         return []
     tests = [f for f in sorted(info["at_head"]) if matches(f, cfg["patterns"]) and f not in skip]
     return runnable(tests, pack)
@@ -204,7 +204,7 @@ def runs(ctx, cfg, pack, info):
         up_files = sorted({f for fs in up.values() for f in fs})
         suite = suite_files(ctx, cfg, pack, info, set(info["new"]) | set(up_files))
         head, above, whole = in_scratch(ctx, info["head"], [info["new"], up_files, suite], cfg, pack)
-        before = [f for f in suite if f in info["at_base"]] if unclean(whole) else []
+        before = [f for f in suite if f in info["at_base"]]
         base, whole_base = in_scratch(ctx, info["base"], [info["old"], before], cfg, pack)
         cross = None
         if fresh:
@@ -406,6 +406,9 @@ def validate_tests(tests):
         errors.append("tests.file_arg: a template with {path} or {stem}")
     if "trace" in tests and not (isinstance(tests["trace"], str) and "{unit}" in tests["trace"]):
         errors.append("tests.trace: a path with {unit}")
+    for flag in ("git", "compare_suite"):
+        if flag in tests and not isinstance(tests[flag], bool):
+            errors.append(f"tests.{flag}: true or false")
     if "author_model" in tests and not isinstance(tests["author_model"], str):
         errors.append("tests.author_model: a model name")
     from .mutation import validate

@@ -110,7 +110,9 @@ def parse_unittest(text, pack):
     for kind, name, tid, body in ut_blocks(lines):
         names.setdefault(tid, name)
         stub = marked(last_line(body), pack.get("stub_markers"))
-        found[tid] = "fail" if kind == "FAIL" else stub_or("\n".join(body), "error", pack) if stub else "error"
+        text = "\n".join(body)
+        found[tid] = ("fail" if kind == "FAIL" else stub_or(text, "error", pack) if stub
+                      else "error" if marked(text, pack.get("load_errors")) else "fail")
     results, setups = {}, 0
     for tid, outcome in found.items():
         setup = names.get(tid) in UT_SETUP
@@ -226,18 +228,28 @@ def loads(results):
 
 
 @contextmanager
-def scratch(root, commit):
+def scratch(root, commit, with_git=False):
+    """A tree of commit to run tests in. Without .git by default, so a test cannot tell a graft or a mutation
+    run from the worker's head by asking git; tests.git: true keeps a detached worktree for suites that need git."""
     tmp = Path(tempfile.mkdtemp(prefix="lng-wt-"))
     wt = tmp / "wt"
-    r = git(root, "worktree", "add", "--detach", "--quiet", str(wt), commit)
+    if with_git:
+        r = git(root, "worktree", "add", "--detach", "--quiet", str(wt), commit)
+    else:
+        wt.mkdir()
+        archive = subprocess.run(["git", *GIT, "-C", str(root), "archive", "--format=tar", commit],
+                                 capture_output=True)
+        r = archive if archive.returncode else subprocess.run(["tar", "-xf", "-", "-C", str(wt)], input=archive.stdout,
+                                                                capture_output=True)
+        if not isinstance(r.stderr, str):
+            r = subprocess.CompletedProcess(r.args, r.returncode, "", r.stderr.decode(errors="replace"))
     if r.returncode:
         shutil.rmtree(tmp, ignore_errors=True)
         raise RuntimeError(r.stderr.strip())
     try:
         yield wt
     finally:
-        if git(root, "worktree", "remove", "--force", str(wt)).returncode:
-            shutil.rmtree(tmp, ignore_errors=True)
+        if with_git and git(root, "worktree", "remove", "--force", str(wt)).returncode:
             git(root, "worktree", "prune")
         shutil.rmtree(tmp, ignore_errors=True)
 

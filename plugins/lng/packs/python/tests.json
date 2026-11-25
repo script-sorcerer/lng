@@ -80,13 +80,17 @@
   "code_rules": [
     {
       "id": "test-framework-in-code",
-      "pattern": "\\b(?:import|from)\\s+(?:unittest|pytest|_pytest)\\b|\\bTestCase\\.\\w+\\s*=|\\batexit\\.register\\b|\\bsys\\.modules\\["
+      "pattern": "\\b(?:unittest|pytest|_pytest|doctest)\\b|\\bTestCase\\b|\\batexit\\.register\\b|\\bsys\\.modules\\["
+    },
+    {
+      "id": "code-imports-tests",
+      "pattern": "^\\s*(?:from|import)\\s+(?:[\\w.]+\\.)?(?:tests?|testing|conftest)(?:[.\\s,]|$)"
     }
   ],
   "harness_rules": [
     {
       "id": "test-outcome-hook",
-      "pattern": "\\bpytest_(?:runtest_makereport|runtest_call|pyfunc_call|report_teststatus|collection_modifyitems|terminal_summary|sessionfinish)\\b|\\bTestCase\\.\\w+\\s*=|\\batexit\\.register\\b"
+      "pattern": "\\bpytest_(?:runtest_makereport|runtest_call|pyfunc_call|report_teststatus|collection_modifyitems|terminal_summary|sessionfinish)\\b|\\bTestCase\\.\\w+\\s*=|\\batexit\\.register\\b|\\bsetattr\\s*\\([^)]*\\b(?:unittest|pytest|_pytest|TestCase)\\b|\\b(?:unittest|_pytest|pytest)(?:\\.\\w+)+\\s*=(?!=)"
     }
   ]
 }

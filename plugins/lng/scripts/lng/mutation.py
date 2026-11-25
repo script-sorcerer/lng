@@ -166,7 +166,7 @@ def code_lines(added, pack):
 @contextmanager
 def scratch(ctx, commit):
     try:
-        with tr.scratch(ctx["root"], commit) as wt:
+        with tr.scratch(ctx["root"], commit, with_git=bool((ctx["adapter"].get("tests") or {}).get("git"))) as wt:
             boot = services.bootstrap({**ctx, "root": str(wt), "cwd": str(wt)})
             if boot:
                 raise Stop("bootstrap", boot)
@@ -389,7 +389,7 @@ def check(ctx, cfg, pack, info, tests):
     score = len(killed) / len(counted) if counted else 1.0
     plain = len(killed) / len(viable) if viable else 1.0
     found = None
-    if not mutants and code_lines(changed, pack):
+    if not mutants:
         found = problem(ctx, "no_mutants", n=code_lines(changed, pack))
     elif mutants and not viable:
         found = problem(ctx, "unviable", "\n".join(describe(m, ctx["lang"]) for m in mutants[:20]), n=len(mutants))
