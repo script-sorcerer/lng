@@ -145,6 +145,17 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(checks["fmt"]["source"], "marker:Cargo.toml")
         self.assertEqual(len(checks), 4)
 
+    def test_ci_quoting_folding_installs_and_no_stack(self):
+        root = Path(self.t.name) / "q"
+        root.mkdir()
+        workflow = ("steps:\n  - run: python -m pip install pytest ruff\n"
+                    "  - run: make test --features \"a b\"  # all\n"
+                    "  - run: >\n      make lint\n      --strict\n")
+        checks = detect(make_repo(root, {".github/workflows/ci.yml": workflow}))["checks"]
+        cmds = sorted(c["cmd"] for c in checks.values())
+        self.assertEqual(cmds, ['make lint --strict', 'make test --features "a b"'])
+        self.assertTrue(all(c["when"] for c in checks.values()))
+
     def test_gitea_ci_and_unknown_command_become_a_ci_check(self):
         root = Path(self.t.name) / "g"
         root.mkdir()
@@ -244,6 +255,16 @@ class CalibrateTest(unittest.TestCase):
         self.assertEqual(final["excluded"]["t"]["requires"], "no-such-tool-xyz")
         self.assertEqual(final["excluded"]["t"]["propose_runner"], "remote:ci:gitea")
         self.assertIn("propose remote:ci:gitea", r.stdout)
+
+    def test_bootstrap_runs_only_when_asked(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        adapter = {"version": 1, "checks": {"a": {"cmd": "test -f ready", "when": ["**"]}},
+                   "bootstrap": [{"when": ["a.txt"], "cmd": "touch ready", "creates": "ready"}]}
+        r, out = self.calibrate(root, adapter)
+        self.assertEqual(r.returncode, 1)
+        r, out = self.calibrate(root, adapter, "--bootstrap")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(sh(root, "git", "status", "--porcelain"), "")
 
     def test_manual_check_is_kept_and_not_run(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
