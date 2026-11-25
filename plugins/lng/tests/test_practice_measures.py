@@ -168,8 +168,8 @@ class BuiltinTest(MeasureCase):
         self.f.commit(self.wt, "src/new.py", "# TODO one\n")
         text, v = self.stop()
         self.assertEqual(v["verdict"], "red")
-        self.assertIn("REASON measure warn:project.todo: 0 → 1 (better: lower, tolerance 0)", text)
-        self.assertEqual(v["practice"]["new"], {"project.todo": {"severity": "warn", "count": 1}})
+        self.assertIn("measure warn:project.todo: 0 → 1 (better: lower, tolerance 0)", text)
+        self.assertEqual(v["practice"]["new"]["project.todo"], {"severity": "warn", "count": 1})
         self.assertEqual({k: v["measures"]["warn:project.todo"][k] for k in ("base", "head", "status", "builtin")},
                          {"base": 0, "head": 1, "status": "worse", "builtin": True})
 
@@ -178,7 +178,8 @@ class BuiltinTest(MeasureCase):
                                              "    print('x')\n")
         text, v = self.stop()
         self.assertEqual(v["verdict"], "red")
-        self.assertIn("REASON measure suppressions: 0 → 1", text)
+        self.assertEqual({k: v["measures"]["suppressions"][k] for k in ("base", "head", "status")},
+                         {"base": 0, "head": 1, "status": "worse"})
         self.assertEqual(v["practice"]["suppressed"], {"project.no-print": 1})
 
 
@@ -205,7 +206,7 @@ class SwapTest(Case):
         r = self.f.gate(self.wt, self.prompt)
         v = self.f.verdict("a")
         self.assertEqual(v["verdict"], "green", r.stdout)
-        self.assertEqual(v["practice"]["new"], {"project.todo": {"severity": "warn", "count": 1}})
+        self.assertEqual(v["practice"]["new"]["project.todo"], {"severity": "warn", "count": 1})
         self.assertEqual({k: v["measures"]["warn:project.todo"][k] for k in ("base", "head", "status")},
                          {"base": 1, "head": 1, "status": "pass"})
 
@@ -302,6 +303,8 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(pm.parse_value(PARSE, "x\nsize 3\nsize 4\n"), (3.0, None))
         self.assertEqual(pm.parse_value(PARSE, "nothing")[0], None)
         self.assertIn("not a number", pm.parse_value(r"size (?P<value>\S+)", "size abc")[1])
+        self.assertIn("not a number", pm.parse_value(r"size (?P<value>\S+)", "size nan")[1])
+        self.assertIsNone(pm.parse_value(r"size (?P<value>\S+)", "size inf")[0])
 
     def test_the_tool_parse_regexes_read_their_documented_output(self):
         lizard = ("Total nloc   Avg.NLOC  AvgCCN  Avg.token   Fun Cnt  Warning cnt   Fun Rt   nloc Rt\n"

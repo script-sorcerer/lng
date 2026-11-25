@@ -124,10 +124,12 @@ class SuppressionTest(PracticeGateCase):
         self.f.commit(self.wt, "src/new.py", "def g():\n    # lng-allow: project.no-print the CLI prints\n"
                                              "    print('x')\n")
         text, v = self.stop()
-        self.assertEqual(v["practice"]["new"], {})
+        self.assertNotIn("project.no-print", v["practice"]["new"])
         self.assertEqual(v["practice"]["suppressed"], {"project.no-print": 1})
         # the step passes; the built-in suppressions measure (ticket 20) holds the count
-        self.assertIn("REASON measure suppressions: 0 → 1", text)
+        self.assertEqual(v["verdict"], "red", text)
+        self.assertEqual((v["measures"]["suppressions"]["base"], v["measures"]["suppressions"]["head"],
+                          v["measures"]["suppressions"]["status"]), (0, 1, "worse"))
 
     def test_a_suppression_without_a_reason_is_red(self):
         self.f.commit(self.wt, "src/new.py", "def g():\n    print('x')  # lng-allow: project.no-print\n")
@@ -144,9 +146,11 @@ class SeverityAndCatalogTest(PracticeGateCase):
     def test_warn_entries_are_never_red_in_the_practice_step(self):
         self.f.commit(self.wt, "src/new.py", "# TODO one\n# TODO two\n")
         text, v = self.stop()
-        self.assertEqual(v["practice"]["new"], {"project.todo": {"severity": "warn", "count": 2}})
+        self.assertEqual(v["practice"]["new"]["project.todo"], {"severity": "warn", "count": 2})
         # the ratchet of the built-in measures (ticket 20) decides, not the practice step
-        self.assertIn("REASON measure warn:project.todo: 0 → 2", text)
+        self.assertEqual(v["verdict"], "red", text)
+        self.assertEqual((v["measures"]["warn:project.todo"]["base"], v["measures"]["warn:project.todo"]["head"],
+                          v["measures"]["warn:project.todo"]["status"]), (0, 2, "worse"))
 
     def test_an_entry_that_fails_verify_is_not_scanned_and_is_reported(self):
         copy = self.f.home / "runs" / "r1" / "practice" / "project" / "no-print.md"

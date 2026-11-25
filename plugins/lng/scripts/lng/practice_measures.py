@@ -16,6 +16,7 @@ the `lng final` step (`when: final`); `propose()` and `calibrate(...)` serve `ln
 """
 import hashlib
 import json
+import math
 import re
 import shutil
 import tempfile
@@ -38,7 +39,7 @@ TOOLS = {
     # lizard's summary row: Total nloc, Avg.NLOC, AvgCCN, Avg.token, Fun Cnt, Warning cnt, ... The value is the
     # warning count: functions over lizard's thresholds (cyclomatic complexity 15 and the rest). `-i -1` keeps
     # the exit code 0 whatever the count.
-    "complexity": ("lizard", {"cmd": "lizard -i -1 -x './node_modules/*' -x './.git/*' .",
+    "complexity": ("lizard", {"cmd": "lizard -i -1 -x './.git/*' -x './.hg/*' -x './.svn/*' -x './node_modules/*' -x './__pycache__/*' -x './.venv/*' -x './venv/*' -x './.tox/*' -x './.mypy_cache/*' -x './.pytest_cache/*' -x './.ruff_cache/*' -x './target/*' -x './dist/*' -x './build/*' -x './vendor/*' .",
                               "parse": r"Total nloc[^\n]*\n-+\n\s*(?:\S+\s+){5}(?P<value>\d+)",
                               "better": "lower", "tolerance": 0, "when": "final", "timeout": 1800}),
     # jscpd's console table: the first percentage of the Total row is the share of duplicated lines.
@@ -108,9 +109,12 @@ def parse_value(pattern, text):
     if not found:
         return None, "no value in the output"
     try:
-        return float(found.group("value")), None
+        value = float(found.group("value"))
     except (TypeError, ValueError):
+        value = None
+    if value is None or not math.isfinite(value):
         return None, f"the value {found.group('value')!r} is not a number"
+    return value, None
 
 
 def last_line(text):
@@ -224,6 +228,7 @@ def problem_of(rows, adapter, lang):
                 if r["status"] == "skipped"]
     if not bad:
         return None
+    bad.sort()
     more = msg(lang, "more", n=len(bad) - 1) if len(bad) > 1 else ""
     return {"reason": bad[0][1] + more, "evidence": "\n".join(table(rows))}
 
