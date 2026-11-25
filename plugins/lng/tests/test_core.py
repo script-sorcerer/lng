@@ -114,6 +114,10 @@ class GateTest(Case):
         self.assertIn("lib/b.txt", out["reason"])
         self.assertIn("SCOPE", out["reason"])
         self.assertEqual(self.f.verdict("a")["verdict"], "red")
+        relay = self.f.lng("collect", "--run", "r1", "--unit", "a").stdout
+        self.assertIn("SendMessage", relay)
+        self.assertIn(out["reason"], relay)
+        self.assertIn("lng started --run r1 --unit a", relay)
 
     def test_failing_check_blocks_then_exhausts_on_third_attempt(self):
         self.f.commit(self.wt, "src/a.txt", "bad\n")

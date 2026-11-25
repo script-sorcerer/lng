@@ -166,7 +166,7 @@ Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
 5. Lane from changed paths.
 6. Test integrity for the unit's mode (section 9).
 7. Checks selected by the adapter, through their runners.
-8. Red → `{"decision":"block","reason":...}` in the fixed `UNIT / VERDICT / REASON / EVIDENCE / SCOPE` form, and the worker continues. Third red → `exhausted`: the plan is wrong, not the code.
+8. Red → `{"decision":"block","reason":...}` in the fixed `UNIT / VERDICT / REASON / EVIDENCE / SCOPE` form. A background worker that already handed back does not continue on the block alone (live probe, 2026-11-25: the text lands in its transcript after the handback): `collect` prints the same text and the orchestrator sends it with `SendMessage`. Third red → `exhausted`: the plan is wrong, not the code.
 9. Write the verdict with the SHA of the checked commit. Only that commit is ever merged.
 
 ## 9. Test integrity

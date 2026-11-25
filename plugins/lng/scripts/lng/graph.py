@@ -321,7 +321,7 @@ def cmd_collect(a):
             "waiting-tests": lambda: f"{a.unit}: waiting for its tests unit to be green again: {v['reason']}",
             "exhausted": lambda: (f"{a.unit}: {MAX_ATTEMPTS} attempts without green: {v['reason']}. "
                                   "Rewrite the unit in the plan (scope, split), lng plan, then lng retry"),
-            "red": lambda: f"{a.unit}: red without the worker stopping: {v['reason']}",
+            "red": lambda: red_line(a, rd, v, st),
             "busy": lambda: f"{a.unit}: the heavy-check lock was busy: {v['reason']}. Later tell the worker: finish again, the gate re-checks",
             "blocked": lambda: f"{a.unit}: the worker stopped with a question: {v['reason']}. Answer with SendMessage or ask the person",
         }
@@ -329,6 +329,15 @@ def cmd_collect(a):
     save(rd / "state.json", state)
     print(line)
     return 0
+
+
+def red_line(a, rd, v, st):
+    """The hook's block does not resume a background worker, so the orchestrator relays the return text."""
+    from .gate import return_text, run_adapter
+    lang = (run_adapter(rd) or {}).get("language", "en")
+    agent = st.get("agent") or v.get("agent_id") or "<agent id>"
+    return (f"{a.unit}: red. Send the text between the lines to the same worker ({agent}) with SendMessage, "
+            f"then lng started --run {a.run} --unit {a.unit} --agent {agent}\n---\n{return_text(v, lang)}\n---")
 
 
 SETTLED = {"merged", "handed-off", "integration-red", "conflict"}
