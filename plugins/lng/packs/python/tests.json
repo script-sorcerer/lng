@@ -55,7 +55,16 @@
     "max_updated": 3
   },
   "mutation": {
-    "tool": "mutmut"
+    "tool": "mutmut",
+    "cmd": "mutmut run --paths-to-mutate {files} --use-patch-file {diff} --runner {runner} --no-progress; mutmut junitxml --untested-policy=failure --suspicious-policy=failure > {out}/mutmut.xml",
+    "outcomes": "{out}/mutmut.xml",
+    "builtin": {
+      "none": "None",
+      "nothing": "pass"
+    },
+    "suppress": [
+      "pragma:\\s*no\\s+mutate"
+    ]
   },
   "comment": "#",
   "raise_at": {

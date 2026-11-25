@@ -71,7 +71,16 @@
   ],
   "symbols": "braces",
   "mutation": {
-    "tool": "cargo-mutants"
+    "tool": "cargo-mutants",
+    "cmd": "cargo mutants --in-diff {diff} --output {out} --in-place --no-shuffle -- {tests}",
+    "outcomes": "{out}/mutants.out/outcomes.json",
+    "builtin": {
+      "nothing": ""
+    },
+    "suppress": [
+      "mutants::skip",
+      "cfg_attr\\([^)]*mutants"
+    ]
   },
   "raise_at": {
     "pattern": "panicked at ([^\\s:]+\\.rs):\\d+",

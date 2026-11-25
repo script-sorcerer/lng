@@ -355,7 +355,18 @@ def before_checks(ctx):
 
 
 def after_checks(ctx, results):
-    return None
+    cfg = config(ctx["adapter"])
+    unit = ctx["unit"]
+    if cfg is None or unit["tests"] != "mutation" or unit.get("kind") == "tests":
+        return None
+    from . import mutation
+    pack = pack_of(cfg)
+    info = survey(ctx, cfg, pack)
+    try:
+        up, _ = upstream(ctx, cfg, pack, info)
+    except Unready as e:
+        return problem(ctx, "bootstrap", str(e))
+    return mutation.check(ctx, cfg, pack, info, sorted(set(info["new"]) | {f for fs in up.values() for f in fs}))
 
 
 def decide(ctx, v):
@@ -396,7 +407,8 @@ def validate_tests(tests):
         errors.append("tests.trace: a path with {unit}")
     if "author_model" in tests and not isinstance(tests["author_model"], str):
         errors.append("tests.author_model: a model name")
-    return errors
+    from .mutation import validate
+    return errors + validate(tests)
 
 
 def validate_unit(unit, adapter):
