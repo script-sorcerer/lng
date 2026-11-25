@@ -1,0 +1,14 @@
+{
+  "name": "lng",
+  "owner": {
+    "name": "local"
+  },
+  "plugins": [
+    {
+      "name": "lng",
+      "source": "./plugins/lng",
+      "description": "Loops and graphs for Claude Code"
+    }
+  ],
+  "description": "Local marketplace for lng (loops and graphs)"
+}

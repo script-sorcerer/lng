@@ -1,0 +1,166 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("LNG_HOME") or Path.home() / ".cache" / "lng")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+UNIT_RE = re.compile(r"LNG-UNIT:\s*(\S+)")
+MAX_ATTEMPTS = 3
+TAIL = 40
+WORKERS = {"lng:worker", "lng:test-author"}
+RUNNING = {"working", "red", "no-verdict", "busy"}
+
+MESSAGES = {
+    "en": {
+        "not_git": "the work is not inside a git worktree",
+        "not_git_scope": "work in your own worktree",
+        "in_integration": "edits are in the integration checkout, not in your own worktree",
+        "in_integration_scope": "restore that checkout and do the unit in your own worktree",
+        "no_base": "HEAD does not contain the base {base}",
+        "no_base_scope": "no own commits: git reset --hard {full}; own commits: git merge {full}",
+        "dirty": "uncommitted changes",
+        "dirty_scope": "commit the unit's changes and delete stray files",
+        "no_commits": "no commits after the base",
+        "no_commits_scope": "implement the unit and commit",
+        "outside": "files outside the unit's scope",
+        "outside_scope": "restore them from the base (git checkout {base} -- <file>) and commit; ",
+        "scope_line": "change only files matching: {masks}",
+        "check_failed": "check {name} failed: {cmd} (exit {rc})",
+        "check_failed_scope": "fix the cause inside the scope; do not weaken a test unless the unit says so; ",
+        "exhausted": "; {n} attempts without green: the plan is wrong",
+        "all_passed": "all checks passed",
+        "hold": "lane 3: hard to reverse, a person decides",
+        "tests_review": "lane {lane}: a person approves the tests before the implementation",
+        "manual_pending": "waiting for manual evidence: {names}",
+        "busy": "the heavy-check lock was busy for more than {secs} s",
+        "attempt": "attempt {n} of {max}",
+        "fix_and_stop": "Fix only this, commit, and finish again: the gate re-checks when you stop.",
+    },
+    "ru": {
+        "not_git": "работа не в git worktree",
+        "not_git_scope": "работай в своём worktree",
+        "in_integration": "правки в интеграционном checkout, а не в своём worktree",
+        "in_integration_scope": "верни там всё как было и сделай единицу в своём worktree",
+        "no_base": "HEAD не содержит базу {base}",
+        "no_base_scope": "нет своих коммитов: git reset --hard {full}; есть: git merge {full}",
+        "dirty": "есть незакоммиченные изменения",
+        "dirty_scope": "закоммить изменения единицы, лишние файлы удали",
+        "no_commits": "нет коммитов после базы",
+        "no_commits_scope": "сделай единицу и закоммить",
+        "outside": "файлы вне границ единицы",
+        "outside_scope": "верни их к базе (git checkout {base} -- <файл>) и закоммить; ",
+        "scope_line": "меняй только файлы по маскам: {masks}",
+        "check_failed": "проверка {name} не прошла: {cmd} (exit {rc})",
+        "check_failed_scope": "исправь причину внутри границ; тест не ослабляй, если этого нет в задаче; ",
+        "exhausted": "; {n} попытки без зелёного — проблема в плане",
+        "all_passed": "все проверки прошли",
+        "hold": "полоса 3: трудно откатить, решает человек",
+        "tests_review": "полоса {lane}: тесты одобряет человек до реализации",
+        "manual_pending": "ждём ручного подтверждения: {names}",
+        "busy": "замок тяжёлых проверок занят дольше {secs} с",
+        "attempt": "попытка {n} из {max}",
+        "fix_and_stop": "Исправь только это, закоммить и заверши работу снова: gate перепроверит при остановке.",
+    },
+}
+
+
+def msg(lang, key, **kw):
+    table = MESSAGES.get(lang) or MESSAGES["en"]
+    return (table.get(key) or MESSAGES["en"][key]).format(**kw)
+
+
+def glob_re(pattern):
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def matches(path, patterns):
+    return any(glob_re(p).match(path) for p in patterns or [])
+
+
+def literal_prefix(pattern):
+    return re.split(r"[*?\[]", pattern, maxsplit=1)[0]
+
+
+def overlap(p, q):
+    wild_p, wild_q = literal_prefix(p) != p, literal_prefix(q) != q
+    if not wild_p and not wild_q:
+        return p == q
+    if not wild_p:
+        return matches(p, [q])
+    if not wild_q:
+        return matches(q, [p])
+    a, b = literal_prefix(p), literal_prefix(q)
+    return a.startswith(b) or b.startswith(a)
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+
+
+def out(root, *args):
+    r = git(root, *args)
+    if r.returncode:
+        raise SystemExit(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def changed_files(root, base, head="HEAD"):
+    return [f for f in out(root, "diff", "--no-renames", "--name-only", f"{base}...{head}").splitlines() if f]
+
+
+def load(path, default=None):
+    path = Path(path)
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def save(path, data, readonly=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    if path.exists() and readonly:
+        path.chmod(0o644)
+    os.replace(tmp, path)
+    if readonly:
+        path.chmod(0o444)
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def run_dir(run):
+    if not ID_RE.match(run or ""):
+        raise SystemExit(f"bad run id: {run!r} (a-z, 0-9, dash)")
+    return HOME / "runs" / run
+
+
+def trace(**fields):
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / "gate.log", "a") as f:
+        f.write(json.dumps({"at": now(), **fields}, ensure_ascii=False) + "\n")
+
+
+def tail(text, lines=TAIL):
+    return "\n".join((text or "").rstrip().splitlines()[-lines:])
+
+
+def die(text, code=1):
+    print(text, file=sys.stderr)
+    raise SystemExit(code)

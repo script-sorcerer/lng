@@ -1,0 +1,66 @@
+---
+name: graph
+description: "Run a task through a graph of units with deterministic checks. This session splits the work into units by impact, starts lng:worker and lng:test-author agents in their own worktrees, and the lng gate checks each one when it stops. Merges, returns and the final check are done by the lng CLI. The person approves only the last merge, and the tests for risky units. Manual start only."
+argument-hint: <task | spec path | issue number>
+disable-model-invocation: true
+---
+
+# Graph with loops: $ARGUMENTS
+
+This session is the orchestrator. It does not write code and does not read diffs. Its job: split the work, start workers, and do what `lng` says. Whether a unit is done is decided by the gate's verdict, not by the worker's words.
+
+`lng` is on the Bash PATH while the plugin is enabled. If it is not found, stop: the plugin is not enabled for this project.
+
+## 0. Check
+- The project has `.claude/lng.json`. If not, stop and suggest `/lng:setup`. `lng adapter check .claude/lng.json` must pass.
+- Load `SendMessage` and `PushNotification` with one ToolSearch.
+- The integration branch follows the user's and the repository's branch rules. Work in its own worktree; never merge into the main checkout.
+- `run` is a short id: a-z, 0-9 and dashes. Run state is in `~/.cache/lng/runs/<run>/`. After context compaction, recover it with `lng status --run <run>`.
+
+## 1. Split (splitter)
+1. Read `docs/agents/lng-lessons.md` if it exists: constraints from past runs. They change how the work is cut.
+2. Cut by impact, not by folder. A unit is one bounded job: one input, one output, narrow masks in `scope`. Two workers reading the same files from the same angle give an echo, not two opinions.
+3. Add an edge only when the next unit reads the result of the previous one. `carries` names what crosses: a file, a type, a function. If you cannot name it, there is no edge.
+4. Work you can describe without "assess", "decide", "check" or "summarize" (code generation, formatting, template moves) is not a unit for a worker. It is a command: run it yourself or put it in `checks`.
+5. Every unit sets `tests` explicitly:
+   - `none`: refactors, docs, sessions that do not work through tests. Old tests must keep passing.
+   - `required`: new behaviour. Tests fail first, then pass.
+   - `mutation`: logic where weak tests are likely. Mutants on changed lines must be killed.
+6. Optional test-first split, your choice per unit: a tests unit `T` (`"kind": "tests"`, `interface: [{file, signatures}]`, optional `blind` masks for existing implementation files) and an implementation unit `I`, with the edge `T → I` carrying the test files. `T`'s scope is the test files and the stub files. `I`'s scope is the stub files and the implementation, never the tests.
+7. `done` lists checkable criteria. `checks` adds commands for criteria the adapter does not cover. `risk: risky` marks security, auth, secrets, confirmations, code shared by many units.
+8. Write the plan to `~/.cache/lng/runs/<run>/plan.draft.json`:
+   ```json
+   {"run": "<run>", "integration_worktree": "<absolute path>",
+    "units": [{"id": "ipc-types", "title": "...", "goal": "...", "scope": ["src/ipc/**"],
+               "done": ["..."], "checks": [], "risk": "regular", "tests": "required"}],
+    "edges": [{"from": "ipc-types", "to": "chat-view", "carries": "src/ipc/types.ts: ChatEvent"}]}
+   ```
+9. `lng plan <file>`. Fix the plan until there are no errors. It rejects edges without `carries`, cycles, parallel units that may edit the same files, and units without a tests mode. It warns about adapter drift and about units serialized by exclusive files.
+10. Show the person the units, the edges with `carries`, what runs in parallel, the planned lanes and what is risky. Then go on without waiting.
+
+## 2. Start
+- `lng next --run <run>` prints the ready units (blockers merged) and writes their contracts with the base at the integration tip.
+- For each: the Agent tool with `subagent_type`, `description`, `prompt`, `model` and `effort` from the output, `isolation: "worktree"`, `run_in_background: true`. Do not change the prompt: its first line `LNG-UNIT:` binds the worker to its contract.
+- Right after starting: `lng started --run <run> --unit <id> --agent <agentId>`.
+- At most 4 workers at a time and at most 2 on Opus. Heavy checks already run one at a time per machine.
+
+## 3. Every wake-up
+Do not read the worker's text as the result. An interim "waiting on its own background work" needs nothing. Otherwise run `lng collect --run <run> --unit <id>` and do what it says:
+- **green** → `lng merge --run <run> --unit <id>`. Exit 0: merged. Exit 1 (red after the merge, already undone) or 2 (conflict) → `lng retry`, send its output to the same worker with `SendMessage`, then `lng started`.
+- **hold** → hard to reverse, or a planned lane 2–3 unit without tests. The person decides: record the question in the questions file (global rule "Questions for the user"), send one `PushNotification`, continue with the rest. After the person's yes: `lng merge --approved`.
+- **tests-review** → the person approves the tests, not the code. Put in the question: the test diff, the trace from `done` to tests, the evidence that the tests fail on the base. Only after their explicit yes in chat: `lng approve --run <run> --unit <id> --quote "<their words>"`, then `lng merge`.
+- **manual-pending** → a manual check waits for the person. Ask them with the check's text; they or you, with their answer, run `lng evidence ...` as `collect` prints.
+- **waiting-tests** → the unit waits for its tests unit to be green (and approved) again. When it is, tell the worker to merge the new tip and finish.
+- **exhausted** → three red attempts: the plan is wrong. Rewrite this unit (narrow or split `scope`, add the missing input or edge), `lng plan`, then `lng retry`, send the output to the worker, `lng started`. Exhausted again after the rewrite → a question for the person.
+- **blocked** → the worker asks. If you can answer, `SendMessage` and `lng started`. If only the person can, the questions file.
+- **busy** → the heavy-check lock was busy. When other workers report, tell this one "Finish again: the gate re-checks", then `lng started`. No attempt is spent.
+- **no-verdict** → look in `~/.cache/lng/gate.log`. Tell the worker once "Finish: commit and stop, the gate will check". Again → treat as `exhausted`.
+
+Then `lng next --run <run>` and start the new units. End the turn. Do not poll: no `sleep`, wait loops or Monitor.
+
+## 4. Learning edge
+After merging a unit that needed returns, check whether its verdicts give a splitting rule for the future, for example "units with `src/ipc/**` also need `host/ipc/**` in scope". If so: `lng lesson --run <run> --unit <id> --text "..."`. A lesson constrains the split, not the worker. Its basis is verdicts and returns, not opinion.
+
+## 5. End
+1. When `lng next` returns `"done": true`, run `lng final --run <run>`. Red → find the unit whose files failed and `lng retry` it.
+2. Green → the person's only step: approve the merge. Report in one table: units, returns, lanes, approvals, lessons, final check. The question "Merge <branch>?" goes into the questions file, a `PushNotification` and `wrap_up` with `blocked: true`. Push and PR only after the yes.

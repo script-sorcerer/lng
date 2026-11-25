@@ -1,0 +1,62 @@
+# lng internals: module seams
+
+The core (`gate.py`, `graph.py`, `adapter.py`, `runners.py`, `common.py`, `cli.py`) calls the modules below through fixed functions. A ticket fills its own module and its own tests; it does not edit the core unless the seam itself is wrong.
+
+## Entry points
+
+- `plugins/lng/bin/lng` → `python3 -I scripts/lng_cli.py` → `lng.cli.main`.
+- `cli.py` imports the core modules and, if present, `integrity`, `services`, `setup`, `runner_manual`, `runner_ssh`, `runner_ci`, `mutation`. Each module may define `register(sub)` to add subcommands to the argparse subparsers.
+- The hook: `hooks/hooks.json`, `SubagentStop` on `^lng:(worker|test-author)$`, runs `lng gate`.
+
+## Gate context `ctx`
+
+A dict built by `gate.cmd_gate` and filled during `gate.evaluate`:
+
+| Key | Value |
+|---|---|
+| `unit` | the contract (`units/<id>.json`): `run, id, title, goal, done, scope, checks, risk, tests, kind, base, planned_lane, inputs, forbidden_roots`, optional `interface, blind, tests_from` |
+| `adapter` | the adapter snapshot of the run (`runs/<run>/adapter.json`, read-only) |
+| `lang` | `en` or `ru`, from the adapter |
+| `attempt` | 1-based attempt number |
+| `cwd`, `root` | the hook's cwd, and the worktree root after the structure checks |
+| `head`, `files`, `lane` | checked commit, changed files (`--no-renames`), actual lane |
+| `run_dir`, `unit_dir` | `~/.cache/lng/runs/<run>` and its `units/` |
+| `agent_type`, `transcript`, `event` | `lng:worker` or `lng:test-author`, the transcript path, the raw hook event |
+
+`graph.cmd_merge` and `graph.cmd_final` call runners with a smaller ctx: `root, head, unit, adapter, run_dir`.
+
+## Gate order
+
+structure → lane → `services.bootstrap(ctx)` → `integrity.before_checks(ctx)` → adapter checks through `runners.run_checks` (each check with `services` first calls `services.ensure(ctx, check)`) → pending manual checks give `manual-pending` → `integrity.after_checks(ctx, results)` → `integrity.decide(ctx, v)`.
+
+A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdict is `red`, which counts an attempt and blocks the worker with the return text. A problem may set another verdict (for example `waiting-tests`); then the worker is not blocked.
+
+## Runners — `runners.py`, `runner_<kind>.py`
+
+- `runners.run_one(ctx, check)` dispatches by `check["runner"]`: `local` is built in; otherwise it imports `runner_manual`, `runner_ssh` or `runner_ci` and calls `run(ctx, check)`.
+- `run(ctx, check)` returns `{"rc", "text", "status", "note"?}` with `status` in `pass`, `fail`, `pending`. Only `pending` is allowed for a check waiting on a person. A lost connection or timeout is `fail`, never `pass`.
+- A missing runner module is `fail` ("not implemented").
+- `runners.Busy` is raised when the heavy lock is not free in `LNG_LOCK_WAIT` seconds; the gate writes `busy` and spends no attempt.
+- Merge and final re-run only `local` checks on the integration branch; remote and manual results apply to the exact commit the gate checked.
+
+## Services — `services.py`
+
+- `ensure(ctx, check)` → `None` or a problem text. Starts the check's services once per machine (shared by worktrees), waits for `health`.
+- `bootstrap(ctx)` → `None` or a problem text. Runs the adapter's `bootstrap` entries whose `when` matches and whose `creates` is missing in the worktree.
+- Stopping: only services lng started; the CLI subcommand is the ticket's choice.
+
+## Integrity — `integrity.py`
+
+- `validate_unit(unit, adapter)` → list of extra plan errors.
+- `before_checks(ctx)` → problem or `None`: red first, pass to pass, test count, static rules, stubs, trace, blind audit, frozen test hashes.
+- `after_checks(ctx, results)` → problem or `None`: mutations.
+- `decide(ctx, v)` → `green`, `hold` or `tests-review` for a unit whose checks all passed. The core default is `hold` for lane 3, else `green`.
+- `approved(run_dir, unit_id, v)` → `True` when a `tests-review` verdict has a valid approval (`<id>.approval.json` matching the current test blobs).
+
+## Packs — `packs.py`, `packs/<stack>/*.json`
+
+`packs.load_pack(name)` merges every JSON file in `packs/<name>/` under its file stem: `packs/python/setup.json` → `pack["setup"]`, `packs/python/tests.json` → `pack["tests"]`. Setup owns `setup.json` (detectors, check templates, lanes); integrity owns `tests.json` (report parser, static rules, stub forms, mutation binding). The adapter's `tests.static` names the pack whose `tests.json` applies.
+
+## Tests
+
+`plugins/lng/tests/fixture.py` builds a throwaway repo with an integration worktree, writes the adapter outside the repo, and drives the CLI as a subprocess with `LNG_HOME` in a temp dir. One test file per module: `test_<module>.py`. Run all: `python3 -m unittest discover -s plugins/lng/tests`.

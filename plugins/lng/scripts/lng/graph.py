@@ -1,0 +1,428 @@
+import json
+import time
+from pathlib import Path
+
+from . import adapter as adapters
+from . import integrity, runners
+from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, msg, now, out, overlap,
+                     run_dir, save)
+
+KINDS = ("impl", "tests")
+LESSONS = "docs/agents/lng-lessons.md"
+
+
+def validate(plan, adapter=None):
+    errors = []
+    units = plan.get("units") or []
+    ids = [u.get("id") for u in units]
+    if not ID_RE.match(plan.get("run") or ""):
+        errors.append("run: an id of a-z, 0-9 and dashes")
+    if not plan.get("integration_worktree"):
+        errors.append("integration_worktree: path to the integration worktree")
+    if not units:
+        errors.append("units: empty")
+    if len(set(ids)) != len(ids):
+        errors.append("units: repeated ids")
+    for u in units:
+        uid = u.get("id")
+        if not ID_RE.match(uid or ""):
+            errors.append(f"{uid}: bad id")
+        if not u.get("title"):
+            errors.append(f"{uid}: no title")
+        if not u.get("scope") or not all(isinstance(s, str) and s for s in u["scope"]):
+            errors.append(f"{uid}: scope must be a non-empty list of masks")
+        if not u.get("done"):
+            errors.append(f"{uid}: done must list the criteria")
+        if u.get("risk", "regular") not in ("regular", "risky"):
+            errors.append(f"{uid}: risk is regular or risky")
+        if u.get("tests") not in adapters.MODES:
+            errors.append(f"{uid}: tests must be set explicitly: none, required or mutation")
+        elif u["tests"] != "none" and adapter is not None and not adapter.get("tests"):
+            errors.append(f"{uid}: tests {u['tests']} needs a tests section in the adapter")
+        if u.get("kind", "impl") not in KINDS:
+            errors.append(f"{uid}: kind is impl or tests")
+        if u.get("kind") == "tests":
+            iface = u.get("interface")
+            if not isinstance(iface, list) or not iface or not all(
+                    isinstance(i, dict) and isinstance(i.get("file"), str) and isinstance(i.get("signatures"), list)
+                    and i["signatures"] for i in iface):
+                errors.append(f"{uid}: a tests unit lists interface: [{{file, signatures}}]")
+        if "blind" in u and not (isinstance(u["blind"], list) and all(isinstance(b, str) and b for b in u["blind"])):
+            errors.append(f"{uid}: blind is a list of masks")
+        errors += [f"{uid}: {e}" for e in integrity.validate_unit(u, adapter)]
+    edges = plan.get("edges") or []
+    for e in edges:
+        if e.get("from") not in ids or e.get("to") not in ids or e.get("from") == e.get("to"):
+            errors.append(f"edge {e.get('from')}->{e.get('to')}: unknown or the same unit")
+        if not (e.get("carries") or "").strip():
+            errors.append(f"edge {e.get('from')}->{e.get('to')}: carries is empty; name what crosses or drop the edge")
+    if errors:
+        return errors
+    reach = reachability(ids, edges)
+    errors += [f"cycle through {i}" for i in ids if i in reach[i]]
+    if errors:
+        return errors
+    by_id = {u["id"]: u for u in units}
+    for n, a in enumerate(ids):
+        for b in ids[n + 1:]:
+            if b in reach[a] or a in reach[b]:
+                continue
+            shared = [(p, q) for p in by_id[a]["scope"] for q in by_id[b]["scope"] if overlap(p, q)]
+            if shared:
+                errors.append(f"{a} and {b} run in parallel but may edit the same files ({shared[0][0]} / {shared[0][1]}): "
+                              "split the scopes or add an edge with carries")
+    return errors
+
+
+def reachability(ids, edges):
+    after = {i: set() for i in ids}
+    for e in edges:
+        after[e["from"]].add(e["to"])
+
+    def down(i, seen):
+        for j in after[i]:
+            if j not in seen:
+                seen.add(j)
+                down(j, seen)
+        return seen
+
+    return {i: down(i, set()) for i in ids}
+
+
+def exclusive_hits(adapter, unit):
+    masks = (adapter.get("lanes") or {}).get("exclusive", [])
+    return sorted({m for m in masks for s in unit["scope"] if overlap(s, m)})
+
+
+def serialized_pairs(plan):
+    ids = [u["id"] for u in plan["units"]]
+    reach = reachability(ids, plan.get("edges") or [])
+    hits = plan.get("exclusive", {})
+    pairs = []
+    for n, a in enumerate(ids):
+        for b in ids[n + 1:]:
+            if b in reach[a] or a in reach[b]:
+                continue
+            common_masks = sorted(set(hits.get(a, [])) & set(hits.get(b, [])))
+            if common_masks:
+                pairs.append((a, b, common_masks))
+    return pairs
+
+
+def plan_and_state(run, unit=None):
+    rd = run_dir(run)
+    plan = load(rd / "plan.json")
+    if plan is None:
+        die(f"no plan {rd / 'plan.json'}: run lng plan first")
+    state = load(rd / "state.json")
+    if unit is not None and unit not in state["units"]:
+        die(f"no unit {unit} in run {run}")
+    return rd, plan, state
+
+
+def unit_of(plan, uid):
+    return next(u for u in plan["units"] if u["id"] == uid)
+
+
+def cmd_plan(a):
+    plan = load(a.file)
+    if plan is None:
+        die(f"no file {a.file}")
+    integ = Path(plan.get("integration_worktree") or ".").resolve()
+    adapter_path = Path(a.adapter or plan.get("adapter") or integ / adapters.DEFAULT_PATH)
+    adapter = adapters.load_adapter(adapter_path)
+    errors = validate(plan, adapter)
+    if errors:
+        print("\n".join(errors))
+        return 1
+    rd = run_dir(plan["run"])
+    if out(integ, "rev-parse", "--show-toplevel") != str(integ):
+        die(f"{integ} is not the root of a worktree")
+    plan["integration_worktree"] = str(integ)
+    plan["adapter"] = str(adapter_path.resolve())
+    plan["exclusive"] = {u["id"]: exclusive_hits(adapter, u) for u in plan["units"]}
+    plan["planned_lane"] = {u["id"]: adapters.planned_lane(adapter, u) for u in plan["units"]}
+    state = load(rd / "state.json") or {"start": out(integ, "rev-parse", "HEAD"), "units": {}}
+    for u in plan["units"]:
+        state["units"].setdefault(u["id"], {"status": "pending"})
+    for gone in set(state["units"]) - {u["id"] for u in plan["units"]}:
+        if state["units"][gone]["status"] == "pending":
+            del state["units"][gone]
+    save(rd / "plan.json", plan)
+    save(rd / "adapter.json", adapter, readonly=True)
+    save(rd / "state.json", state)
+    for line in adapters.drift(adapter, adapters.tracked_files(integ)):
+        print("drift: " + line + " (the adapter may be stale: run /lng:setup again)")
+    for a_id, b_id, masks in serialized_pairs(plan):
+        print(f"serialized: {a_id} and {b_id} share exclusive files ({', '.join(masks)})")
+    lanes = ", ".join(f"{i}={n}" for i, n in plan["planned_lane"].items() if n > 1)
+    print(f"plan {plan['run']}: {len(plan['units'])} units, {len(plan.get('edges') or [])} edges, "
+          f"base {state['start'][:12]}" + (f", planned lanes {lanes}" if lanes else ""))
+    return 0
+
+
+def contract(plan, unit, base):
+    c = {
+        "run": plan["run"], "id": unit["id"], "title": unit["title"], "goal": unit.get("goal", ""),
+        "done": unit["done"], "scope": unit["scope"], "checks": unit.get("checks", []),
+        "risk": unit.get("risk", "regular"), "tests": unit["tests"], "kind": unit.get("kind", "impl"),
+        "base": base, "planned_lane": plan.get("planned_lane", {}).get(unit["id"], 1),
+        "inputs": [{"from": e["from"], "carries": e["carries"]} for e in plan.get("edges") or [] if e["to"] == unit["id"]],
+        "forbidden_roots": [plan["integration_worktree"]],
+    }
+    for key in ("interface", "blind"):
+        if key in unit:
+            c[key] = unit[key]
+    tests_from = [e["from"] for e in plan.get("edges") or []
+                  if e["to"] == unit["id"] and unit_of(plan, e["from"]).get("kind") == "tests"]
+    if tests_from:
+        c["tests_from"] = tests_from
+    return c
+
+
+def write_contract(rd, plan, unit, base, keep_attempts=False):
+    path = rd / "units" / f"{unit['id']}.json"
+    save(path, contract(plan, unit, base), readonly=True)
+    if not keep_attempts:
+        (rd / "units" / f"{unit['id']}.attempts").unlink(missing_ok=True)
+    (rd / "units" / f"{unit['id']}.verdict.json").unlink(missing_ok=True)
+    return path
+
+
+def dispatch(unit, path, adapter):
+    tests = unit.get("kind") == "tests"
+    risky = unit.get("risk") == "risky"
+    model = ((adapter.get("tests") or {}).get("author_model") or "opus") if tests else ("opus" if risky else "sonnet")
+    return {"unit": unit["id"], "subagent_type": "lng:test-author" if tests else "lng:worker",
+            "model": model, "effort": "high" if risky or tests else "medium",
+            "description": f"unit {unit['id']}: {unit['title']}"[:60],
+            "prompt": f"LNG-UNIT: {path}\nUnit {unit['id']}: {unit['title']}. The contract is in the file above."}
+
+
+def active(status):
+    return status not in ("pending", "merged")
+
+
+def cmd_next(a):
+    rd, plan, state = plan_and_state(a.run)
+    adapter = load(rd / "adapter.json")
+    tip = out(plan["integration_worktree"], "rev-parse", "HEAD")
+    units = state["units"]
+    merged = {i for i, s in units.items() if s["status"] == "merged"}
+    busy = [i for i, s in units.items() if s["status"] in RUNNING]
+    edges = plan.get("edges") or []
+    hits = plan.get("exclusive", {})
+    taken = {m for i, s in units.items() if active(s["status"]) for m in hits.get(i, [])}
+    ready, held = [], []
+    for u in plan["units"]:
+        if units[u["id"]]["status"] != "pending":
+            continue
+        if not all(e["from"] in merged for e in edges if e["to"] == u["id"]):
+            continue
+        if set(hits.get(u["id"], [])) & taken:
+            held.append(u["id"])
+            continue
+        ready.append(u)
+        taken |= set(hits.get(u["id"], []))
+    picked = ready[:max(0, a.max - len(busy))]
+    result = []
+    for u in picked:
+        units[u["id"]].update(status="working", base=tip, dispatched=now())
+        result.append(dispatch(u, write_contract(rd, plan, u, tip), adapter))
+    save(rd / "state.json", state)
+    print(json.dumps({"dispatch": result, "waiting": len(ready) - len(picked), "exclusive_wait": held, "busy": busy,
+                      "done": len(merged) == len(plan["units"])}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_started(a):
+    rd, _, state = plan_and_state(a.run, a.unit)
+    state["units"][a.unit].update(agent=a.agent, status="working")
+    save(rd / "state.json", state)
+    return 0
+
+
+def cmd_collect(a):
+    rd, plan, state = plan_and_state(a.run, a.unit)
+    st = state["units"][a.unit]
+    v = load(rd / "units" / f"{a.unit}.verdict.json")
+    if not v:
+        st["status"] = "no-verdict"
+        line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
+                "Tell the worker once: finish: commit and stop, the gate will check.")
+    else:
+        st["status"] = v["verdict"]
+        lines = {
+            "green": lambda: f"{a.unit}: green, {v['head'][:12]}, lane {v.get('lane')}. Next: lng merge --run {a.run} --unit {a.unit}",
+            "hold": lambda: (f"{a.unit}: checks passed, but a person decides ({v['reason']}; "
+                             f"{', '.join(v.get('files', [])[:5])}). After their yes: lng merge --run {a.run} --unit {a.unit} --approved"),
+            "tests-review": lambda: (f"{a.unit}: {v['reason']}. Ask the person to review the tests; after their explicit yes: "
+                                     f"lng approve --run {a.run} --unit {a.unit} --quote \"<their words>\", then lng merge"),
+            "manual-pending": lambda: (f"{a.unit}: {v['reason']}. Ask the person; they answer with "
+                                       f"lng evidence --run {a.run} --unit {a.unit} --check <name> --pass|--fail --note \"...\""),
+            "waiting-tests": lambda: f"{a.unit}: waiting for its tests unit to be green again: {v['reason']}",
+            "exhausted": lambda: (f"{a.unit}: {MAX_ATTEMPTS} attempts without green: {v['reason']}. "
+                                  "Rewrite the unit in the plan (scope, split), lng plan, then lng retry"),
+            "red": lambda: f"{a.unit}: red without the worker stopping: {v['reason']}",
+            "busy": lambda: f"{a.unit}: the heavy-check lock was busy: {v['reason']}. Later tell the worker: finish again, the gate re-checks",
+            "blocked": lambda: f"{a.unit}: the worker stopped with a question: {v['reason']}. Answer with SendMessage or ask the person",
+        }
+        line = lines.get(v["verdict"], lambda: f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")()
+    save(rd / "state.json", state)
+    print(line)
+    return 0
+
+
+def mergeable(rd, unit_id, v, approved_flag):
+    if v["verdict"] == "green":
+        return True
+    if v["verdict"] == "hold":
+        return approved_flag
+    if v["verdict"] == "tests-review":
+        return integrity.approved(rd, unit_id, v)
+    return False
+
+
+def cmd_merge(a):
+    rd, plan, state = plan_and_state(a.run, a.unit)
+    st = state["units"][a.unit]
+    unit = unit_of(plan, a.unit)
+    v = load(rd / "units" / f"{a.unit}.verdict.json")
+    if not v:
+        die("no verdict")
+    if not mergeable(rd, a.unit, v, a.approved):
+        die(f"verdict {v['verdict']}: not mergeable" + (" (needs --approved after the person's yes)" if v["verdict"] == "hold" else ""))
+    integ = plan["integration_worktree"]
+    if out(integ, "status", "--porcelain"):
+        die(f"{integ}: uncommitted changes")
+    before = out(integ, "rev-parse", "HEAD")
+    r = git(integ, "merge", "--no-ff", "-m", f"Merge {a.unit}: {unit['title']}", v["head"])
+    if r.returncode:
+        git(integ, "merge", "--abort")
+        st["status"] = "conflict"
+        save(rd / "state.json", state)
+        print(f"{a.unit}: merge conflict with {before[:12]}. Next: lng retry --run {a.run} --unit {a.unit}")
+        return 2
+    merged_at = out(integ, "rev-parse", "HEAD")
+    adapter = load(rd / "adapter.json")
+    files = changed_files(integ, before, merged_at)
+    checks = [c for c in adapters.select_checks(adapter, files, unit.get("checks", []))
+              if c.get("runner", "local") == "local"]
+    ctx = {"root": integ, "head": merged_at, "unit": unit, "adapter": adapter, "run_dir": rd}
+    try:
+        results, failure = runners.run_checks(ctx, checks, rd / "units" / f"{a.unit}.integration.log")
+    except runners.Busy:
+        git(integ, "reset", "--hard", before)
+        print(f"{a.unit}: the heavy-check lock was busy; merge undone, try lng merge again later")
+        return 3
+    if failure:
+        if out(integ, "rev-parse", "HEAD^1") == before and not out(integ, "status", "--porcelain"):
+            git(integ, "reset", "--hard", before)
+        failed = results[-1]
+        st.update(status="integration-red", integration={
+            "reason": f"after the merge {failed['name']} failed: {failed['cmd']} (exit {failed['rc']})",
+            "evidence": failure["evidence"]})
+        save(rd / "state.json", state)
+        print(f"{a.unit}: merge undone, {st['integration']['reason']}. Next: lng retry --run {a.run} --unit {a.unit}")
+        return 1
+    st.update(status="merged", merge=merged_at, approved=bool(a.approved) or None)
+    save(rd / "state.json", state)
+    print(f"{a.unit}: merged {merged_at[:12]}")
+    return 0
+
+
+def cmd_retry(a):
+    rd, plan, state = plan_and_state(a.run, a.unit)
+    st = state["units"][a.unit]
+    unit = unit_of(plan, a.unit)
+    adapter = load(rd / "adapter.json") or {}
+    lang = adapter.get("language", "en")
+    v = load(rd / "units" / f"{a.unit}.verdict.json") or {}
+    reason, evidence = v.get("reason", ""), v.get("evidence", "")
+    if st["status"] == "integration-red":
+        reason, evidence = st["integration"]["reason"], st["integration"]["evidence"]
+    elif st["status"] == "conflict":
+        reason, evidence = "merge conflict with the integration branch", ""
+    tip = out(plan["integration_worktree"], "rev-parse", "HEAD")
+    path = write_contract(rd, plan, unit, tip)
+    st.update(status="working", base=tip, retried=now())
+    save(rd / "state.json", state)
+    print("\n".join([
+        f"UNIT {a.unit}", f"VERDICT {v.get('verdict') or st['status']}", f"REASON {reason}",
+        "EVIDENCE", evidence or "-",
+        f"SCOPE {msg(lang, 'scope_line', masks=', '.join(unit['scope']))}",
+        f"The contract is updated: {path}. Re-read it, run git merge {tip}, fix the cause, commit and finish.",
+    ]))
+    return 0
+
+
+def cmd_final(a):
+    rd, plan, state = plan_and_state(a.run)
+    adapter = load(rd / "adapter.json")
+    open_units = [i for i, s in state["units"].items() if s["status"] != "merged"]
+    integ = plan["integration_worktree"]
+    head = out(integ, "rev-parse", "HEAD")
+    files = changed_files(integ, state["start"], head)
+    extra = [c for u in plan["units"] for c in u.get("checks", [])]
+    checks = [c for c in adapters.select_checks(adapter, files, extra) if c.get("runner", "local") == "local"]
+    ctx = {"root": integ, "head": head, "unit": None, "adapter": adapter, "run_dir": rd}
+    results, failure = runners.run_checks(ctx, checks, rd / "final.log")
+    report = {"at": now(), "head": head, "open": open_units, "lane": adapters.lane(adapter, files),
+              "checks": results, "verdict": "green" if failure is None and not open_units else "red",
+              "evidence": failure and failure["evidence"]}
+    save(rd / "final.json", report)
+    print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
+    return 0 if report["verdict"] == "green" else 1
+
+
+def cmd_lesson(a):
+    _, plan, _ = plan_and_state(a.run, a.unit)
+    integ = plan["integration_worktree"]
+    path = Path(integ) / LESSONS
+    text = " ".join(a.text.split())
+    if not text:
+        die("empty lesson")
+    if out(integ, "status", "--porcelain"):
+        die(f"{integ}: uncommitted changes")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(f"- {text} ({a.run}/{a.unit}, {time.strftime('%Y-%m-%d')})\n")
+    out(integ, "add", "--", str(path))
+    out(integ, "commit", "-qm", f"lng lesson {a.run}: {a.unit}", "--", str(path))
+    print(f"lesson written and committed: {path}")
+    return 0
+
+
+def cmd_status(a):
+    rd, plan, state = plan_and_state(a.run)
+    for u in plan["units"]:
+        st = state["units"][u["id"]]
+        attempts = rd / "units" / f"{u['id']}.attempts"
+        tries = attempts.read_text() if attempts.exists() else "0"
+        print(f"{u['id']:<20} {st['status']:<16} red {tries}  agent {st.get('agent', '-')}  {u['title']}")
+    return 0
+
+
+def register(sub):
+    s = sub.add_parser("plan", help="validate a plan and start or update a run")
+    s.add_argument("file")
+    s.add_argument("--adapter")
+    s.set_defaults(func=cmd_plan)
+    for name, fn in (("next", cmd_next), ("status", cmd_status), ("final", cmd_final)):
+        s = sub.add_parser(name)
+        s.add_argument("--run", required=True)
+        if name == "next":
+            s.add_argument("--max", type=int, default=4)
+        s.set_defaults(func=fn)
+    for name, fn in (("started", cmd_started), ("collect", cmd_collect), ("merge", cmd_merge),
+                     ("retry", cmd_retry), ("lesson", cmd_lesson)):
+        s = sub.add_parser(name)
+        s.add_argument("--run", required=True)
+        s.add_argument("--unit", required=True)
+        if name == "started":
+            s.add_argument("--agent", required=True)
+        if name == "merge":
+            s.add_argument("--approved", action="store_true")
+        if name == "lesson":
+            s.add_argument("--text", required=True)
+        s.set_defaults(func=fn)

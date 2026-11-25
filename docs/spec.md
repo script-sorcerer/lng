@@ -1,0 +1,309 @@
+# lng — loops and graphs for Claude Code
+
+Status: draft, 2026-11-25. Local plugin only (not published).
+
+## 1. Problem
+
+Agents check their own work, and a second model reading the first model's output is "two optimists agreeing". The person ends up checking every step. lng moves the decision "is this unit done?" from a model to a program, and the decision "which units exist and in what order" into a graph that a program validates. The person approves only the last step: the merge. For risky work, they also approve the tests.
+
+The engine must be universal. A desktop client, a Python server, a game and a Revit plugin are checked by very different commands. That difference lives in one data file per project, written once by a setup command and confirmed by the person.
+
+## 2. Goals and non-goals
+
+Goals:
+- A deterministic gate that runs once, when a worker stops, never on every edit.
+- A graph whose edges must name what crosses them. Parallel units must not edit the same files.
+- One adapter file per project. It is detected and calibrated once, confirmed by the person, and committed.
+- Runners: `local`, `remote` (`ssh`, `ci`) and `manual`.
+- Test integrity: red first, mutations on changed lines, an independent test author, and human approval of tests in lanes 2 and 3.
+- The test-first split (tests unit → implementation unit) is optional. The splitter chooses it per unit.
+
+Non-goals:
+- Guessing checks at run time. The gate reads only the adapter.
+- A security boundary against a hostile worker. lng stops honest mistakes and shortcuts. It is not a sandbox.
+- Publishing the plugin. For now it is installed from a local directory.
+
+## 3. Terms
+
+| Term | Meaning |
+|---|---|
+| run | One pass of a task through a graph. Its id uses a-z, 0-9 and dashes. |
+| unit | One bounded job: one input, one output, a `scope` (path masks it may change), `done` criteria. |
+| edge | `from → to` with `carries`: the file, type or function that crosses. No name, no edge. |
+| contract | The unit as given to its worker. It is read-only and lives outside the repo. |
+| gate | The deterministic check run when a worker stops. Writes a verdict. |
+| verdict | `green`, `red`, `exhausted`, `hold`, `tests-review`, `blocked`, `busy`, `manual-pending`. |
+| lane | Risk class from changed paths: 1 contained, 2 wide, 3 hard to reverse. |
+| adapter | `.claude/lng.json` in the project: checks, lanes, runners, services, test settings. |
+| pack | Detector and templates for one stack (Rust, Node, Python, .NET, Unreal, ...). |
+| runner | Where a check runs: `local`, `remote:ssh:<host>`, `remote:ci:<name>`, `manual`. |
+
+## 4. Architecture
+
+Three layers. The core knows nothing about any stack.
+
+| Layer | Contents | Lives in |
+|---|---|---|
+| Core | `lng.py` (gate and graph commands), worker and test-author agents, orchestrator and setup skills, hooks | the plugin |
+| Packs | stack detectors, check templates, report parsers, static test rules, mutation tool bindings | the plugin (`packs/`); rare stacks as separate plugins later |
+| Adapter | the project's checks and policy, as data | `.claude/lng.json` in the project repo |
+
+The model takes part in two places only: it proposes an adapter during setup (calibration then checks the proposal), and it splits work into units (`lng plan` then validates the graph). Everything else is a program.
+
+### 4.1 Plugin layout
+
+The repository `~/Projects/lng` is a local marketplace that holds one plugin:
+
+```
+~/Projects/lng/
+  .claude-plugin/marketplace.json   name, owner, plugins: [{"name": "lng", "source": "./plugins/lng"}]
+  docs/spec.md
+  plugins/lng/
+    .claude-plugin/plugin.json      {"name": "lng", "version": ...}
+    hooks/hooks.json                SubagentStop "^lng:(worker|test-author)$" → lng gate; no hooks on every tool call
+    agents/worker.md                lng:worker — implements one unit; isolation: worktree
+    agents/test-author.md           lng:test-author — writes tests for one unit, never sees its implementation
+    skills/graph/SKILL.md           /lng:graph — orchestrator
+    skills/setup/SKILL.md           /lng:setup — detect, calibrate, write the adapter
+    bin/lng                         on the Bash PATH while the plugin is enabled; runs scripts/lng.py
+    scripts/lng.py                  CLI: gate, plan, next, started, collect, merge, retry, approve, evidence, final, lesson, status, adapter
+    packs/<stack>.json              detectors, templates, parsers, static rules, mutation bindings
+    tests/                          engine tests on throwaway git repos
+```
+
+Facts from the Claude Code plugin docs that shape this layout:
+- Plugin agents ignore `hooks`, `mcpServers` and `permissionMode` in their frontmatter. So the gate is registered in `hooks/hooks.json`, with a matcher on the plugin-scoped names (`^lng:worker$`) and a command through `${CLAUDE_PLUGIN_ROOT}`. `isolation: worktree` is supported for plugin agents.
+- `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` reach hook processes, but not commands run through the Bash tool. The orchestrator therefore calls `lng` from `bin/`, and the CLI finds its state by a fixed path (section 11), not by environment.
+- A relative-path plugin in a local marketplace loads in place: edits take effect at the next session start or after `/reload-plugins`.
+- Install once on the machine (`claude plugin marketplace add ~/Projects/lng`, then `claude plugin install lng@lng`). Enable it per project through `enabledPlugins` in that project's `.claude/settings.json`. Projects that do not enable it are not affected.
+
+A worker cannot replace the gate or the adapter in its own worktree. The gate reads the adapter from `$CLAUDE_PROJECT_DIR`, the orchestrator's project root, and the code from the installed plugin.
+
+## 5. Adapter `.claude/lng.json`
+
+```json
+{
+  "version": 1,
+  "language": "ru",
+  "always": ["structure"],
+  "checks": {
+    "structure": {"cmd": "python3 tools/check-structure.py", "timeout": 300},
+    "host":  {"when": ["desktop/host/**", "Cargo.lock"], "cmd": "cargo test --locked -p adam-host",
+              "timeout": 2400, "heavy": true, "env": {"ADAM_SERVER": "https://adam.dev.ai-hr.kz"}},
+    "win-build": {"when": ["src/**/*.cs"], "cmd": "dotnet build -c Release", "runner": "remote:ssh:winbox"},
+    "playtest": {"when": ["Content/Maps/**"], "runner": "manual", "ask": "Open the level, drive one lap, attach a screenshot"}
+  },
+  "services": {
+    "pg-test": {"up": "docker compose -f adam-gateway/tests/compose.yaml up -d --wait",
+                "health": "pg_isready -h 127.0.0.1 -p 55432", "shared": true}
+  },
+  "bootstrap": {"when": ["package-lock.json"], "cmd": "npm ci"},
+  "tests": {
+    "patterns": ["**/tests/**", "**/*.test.ts", "**/test_*.py"],
+    "run": "pytest -q {files} --junitxml={report}",
+    "report": "junit",
+    "static": "python",
+    "stubs": ["raise NotImplementedError"],
+    "mutation": {"tool": "mutmut", "threshold": 0.8},
+    "author_model": "opus"
+  },
+  "lanes": {
+    "hold": [".github/**", "**/migrations/**", "deploy/**"],
+    "wide": ["*.lock", "package.json", "tools/**"],
+    "wide_files": 25,
+    "exclusive": ["Content/**/*.uasset", "Content/**/*.umap"]
+  }
+}
+```
+
+Rules:
+- A check runs when any changed file matches its `when`, or when it is listed in `always`.
+- A `heavy` check takes a machine-wide lock. The wait is bounded; after that the verdict is `busy` and no attempt is spent.
+- `exclusive` files cannot be merged as text. Two units whose scopes can reach the same exclusive files never run in parallel, even without an overlapping mask.
+- A check may need a service. A service is started once, shared by all worktrees, and stopped only if lng started it.
+- `bootstrap` prepares a fresh worktree (for example `npm ci`, `uv sync`). Build caches are shared through the adapter's `env`.
+
+## 6. Runners
+
+| Runner | How | Notes |
+|---|---|---|
+| `local` | subprocess in the worker's worktree, own process group, timeout kills the group | default |
+| `remote:ssh:<host>` | the host fetches the exact commit from the shared remote or by `git bundle`, runs the command, returns exit code, log and report | host is a name from `~/.ssh/config`; never a raw address in the adapter |
+| `remote:ci:<name>` | pushes the commit to a scratch ref, waits for that pipeline's result, reads its log | a push is outward-facing: the adapter must allow it, and the first push of a run needs the person's yes |
+| `manual` | verdict `manual-pending` with the adapter's `ask` text; the person answers with `lng evidence --unit U --check C --pass|--fail --note "..."` and optional files | for playtests, hardware, visual approval |
+
+A remote or manual check never turns a red local result green. All checks of a unit must pass.
+
+## 7. Setup and calibration — `/lng:setup`
+
+1. Detect. Sources, by trust:
+   - CI configuration (what the team already relies on);
+   - the "checks" section of `AGENTS.md` or `README`;
+   - stack markers: `Cargo.toml`, `package.json` scripts, `pyproject.toml`/`uv.lock`, `*.sln`/`*.csproj`, `*.uproject`, `Makefile`, `docker-compose`.
+2. Propose an adapter. For each check: `cmd`, `when`, `runner`, `services`, lanes per stack (migrations, CI, release files, binary assets), test patterns, the report parser and the mutation tool.
+3. Calibrate. Run every check on a clean HEAD twice:
+   - fails on a clean HEAD → excluded, with the reason;
+   - differs between the two runs → `flaky`, reported, not used as a gate until fixed;
+   - long → `heavy`;
+   - cannot run here (missing toolchain) → `requires` with another runner proposed.
+4. Show the result once. After the person's yes, write `.claude/lng.json` and suggest a commit.
+
+Drift: on every run, `lng plan` warns when a `when` mask matches no file in the repo. That means the adapter is stale (for example after a stack migration), and setup should run again.
+
+## 8. Gate
+
+Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
+
+1. Find the contract through the line `LNG-UNIT: <path>` in the worker's first message. No line, or a different agent type → skip, and record the skip in `gate.log`.
+2. The worker still has background tasks → skip (interim stop).
+3. The worker's last message starts with `BLOCKED` → verdict `blocked`, let it stop.
+4. Structure checks, no model:
+   - the work is in the worker's own worktree, not the integration checkout;
+   - HEAD contains the contract's base;
+   - the tree is clean;
+   - there are commits after the base;
+   - every changed path matches `scope` (`--no-renames`, so a move from outside the scope counts).
+5. Lane from changed paths.
+6. Test integrity for the unit's mode (section 9).
+7. Checks selected by the adapter, through their runners.
+8. Red → `{"decision":"block","reason":...}` in the fixed `UNIT / VERDICT / REASON / EVIDENCE / SCOPE` form, and the worker continues. Third red → `exhausted`: the plan is wrong, not the code.
+9. Write the verdict with the SHA of the checked commit. Only that commit is ever merged.
+
+## 9. Test integrity
+
+### 9.1 Modes
+
+The splitter sets `tests` for every unit explicitly. There is no default: not every session works test-first, and `lng plan` rejects a unit without a mode.
+
+| Mode | Checks |
+|---|---|
+| `none` | old tests still pass; the number of tests does not drop. For refactors, docs, and sessions that do not work through tests. |
+| `required` | red first, static rules, old tests pass, count does not drop. |
+| `mutation` | everything in `required`, plus mutations on changed lines with the adapter's threshold. |
+
+### 9.2 Test-first split is optional
+
+The splitter may cut a unit into a tests unit `T` and an implementation unit `I`, with the edge `T → I` carrying the test files. This is a choice, not a rule. Without the split, one unit writes both, and the checks below run in their single-unit form.
+
+With the split:
+- `T` runs as `lng:test-author`. Its `scope` is the test files plus signature-only stubs of the public interface that the contract lists in `interface` (file and signatures).
+- A stub has a declaration and a body that only raises "not implemented" in the stack's form (`todo!()`, `raise NotImplementedError`, `throw new NotImplementedException()`). The pack lists these forms, and the adapter may add more in `tests.stubs`. The gate of `T` rejects a stub body that does anything else.
+- `I` runs as `lng:worker`. Its `scope` is the stub files and the implementation, not the tests, so it cannot weaken them. The structure check already enforces this.
+
+### 9.3 Red first
+
+A test that passes without the implementation proves nothing.
+- With the split: the gate of `T` runs the new tests on `T`'s base, where the implementation does not exist yet. Each new test must fail.
+- Without the split: the gate builds a throwaway worktree at the base, copies in only the head's test files, and runs them. Each new test must fail there and pass on the head.
+- Failing for the right reason: the pack's report parser must classify the result as a test failure (pytest `failed`, JUnit `<failure>`), including a failure raised by a stub. A collection, import or compile error does not count. With the stubs from 9.2 the tests compile, so a typed stack can fail for the right reason too.
+- Pass to pass: tests that existed at the base keep passing, and the number of collected tests does not drop.
+
+### 9.4 Static rules
+
+Each pack lists cheap, deterministic rules for test files:
+- a test with no assertion, or `assert True`;
+- new `skip`, `xfail` or `.only`;
+- a blanket catch of all exceptions;
+- a mock of the module under test;
+- deleted tests;
+- mass-updated snapshots.
+
+A hit is red, with the rule and line as evidence.
+
+### 9.5 Mutations on changed lines
+
+In mode `mutation`, the gate of the implementation mutates only changed lines with the pack's tool:
+- `cargo-mutants --in-diff`;
+- Stryker with line ranges;
+- mutmut on changed files, filtered to changed lines;
+- for languages without a tool, a small built-in mutator over the diff (comparisons, constants, returns, removed calls).
+
+Below the threshold → red. Survivors mean weak tests, not a bad implementation:
+- Without the split, they go back to the same unit, with the full evidence: "`>` to `>=` at `foo.py:42` survived".
+- With the split, they go back to `T` through a correction edge. The test author must stay blind, so its evidence names only the public symbol from `interface` that encloses the mutant and the kind of mutation ("`parse_amount`: a boundary comparison changed and no test noticed"). It shows no source lines or paths of the implementation. A survivor outside every listed symbol goes to the orchestrator instead: the interface in the plan is incomplete.
+- While `T` reworks, `I` waits with status `waiting-tests`. When `T` is green again (and approved, if 9.7 applies), the orchestrator tells `I` to merge the new tip and finish, and the gate of `I` runs again.
+
+A mutant that does not change behaviour is marked in `equivalent` with a reason. These marks appear in the merge report and in the tests review.
+
+### 9.6 Mechanism A: independent test author
+
+The tests are written by a different agent from the implementation, in a different context, from the spec and the `done` criteria, without seeing the implementation.
+- Different agent: `lng:test-author` in unit `T`, `lng:worker` in unit `I`. They never share a context.
+- Blind by order: with the split, `T` runs before `I`, so the implementation is not in `T`'s base.
+- Blind by paths, for tests on existing code: the unit may list `blind` masks. There is no hook on every read. When `T` stops, its gate reads `T`'s transcript and finds `Read`, `Grep` and `Glob` calls on blind paths, and `Bash` commands that name them. Any hit is red: "the test author read the implementation". This is an audit after the fact, and `Bash` coverage is best effort.
+- Different model: the adapter's `tests.author_model` may differ from the implementer's model, to reduce correlated mistakes.
+- Traceability: `T` writes a trace file that maps every `done` criterion to test ids. The gate checks that every criterion has at least one test, that every listed test exists, and that each one fails on the base.
+
+### 9.7 Mechanism B: the person approves tests in lanes 2 and 3
+
+For risky work, the person reads the tests, not the code. Tests are shorter, and they are the spec.
+- Planned lane: at plan time, lng computes the lane of the implementation from its `scope` masks against the adapter's lanes. `risk: risky` counts as at least lane 2.
+- With the split: when `T` is green and the planned lane is 2 or 3, its verdict is `tests-review`. The orchestrator records a question for the person with:
+  - the test diff;
+  - the trace from `done` to tests;
+  - the evidence that the tests fail on the base.
+- The person approves in chat. Only after their explicit yes does the orchestrator run `lng approve --run R --unit T --quote "<their words>"`. lng records the quote, the time and the blob hash of every test file. Only then does `T` merge and `I` start. The program cannot tell who typed the command. The approval rests on the person's words in the conversation, and the quote keeps them next to the hashes.
+- Frozen tests: the gate of `I` checks that the test blobs equal the approved hashes. A later change to the tests, for example `T` adding tests for surviving mutants, needs approval again. That review shows only the new diff.
+- Without the split: a unit in lane 2 or 3 gets `tests-review` before merge, with the test diff shown separately from the code.
+- A unit in planned lane 2 or 3 with `tests: none` has no tests to approve. It gets `hold` before merge instead, and the person reviews the whole diff.
+- The actual lane of `I` can exceed the planned one. Then the usual lane 3 `hold` still applies at merge.
+
+### 9.8 What this does not guarantee
+
+Red first and mutations prove that tests are sensitive to the implementation, not that they check the right behaviour. If the test author misreads the spec, the tests and the implementation can be wrong together. Only mechanisms A and B address that, and B only for lanes 2 and 3.
+
+## 10. Graph
+
+- `lng plan <file>` validates the graph:
+  - unique ids;
+  - every edge has `carries`;
+  - no cycles;
+  - no two parallel units with overlapping scopes or shared exclusive files;
+  - every unit has `scope` and `done`;
+  - every unit has an explicit tests mode, and units with the split list their `interface`;
+  - adapter drift.
+- `lng next` releases units whose blockers are merged, with the base set to the integration tip.
+- Return paths:
+  - correction: the gate returns the worker itself, up to three times. After a merge, `lng merge` re-runs the checks on the integration branch and undoes its own merge if they are red. `lng retry` prepares the return message for that one unit;
+  - learning: `lng lesson` appends a constraint derived from the verdicts to `docs/agents/lng-lessons.md` in the project, and commits it. The splitter reads it, not the workers.
+- `lng final` runs the selected checks on the whole diff of the run. The person's one step at the end is approving the merge.
+
+## 11. State
+
+`~/.cache/lng/runs/<run>/`:
+- `plan.json`, `state.json`;
+- `units/<id>.json` (contract, read-only), `<id>.verdict.json`, `<id>.attempts`;
+- `<id>.approval.json` (tests approval);
+- logs, `final.json`.
+
+Machine-wide: `~/.cache/lng/heavy.lock`, `~/.cache/lng/gate.log`. Nothing is written into the project except the adapter, the lessons file and commits.
+
+State is not kept in `${CLAUDE_PLUGIN_DATA}`. That variable does not reach Bash-tool commands, and the directory is deleted when the plugin is uninstalled.
+
+## 12. Migration from `adam-ai-client` `tools/loop`
+
+The prototype on branch `spec/agent-loops-graphs` (`tools/loop/loop.py`, 20 tests) becomes the core of `scripts/lng.py`. Its `checks.json` becomes the client's `.claude/lng.json`. The branch then holds only the adapter, not a copy of the engine.
+
+## 13. Open questions
+
+- Where is the scratch ref for `remote:ci` pushed, and which CI systems first (Gitea Actions for adam-ai, GitHub for the Revit plugin)?
+- The docs do not state the `subagent_type` string for a plugin agent in the Agent tool. `lng:worker` is the likely form; ticket 1 checks it.
+- Mapping a mutant to its enclosing public symbol needs per-stack symbol ranges. Which packs can do it cheaply (Python `ast`, Rust via `syn` or the compiler's JSON, TypeScript via the compiler API) is decided in ticket 11.
+
+## 14. Tickets
+
+| # | Ticket | Blocked by | Done when |
+|---|---|---|---|
+| 1 | Plugin skeleton and core port: `marketplace.json`, `plugin.json`, `hooks.json` (SubagentStop for `lng:worker`), `agents/worker.md`, `skills/graph`, `bin/lng`, `scripts/lng.py` from `tools/loop`, state in `~/.cache/lng` | — | the ported tests pass; `claude plugin validate` passes; the plugin installs from the local marketplace; a live probe shows the gate blocking a real `lng:worker` once and then writing `green`, and records the `subagent_type` string that works |
+| 2 | Adapter schema: `lng adapter check`, drift warning, `exclusive` in `plan` | 1 | invalid adapters are rejected with a reason; drift and exclusive overlap are tested |
+| 3 | `/lng:setup` with Rust, Node and Python packs and calibration | 2 | on a fixture repo of each stack: the proposed adapter, the excluded failing check, the flaky check and `heavy` marking |
+| 4 | Runner `manual` and `lng evidence` | 2 | `manual-pending` blocks merge until evidence; a fail is red |
+| 5 | Runner `remote:ssh` | 2 | runs the exact commit on a host from `~/.ssh/config`; timeout and lost connection are red, never green |
+| 6 | Runner `remote:ci` | 5 | first push of a run asks the person; the pipeline result becomes the check result |
+| 7 | Services and bootstrap | 2 | a shared service starts once for parallel workers; lng stops only what it started |
+| 8 | Test integrity: modes, red first (with and without the split), pass to pass, count, static rules for the three packs | 3 | fixtures: a test that passes on the base is red; an import error is not "red first"; a removed test is red |
+| 9 | Mechanism A: `lng:test-author`, stubs check, trace check, blind-path audit of the transcript, `author_model` | 8 | a criterion without a test is red; a stub with real logic is red; a `Read` of a blind path in `T`'s transcript is red |
+| 10 | Mechanism B: planned lane, `tests-review`, `lng approve`, frozen test hashes, incremental re-approval | 8 | `I` does not start before approval; a changed test blob after approval is red until approved again |
+| 11 | Mutations on changed lines: bindings for cargo-mutants, Stryker and mutmut, built-in fallback, survivors back to `T` by symbol only, `waiting-tests`, `equivalent` marks | 8, 9 | a deliberately weak test leaves a survivor that returns to `T` without implementation lines; threshold respected |
+| 12 | Adapters for `adam-ai-client` and `adam-ai-server`; `tools/loop` removed from `spec/agent-loops-graphs` | 3, 7 | `/lng:setup` output confirmed by the person on both repos |
+| 13 | Unreal pack: build, automation tests headless, `exclusive` assets | 3, 4 | on the game project: an edit in `Source/**` runs the build and automation tests; two units on linked assets are serialized |

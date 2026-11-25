@@ -1,0 +1,179 @@
+import json
+import re
+from pathlib import Path
+
+from .common import die, load, matches, out
+
+RUNNER_RE = re.compile(r"^(local|manual|remote:ssh:[A-Za-z0-9._-]+|remote:ci:[A-Za-z0-9._-]+)$")
+MODES = ("none", "required", "mutation")
+LANGS = ("en", "ru")
+DEFAULT_PATH = ".claude/lng.json"
+
+
+def path_for(project_dir):
+    return Path(project_dir) / DEFAULT_PATH
+
+
+def load_adapter(path):
+    data = load(path)
+    if data is None:
+        die(f"no adapter at {path}: run /lng:setup")
+    errors = validate(data)
+    if errors:
+        die("invalid adapter " + str(path) + ":\n" + "\n".join(errors))
+    return data
+
+
+def _strings(value):
+    return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
+
+
+def validate(a):
+    errors = []
+    if not isinstance(a, dict):
+        return ["adapter: must be a JSON object"]
+    if a.get("version") != 1:
+        errors.append("version: must be 1")
+    if a.get("language", "en") not in LANGS:
+        errors.append(f"language: one of {', '.join(LANGS)}")
+    checks = a.get("checks")
+    if not isinstance(checks, dict) or not checks:
+        errors.append("checks: a non-empty object of named checks")
+        checks = {}
+    services = a.get("services") or {}
+    if not isinstance(services, dict):
+        errors.append("services: an object")
+        services = {}
+    for name, c in checks.items():
+        where = f"checks.{name}"
+        if not isinstance(c, dict):
+            errors.append(f"{where}: an object")
+            continue
+        runner = c.get("runner", "local")
+        if not isinstance(runner, str) or not RUNNER_RE.match(runner):
+            errors.append(f"{where}.runner: local, manual, remote:ssh:<host> or remote:ci:<name>")
+        if runner == "manual":
+            if not isinstance(c.get("ask"), str) or not c["ask"].strip():
+                errors.append(f"{where}.ask: a manual check needs the question for the person")
+        elif not isinstance(c.get("cmd"), str) or not c["cmd"].strip():
+            errors.append(f"{where}.cmd: a non-empty command")
+        if "when" in c and not _strings(c["when"]):
+            errors.append(f"{where}.when: a list of path masks")
+        if "timeout" in c and (not isinstance(c["timeout"], int) or c["timeout"] <= 0):
+            errors.append(f"{where}.timeout: a positive number of seconds")
+        if "heavy" in c and not isinstance(c["heavy"], bool):
+            errors.append(f"{where}.heavy: true or false")
+        if "env" in c and not (isinstance(c["env"], dict) and all(isinstance(v, str) for v in c["env"].values())):
+            errors.append(f"{where}.env: an object of strings")
+        for s in c.get("services", []):
+            if s not in services:
+                errors.append(f"{where}.services: unknown service {s}")
+    for name in a.get("always", []):
+        if name not in checks:
+            errors.append(f"always: unknown check {name}")
+    for name, s in services.items():
+        if not isinstance(s, dict) or not isinstance(s.get("up"), str) or not isinstance(s.get("health"), str):
+            errors.append(f"services.{name}: needs up and health commands")
+    boot = a.get("bootstrap", [])
+    if isinstance(boot, dict):
+        boot = [boot]
+    if not isinstance(boot, list) or not all(isinstance(b, dict) and isinstance(b.get("cmd"), str) for b in boot):
+        errors.append("bootstrap: a list of {when, cmd, creates}")
+    lanes = a.get("lanes") or {}
+    for key in ("hold", "wide", "exclusive"):
+        if key in lanes and not _strings(lanes[key]):
+            errors.append(f"lanes.{key}: a list of path masks")
+    if "wide_files" in lanes and not isinstance(lanes["wide_files"], int):
+        errors.append("lanes.wide_files: a number")
+    tests = a.get("tests")
+    if tests is not None:
+        if not isinstance(tests, dict):
+            errors.append("tests: an object")
+        else:
+            if not _strings(tests.get("patterns", [])) or not tests.get("patterns"):
+                errors.append("tests.patterns: a non-empty list of masks for test files")
+            if not isinstance(tests.get("run"), str) or "{files}" not in tests.get("run", ""):
+                errors.append("tests.run: a command with {files}")
+            if tests.get("report", "junit") not in ("junit", "exit"):
+                errors.append("tests.report: junit or exit")
+            m = tests.get("mutation")
+            if m is not None and not (isinstance(m, dict) and isinstance(m.get("threshold", 0.8), (int, float))
+                                      and 0 <= m.get("threshold", 0.8) <= 1):
+                errors.append("tests.mutation: {tool, threshold 0..1}")
+            if "stubs" in tests and not _strings(tests["stubs"]):
+                errors.append("tests.stubs: a list of stub body forms")
+    return errors
+
+
+def select_checks(adapter, files, extra=()):
+    names = list(adapter.get("always", []))
+    for name, check in adapter["checks"].items():
+        if name not in names and matches_any(files, check.get("when", [])):
+            names.append(name)
+    checks = [dict(adapter["checks"][n], name=n) for n in names]
+    checks += [{"name": f"unit-{i + 1}", "cmd": c, "timeout": 1800} for i, c in enumerate(extra)]
+    return checks
+
+
+def matches_any(files, patterns):
+    return any(matches(f, patterns) for f in files)
+
+
+def lane(adapter, files):
+    lanes = adapter.get("lanes") or {}
+    if matches_any(files, lanes.get("hold", [])):
+        return 3
+    if len(files) > lanes.get("wide_files", 25) or matches_any(files, lanes.get("wide", [])):
+        return 2
+    return 1
+
+
+def planned_lane(adapter, unit):
+    from .common import overlap
+    lanes = adapter.get("lanes") or {}
+    scope = unit.get("scope", [])
+    hit = lambda key: any(overlap(s, p) for s in scope for p in lanes.get(key, []))
+    value = 3 if hit("hold") else 2 if hit("wide") else 1
+    if unit.get("risk") == "risky":
+        value = max(value, 2)
+    return value
+
+
+def drift(adapter, tracked):
+    stale = []
+    for name, check in adapter["checks"].items():
+        for mask in check.get("when", []):
+            if not any(matches(f, [mask]) for f in tracked):
+                stale.append(f"checks.{name}.when: {mask} matches no tracked file")
+    return stale
+
+
+def tracked_files(root):
+    return [f for f in out(root, "ls-files").splitlines() if f]
+
+
+def cmd_check(a):
+    data = load(a.path)
+    if data is None:
+        die(f"no file {a.path}")
+    errors = validate(data)
+    if errors:
+        print("\n".join(errors))
+        return 1
+    root = Path(a.path).resolve().parent.parent
+    stale = drift(data, tracked_files(root)) if (root / ".git").exists() else []
+    for line in stale:
+        print("drift: " + line)
+    print(f"adapter ok: {len(data['checks'])} checks")
+    return 0
+
+
+def register(sub):
+    p = sub.add_parser("adapter", help="validate an adapter")
+    p.add_argument("action", choices=["check"])
+    p.add_argument("path", nargs="?", default=DEFAULT_PATH)
+    p.set_defaults(func=cmd_check)
+
+
+def dumps(adapter):
+    return json.dumps(adapter, ensure_ascii=False, indent=2) + "\n"

@@ -1,0 +1,5 @@
+{
+  "name": "lng",
+  "version": "0.1.0",
+  "description": "Loops and graphs: a deterministic gate checks each worker when it stops, and a validated graph of units decides what runs in parallel."
+}
