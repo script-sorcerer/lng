@@ -85,6 +85,11 @@ class SingleUnitTest(GateCase):
         self.assertEqual(v["mutation"]["score"], round(4 / 7, 4))
         self.assertEqual([m["id"] for m in v["mutation"]["equivalent"]], [target["id"]])
         self.assertIn("sign(0) is defined by the caller", self.f.lng("equivalent", "--run", "r1", "--unit", "a").stdout)
+        r = self.f.lng("merge", "--run", "r1", "--unit", "a")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--approved", r.stderr + r.stdout)
+        r = self.f.lng("merge", "--run", "r1", "--unit", "a", "--approved")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 
 
 class SplitTest(GateCase):
