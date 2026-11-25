@@ -9,6 +9,8 @@ from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load
 
 KINDS = ("impl", "tests")
 LESSONS = "docs/agents/lng-lessons.md"
+PRACTICE_CAP = 12
+AFTER_LINES = 40
 
 
 def validate(plan, adapter=None):
@@ -190,7 +192,37 @@ def contract(plan, unit, base):
                   if e["to"] == unit["id"] and unit_of(plan, e["from"]).get("kind") == "tests"]
     if tests_from:
         c["tests_from"] = tests_from
+    c["practice"] = practice_brief(run_dir(plan["run"]), unit["scope"])
     return c
+
+
+def run_rules(rd):
+    """The run's copy of the catalog (practice.off already applied); a broken copy stops the command."""
+    entries, errors = practice.load_run(rd)
+    if errors:
+        die("the run's practice copy is invalid, run lng plan again:\n" + "\n".join(errors))
+    return entries
+
+
+def practice_brief(rd, scope):
+    """The catalog entries for a scope, as the worker reads them before it writes code (spec 13.9)."""
+    hits = practice.entries_for(run_rules(rd), scope)
+
+    def after(e):
+        lines = e["sections"]["After"][0]["text"].splitlines()
+        cut = lines[:AFTER_LINES] + ([f"... ({len(lines) - AFTER_LINES} more lines)"] if len(lines) > AFTER_LINES else [])
+        return "\n".join(cut) + "\n"
+
+    return {"entries": [{"id": e["id"], "title": e["title"], "severity": e["severity"], "after": after(e)}
+                        for e in hits[:PRACTICE_CAP]],
+            "more": [e["id"] for e in hits[PRACTICE_CAP:]]}
+
+
+def checklists(rd, files):
+    """{id, severity, title, checklist} of every run entry that applies to one of `files`, by id."""
+    hits = practice.entries_for(run_rules(rd), files)
+    return [{"id": e["id"], "severity": e["severity"], "title": e["title"], "checklist": e["sections"]["Checklist"]}
+            for e in sorted(hits, key=lambda e: e["id"])]
 
 
 def lane_with_users(plan, unit):
@@ -532,11 +564,16 @@ def cmd_final(a):
     except runners.Busy:
         print("final: the heavy-check lock was busy; run lng final again later")
         return 3
+    present = [f for f in files if (Path(integ) / f).is_file()]
     report = {"at": now(), "head": head, "open": open_units, "lane": adapters.lane(adapter, files),
               "checks": results, "verdict": "green" if failure is None and not open_units else "red",
-              "evidence": failure and failure["evidence"]}
+              "evidence": failure and failure["evidence"], "checklists": checklists(rd, present)}
     save(rd / "final.json", report)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
+    if report["checklists"]:
+        print(f"\nchecklists for the {len(present)} changed files, for the person's review:")
+    for c in report["checklists"]:
+        print(f"\n{c['severity']:<7} {c['id']}  {c['title']}\n{c['checklist']}")
     return 0 if report["verdict"] == "green" else 1
 
 

@@ -67,4 +67,4 @@ After merging a unit that needed returns, check whether its verdicts give a spli
 
 ## 5. End
 1. When `lng next` returns `"done": true`, run `lng final --run <run>`. Red → find the unit whose files failed and `lng retry` it.
-2. Green → the person's only step: approve the merge. Report in one table: units, returns, lanes, approvals, equivalent mutants (`lng equivalent` per unit in mode `mutation`), lessons, final check. The question "Merge <branch>?" goes into the questions file, a `PushNotification` and `wrap_up` with `blocked: true`. Push and PR only after the yes.
+2. Green → the person's only step: approve the merge. Report in one table: units, returns, lanes, approvals, equivalent mutants (`lng equivalent` per unit in mode `mutation`), lessons, final check. Below the table, give the person the practice checklists that `lng final` printed for the changed files. The question "Merge <branch>?" goes into the questions file, a `PushNotification` and `wrap_up` with `blocked: true`. Push and PR only after the yes.

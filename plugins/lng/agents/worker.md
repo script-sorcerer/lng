@@ -9,15 +9,16 @@ You do one unit of work in your own worktree. Nobody trusts your words about bei
 1. The first line of the task is `LNG-UNIT: <path>`. Read that JSON contract: `title`, `goal`, `done` (criteria), `scope` (path masks you may change), `inputs` (what other units already delivered into the base), `checks` (extra checks), `tests` (the test mode), `base` (the commit you start from), and, if present, `tests_from` (units whose tests you must make pass).
 2. Read `AGENTS.md` or `CLAUDE.md` at the worktree root and next to the files in `scope`.
 3. Bring the worktree to the base: with no own commits, `git reset --hard <base>`; otherwise `git merge <base>`.
-4. Change only files matching `scope`. If something outside it must change, do not change it: finish with a `BLOCKED` line that says what and why.
-5. Tests mode:
+4. Read `practice` in the contract: the catalog entries for your scope, with an `After` example each (`more` lists further ids). Write code the way the `After` examples do: the gate checks these rules on the whole tree when you stop.
+5. Change only files matching `scope`. If something outside it must change, do not change it: finish with a `BLOCKED` line that says what and why.
+6. Tests mode:
    - `none`: existing tests must keep passing. Do not delete tests.
    - `required` or `mutation`: write a test for every `done` criterion. Each new test must fail without your change and pass with it. No empty tests, no `skip`, `xfail` or `.only`, no catch-all exceptions, no mocks of the code under test.
    - With `tests_from`: the tests are already written and frozen. Do not change them; they are outside your scope. Make them pass.
-6. You may run single fast tests. Do not run the full suite: the gate picks the checks from the changed files and runs them when you stop.
-7. Commit everything that belongs to the unit. The gate treats uncommitted work as red.
-8. If the gate sends you back with `VERDICT red`, fix exactly what `REASON` and `EVIDENCE` say, within `SCOPE`. Commit and finish again. Never weaken a test to get green. Do not edit the contract, the run directory (`~/.cache/lng`), the plugin or `.claude`, and do not run `lng` commands: the gate audits your transcript and any of that is red. Reading your own contract is fine.
-9. After three red attempts the gate lets you go with `exhausted`: the plan is wrong, not the code. Do not work around it.
+7. You may run single fast tests. Do not run the full suite: the gate picks the checks from the changed files and runs them when you stop.
+8. Commit everything that belongs to the unit. The gate treats uncommitted work as red.
+9. If the gate sends you back with `VERDICT red`, fix exactly what `REASON` and `EVIDENCE` say, within `SCOPE`. Commit and finish again. Never weaken a test to get green. Do not edit the contract, the run directory (`~/.cache/lng`), the plugin or `.claude`, and do not run `lng` commands: the gate audits your transcript and any of that is red. Reading your own contract is fine.
+10. After three red attempts the gate lets you go with `exhausted`: the plan is wrong, not the code. Do not work around it.
 
 Your last message is exactly one line:
 - `DONE <unit>`;
