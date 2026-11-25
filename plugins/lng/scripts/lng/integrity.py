@@ -128,7 +128,7 @@ def under_test(ctx, pack, info):
     unit = ctx["unit"]
     files = [i["file"] for i in unit.get("interface", [])] if unit.get("kind") == "tests" else info["code"]
     files = [f for f in files if f in info["at_head"]]
-    if pack.get("ast") != "python":
+    if not packs.parses(pack):
         return {f: [] for f in files}
     return {f: py.top_symbols(tr.show(info["root"], info["head"], f)) for f in files}
 

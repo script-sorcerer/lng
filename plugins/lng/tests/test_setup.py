@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,24 @@ class DetectTest(unittest.TestCase):
         adapter = detect(make_repo(root, files))
         docs = [c for c in adapter["checks"].values() if c["source"] == "docs:README.md"]
         self.assertEqual([c["cmd"] for c in docs], ["make test-all"])
+
+
+class ProfileDataTest(unittest.TestCase):
+    """Tool names live in the language profiles, not in the setup code."""
+
+    def test_setup_code_names_no_profile_tool(self):
+        scripts = Path(CLI).parent / "lng"
+        words = set()
+        for setup in sorted((scripts.parent.parent / "packs").glob("*/setup.json")):
+            data = json.loads(setup.read_text())
+            forms = data.get("command_forms", {})
+            words |= set(forms.get("check_words", []) + forms.get("suite_words", []) + forms.get("script_runners", [])
+                         + [w.split()[0] for w in forms.get("wrappers", [])]) - set(forms.get("interpreters", []))
+        self.assertTrue(words)
+        for name in ("setup.py", "ci.py"):
+            text = (scripts / name).read_text()
+            named = [w for w in sorted(words) if re.search(r"(?<![\w-])" + re.escape(w) + r"(?![\w-])", text)]
+            self.assertEqual(named, [], name)
 
 
 CLIENT_CI = """name: checks

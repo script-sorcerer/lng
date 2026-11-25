@@ -35,7 +35,7 @@ Non-goals:
 | verdict | `green`, `red`, `exhausted`, `hold`, `tests-review`, `blocked`, `busy`, `manual-pending`. |
 | lane | Risk class from changed paths: 1 contained, 2 wide, 3 hard to reverse. |
 | adapter | `.claude/lng.json` in the project: checks, lanes, runners, services, test settings. |
-| pack | Detector and templates for one stack (Rust, Node, Python, .NET, Unreal, ...). |
+| language profile (former pack) | Syntax and detection data for one language (Rust, Node, Python, ...): test masks, report format, comment and stub forms, load-error and declaration patterns, setup presets, mutation tool binding. A framework or engine (Unreal, ...) is not a profile: it is an example adapter in `docs/examples/`. |
 | runner | Where a check runs: `local`, `remote:ssh:<host>`, `remote:ci:<name>`, `manual`. |
 
 ## 4. Architecture
@@ -45,7 +45,7 @@ Four layers. The core knows nothing about any stack.
 | Layer | Contents | Lives in |
 |---|---|---|
 | Core | `lng.py` (gate and graph commands), worker and test-author agents, orchestrator and setup skills, hooks | the plugin |
-| Language profiles (former packs) | syntax only: test masks, report parsers, comment and stub forms, detection presets, mutation tool bindings | the plugin (`packs/`) |
+| Language profiles (former packs) | syntax and detection only: test masks, report format, comment, suppression and stub forms, load-error and declaration patterns, detection presets for setup, mutation tool bindings; the test-integrity static rules stay here until ticket 19 moves them into the catalog | the plugin (`packs/<language>/`) |
 | Practice | the anti-pattern catalog and measures, the same for every project (section 13) | the plugin (`practice/`) plus the project layer |
 | Adapter | the project's checks and policy, as data | `.claude/lng.json` in the project repo |
 
@@ -59,6 +59,8 @@ The repository `~/Projects/lng` is a local marketplace that holds one plugin:
 ~/Projects/lng/
   .claude-plugin/marketplace.json   name, owner, plugins: [{"name": "lng", "source": "./plugins/lng"}]
   docs/spec.md
+  docs/internals.md                 module seams
+  docs/examples/unreal.lng.json     example adapter for an Unreal project (not a profile)
   plugins/lng/
     .claude-plugin/plugin.json      {"name": "lng", "version": ...}
     hooks/hooks.json                SubagentStop "^lng:(worker|test-author)$" → lng gate; no hooks on every tool call
@@ -66,9 +68,11 @@ The repository `~/Projects/lng` is a local marketplace that holds one plugin:
     agents/test-author.md           lng:test-author — writes tests for one unit, never sees its implementation
     skills/graph/SKILL.md           /lng:graph — orchestrator
     skills/setup/SKILL.md           /lng:setup — detect, calibrate, write the adapter
-    bin/lng                         on the Bash PATH while the plugin is enabled; runs scripts/lng.py
-    scripts/lng.py                  CLI: gate, plan, next, started, collect, merge, retry, approve, evidence, final, lesson, status, adapter
-    packs/<stack>.json              detectors, templates, parsers, static rules, mutation bindings
+    bin/lng                         on the Bash PATH while the plugin is enabled; runs scripts/lng_cli.py
+    scripts/lng/                    CLI: gate, plan, next, started, collect, merge, retry, approve, evidence, final, lesson, status, adapter
+    packs/<language>/setup.json     language profile, detection: markers, command forms, check presets, lanes, test masks
+    packs/<language>/tests.json     language profile, syntax: report format, stub, comment and declaration forms,
+                                    load-error patterns, parser capability, mutation binding (and, until ticket 19, static rules)
     tests/                          engine tests on throwaway git repos
 ```
 
@@ -140,7 +144,8 @@ A remote or manual check never turns a red local result green. All checks of a u
 1. Detect. Sources, by trust:
    - CI configuration (what the team already relies on);
    - the "checks" section of `AGENTS.md` or `README`;
-   - stack markers: `Cargo.toml`, `package.json` scripts, `pyproject.toml`/`uv.lock`, `*.sln`/`*.csproj`, `*.uproject`, `Makefile`, `docker-compose`.
+   - stack markers from the language profiles: `Cargo.toml`, `package.json` scripts, `pyproject.toml`/`uv.lock`. Tools a profile names (test runners, linters, package managers) are data in its `setup.json`, not code.
+   - Frameworks and engines have no profile. An Unreal project starts from the example adapter `docs/examples/unreal.lng.json`.
 2. Propose an adapter. For each check: `cmd`, `when`, `runner`, `services`, lanes per stack (migrations, CI, release files, binary assets), test patterns, the report parser and the mutation tool.
 3. Calibrate. Run every check on a clean HEAD twice:
    - fails on a clean HEAD → excluded, with the reason;
@@ -204,7 +209,7 @@ A test that passes without the implementation proves nothing.
 
 ### 9.4 Static rules
 
-Each pack lists cheap, deterministic rules for test files:
+Each language profile lists cheap, deterministic rules for test files:
 - a test with no assertion, or `assert True`;
 - new `skip`, `xfail` or `.only`;
 - a blanket catch of all exceptions;

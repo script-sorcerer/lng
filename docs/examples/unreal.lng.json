@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "language": "en",
+  "always": [],
+  "checks": {
+    "editor-build": {
+      "cmd": "\"$UE_ROOT/Engine/Build/BatchFiles/$UE_PLATFORM/Build.sh\" \"${UE_PROJECT}Editor\" $UE_PLATFORM Development \"$PWD/$UE_PROJECT.uproject\" -waitmutex",
+      "env": {"UE_ROOT": "<path to the Unreal Engine install>", "UE_PLATFORM": "<Mac or Linux>",
+              "UE_PROJECT": "<the stem of the .uproject file>"},
+      "when": ["Source/**", "*.uproject", "Plugins/**/Source/**"],
+      "timeout": 3600,
+      "heavy": true
+    },
+    "automation": {
+      "cmd": "\"$UE_ROOT/Engine/Binaries/$UE_PLATFORM/UnrealEditor-Cmd\" \"$PWD/$UE_PROJECT.uproject\" -ExecCmds=\"Automation RunTests Project; Quit\" -unattended -nullrhi -nosplash -nopause -log",
+      "env": {"UE_ROOT": "<path to the Unreal Engine install>", "UE_PLATFORM": "<Mac or Linux>",
+              "UE_PROJECT": "<the stem of the .uproject file>"},
+      "when": ["Source/**", "*.uproject", "Plugins/**/Source/**"],
+      "timeout": 3600,
+      "heavy": true,
+      "suite": true
+    },
+    "package": {
+      "cmd": "\"$UE_ROOT/Engine/Build/BatchFiles/RunUAT.sh\" BuildCookRun -project=\"$PWD/$UE_PROJECT.uproject\" -noP4 -build -cook -stage -pak -platform=$UE_TARGET -unattended",
+      "env": {"UE_ROOT": "<path to the Unreal Engine install>", "UE_TARGET": "<Mac, Linux or Win64>",
+              "UE_PROJECT": "<the stem of the .uproject file>"},
+      "when": ["*.uproject", "Config/**", "Plugins/*/*.uplugin"],
+      "timeout": 7200,
+      "heavy": true
+    },
+    "playtest": {
+      "runner": "manual",
+      "ask": "Open the project in the editor, play the changed level, and attach a screenshot or note of what you saw",
+      "when": ["Content/**/*.umap", "Content/Maps/**"]
+    }
+  },
+  "lanes": {
+    "hold": [".github/**", ".gitea/**", "Config/DefaultGame.ini"],
+    "wide": ["*.uproject", "Config/**", "Plugins/*/*.uplugin", "Source/*.Target.cs"],
+    "exclusive": ["Content/**/*.uasset", "Content/**/*.umap"]
+  }
+}

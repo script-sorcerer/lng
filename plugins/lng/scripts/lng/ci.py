@@ -12,7 +12,6 @@ NOT_LOCAL_SHELLS = {"pwsh", "powershell", "cmd", "python"}
 SKIP_STEM = re.compile(r"release|appimage|image|windows|publish|deploy|nightly|package|installer")
 CD = re.compile(r"^cd\s+(\S+)\s*&&\s*(.+)$")
 BARE_CD = re.compile(r"^cd\s+(\S+)\s*$")
-INTERPRETERS = {"python", "python3", "bash", "sh", "node"}
 
 
 def indent_of(line):
@@ -256,14 +255,14 @@ def workflow_commands(text, rel):
     return found
 
 
-def script_path(cmd):
+def script_path(cmd, interpreters=("bash", "sh")):
     try:
         words = shlex.split(cmd)
     except ValueError:
         return None
     while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
         words = words[1:]
-    if words and words[0] in INTERPRETERS:
+    if words and words[0] in interpreters:
         words = [w for w in words[1:] if not w.startswith("-")][:1]
     path = words[0].removeprefix("./") if words else ""
     return path if "/" in path else None

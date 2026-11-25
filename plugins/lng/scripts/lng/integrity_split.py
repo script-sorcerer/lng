@@ -2,6 +2,7 @@ import json
 import re
 
 from . import integrity_python as py
+from . import packs
 from . import integrity_run as tr
 from .integrity_static import code_part
 
@@ -111,7 +112,7 @@ def stub_hits(root, base, head, unit, info, pack):
     diffs = tr.diff_lines(root, base, head, files)
     for f in files:
         text = tr.show(root, head, f)
-        if pack.get("ast") == "python" and f.endswith(".py"):
+        if packs.parses(pack, f):
             before = tr.show(root, base, f)
             sides = {False: text.splitlines(), True: (before or "").splitlines()}
             for rule, n in py.stub_hits(text, before, pack.get("stubs", [])):

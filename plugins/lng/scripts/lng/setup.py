@@ -14,15 +14,17 @@ from .runners import shell
 
 DOC_FILES = ("AGENTS.md", "README.md")
 CI_DIRS = (".github/workflows", ".gitea/workflows")
-CHECK_WORDS = re.compile(r"(?<![A-Za-z0-9])(test|tests|lint|clippy|fmt|build|check|typecheck|tsc|pytest|ruff|mypy|vitest|jest|eslint)(?![A-Za-z0-9])")
-NOISE = re.compile(r"^(sudo|apt|apt-get|brew|pip|pip3|curl|wget|echo|cd|rustup|mkdir|export|git|docker|source|set)\b"
-                   r"|^(npm|pnpm|yarn)\s+(ci|install|i|add|publish)\b|^uv\s+(sync|pip|tool)\b|^(pipx|cargo\s+install)\b|\b(pip3?|pipx)\s+install\b|(?<![-\w])(publish|deploy|release|push|upload)\b|installer|appimage|nsis|packag")
-SUITE_WORDS = re.compile(r"\b(test|tests|pytest|jest|vitest)\b")
+# Generic command words; each language profile adds its own tools in setup.json "command_forms".
+CHECK_WORDS = ("test", "tests", "lint", "fmt", "build", "check", "typecheck")
+SUITE_WORDS = ("test", "tests")
+NOISE = (r"^(sudo|apt|apt-get|brew|curl|wget|echo|cd|mkdir|export|git|docker|source|set)\b",
+         r"(?<![-\w])(publish|deploy|release|push|upload)\b", r"installer|appimage|nsis|packag")
+SKIP_DIRS = ("dist", "build", "vendor", "docs", "tests", "test")
+INTERPRETERS = ("bash", "sh")
 PLACEHOLDER = re.compile(r"^<.*>$")
 HEADING = re.compile(r"^#+\s*(.*)$")
 SECTION = re.compile(r"check|test|verif", re.I)
-PKG_MANAGERS = ("npm", "pnpm", "yarn")
-SKIP_DIRS = {"node_modules", "target", "dist", "build", "vendor", "venv", "docs", "tests", "test"}
+_FORMS = None
 
 
 def stack_packs():
@@ -34,6 +36,27 @@ def stack_packs():
     return found
 
 
+def words_re(words, edge=(r"(?<![A-Za-z0-9])", r"(?![A-Za-z0-9])")):
+    return re.compile(edge[0] + "(" + "|".join(re.escape(w) for w in words) + ")" + edge[1])
+
+
+def forms():
+    """How commands look, from every installed profile (not only the detected ones): CI and docs of a project
+    without a detected stack are read the same way."""
+    global _FORMS
+    if _FORMS is None:
+        got = {"check_words": list(CHECK_WORDS), "suite_words": list(SUITE_WORDS), "noise": list(NOISE),
+               "skip_dirs": list(SKIP_DIRS), "interpreters": list(INTERPRETERS), "wrappers": [], "script_runners": []}
+        for pack in stack_packs():
+            for key, values in (pack.get("command_forms") or {}).items():
+                merge_lists(got.setdefault(key, []), values)
+        _FORMS = {"checks": words_re(got["check_words"]), "suites": words_re(got["suite_words"], (r"\b", r"\b")),
+                  "noise": re.compile("|".join(got["noise"])), "skip_dirs": set(got["skip_dirs"]),
+                  "interpreters": set(got["interpreters"]), "wrappers": [w.split() for w in got["wrappers"]],
+                  "script_runners": tuple(got["script_runners"])}
+    return _FORMS
+
+
 def marker_hit(root, markers):
     for marker in markers:
         hits = sorted(root.glob(marker)) if "*" in marker else [root / marker]
@@ -43,18 +66,22 @@ def marker_hit(root, markers):
     return None
 
 
-def package_scripts(root):
+def manifest_scripts(root, pack):
+    """Named scripts of a JSON manifest that the profile points at: detect.scripts = {file, key}."""
+    where = pack.get("detect", {}).get("scripts") or {}
+    if not where.get("file"):
+        return {}
     try:
-        data = json.loads((root / "package.json").read_text())
+        data = json.loads((root / where["file"]).read_text())
     except (OSError, ValueError):
         return {}
-    scripts = data.get("scripts") if isinstance(data, dict) else None
+    scripts = data.get(where.get("key", "scripts")) if isinstance(data, dict) else None
     return scripts if isinstance(scripts, dict) else {}
 
 
-def rule_ok(root, rule):
+def rule_ok(root, rule, pack):
     if "script" in rule:
-        text = package_scripts(root).get(rule["script"])
+        text = manifest_scripts(root, pack).get(rule["script"])
         return isinstance(text, str) and rule.get("not_contains", "\0") not in text
     path = root / rule["file"]
     if not path.exists():
@@ -77,8 +104,6 @@ def variables(root, pack):
         if (root / manager["lock"]).exists():
             out["run"] = manager["run"]
             break
-    uproject = sorted(root.glob("*.uproject"))
-    out["project"] = uproject[0].stem if uproject else ""
     return out
 
 
@@ -98,7 +123,7 @@ def pack_checks(root, pack, names, source):
     found = {}
     for name, template in pack.get("checks", {}).items():
         rules = template.get("detect")
-        if rules and not any(rule_ok(root, r) for r in rules):
+        if rules and not any(rule_ok(root, r, pack) for r in rules):
             continue
         check = fill({k: v for k, v in template.items() if k != "detect"}, names)
         check.setdefault("when", list(pack.get("when", [])))
@@ -115,8 +140,8 @@ def pack_bootstrap(root, pack, names):
         found.append(fill({k: v for k, v in entry.items() if k != "if"}, names))
     for manager in pack.get("managers", []):
         if (root / manager["lock"]).exists():
-            found.append({"when": [manager["lock"], "package.json"], "cmd": manager["bootstrap"],
-                          "creates": pack.get("bootstrap_creates", "node_modules")})
+            if manager.get("bootstrap"):
+                found.append(fill(dict(manager["bootstrap"]), names))
             break
     return found
 
@@ -125,14 +150,19 @@ def family(cmd):
     words = cmd.split()
     while words and "=" in words[0] and not words[0].startswith("-"):
         words = words[1:]
-    for lead in (["uv", "run"], ["poetry", "run"], ["npx"], ["python3", "-m"], ["python", "-m"]):
-        if words[:len(lead)] == lead:
-            words = words[len(lead):]
-            while words and words[0].startswith("-"):
-                words = words[1:]
-    if len(words) > 1 and words[0] in PKG_MANAGERS and words[1] != "run":
+    f = forms()
+    stripped = True
+    while stripped:
+        stripped = False
+        for lead in f["wrappers"]:
+            if lead and words[:len(lead)] == lead:
+                words, stripped = words[len(lead):], True
+                while words and words[0].startswith("-"):
+                    words = words[1:]
+    runners = f["script_runners"]
+    if len(words) > 1 and words[0] in runners and words[1] != "run":
         words = [words[0], "run"] + words[1:]
-    keep = 3 if len(words) > 1 and words[0] in PKG_MANAGERS else 2
+    keep = 3 if len(words) > 1 and words[0] in runners else 2
     head = []
     for k, w in enumerate(words[:keep]):
         if k and not re.match(r"^[A-Za-z][\w:.-]*$", w):
@@ -142,7 +172,8 @@ def family(cmd):
 
 
 def is_check_command(cmd):
-    return bool(cmd) and "${{" not in cmd and "<" not in cmd and bool(CHECK_WORDS.search(cmd)) and not NOISE.search(cmd)
+    f = forms()
+    return bool(cmd) and "${{" not in cmd and "<" not in cmd and bool(f["checks"].search(cmd)) and not f["noise"].search(cmd)
 
 
 def ci_commands(root):
@@ -204,7 +235,7 @@ def pack_dirs(root, pack):
         return [("", root, hit)]
     found = []
     for d in sorted(root.iterdir()):
-        if d.is_dir() and not d.name.startswith(".") and d.name not in SKIP_DIRS:
+        if d.is_dir() and not d.name.startswith(".") and d.name not in forms()["skip_dirs"]:
             sub = marker_hit(d, markers)
             if sub:
                 found.append((d.name, d, f"{d.name}/{sub}"))
@@ -297,7 +328,7 @@ def claim(state, rel, cmd, source):
 
 def ci_check(state, rel, cmd, source):
     check = {"cmd": scope_cmd(cmd, rel), "timeout": 1800, "source": source}
-    script = ci.script_path(cmd)
+    script = ci.script_path(cmd, forms()["interpreters"])
     scope = ci.tools_scope(script) if script else None
     tool = family(cmd).split(" ")[0]
     guard = False
@@ -311,7 +342,7 @@ def ci_check(state, rel, cmd, source):
         check["when"] = list(state["tool_when"][tool])
     else:
         check["when"] = list(state["default_when"]) or ["**"]
-    if SUITE_WORDS.search(cmd):
+    if forms()["suites"].search(cmd):
         check["suite"] = True
     name = Path(script).stem.replace("_", "-") if script else "ci-" + (slug(family(cmd).replace(" run ", " ")) or "check")
     return name, check, guard

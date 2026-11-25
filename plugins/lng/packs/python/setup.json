@@ -2,6 +2,14 @@
   "stack": "python",
   "detect": {"markers": ["pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg"]},
   "commands": ["python", "python3", "pytest", "ruff", "mypy", "uv", "poetry"],
+  "command_forms": {
+    "check_words": ["pytest", "ruff", "mypy"],
+    "suite_words": ["pytest"],
+    "wrappers": ["uv run", "poetry run", "python3 -m", "python -m"],
+    "interpreters": ["python", "python3"],
+    "noise": ["^pip3?\\b", "^pipx\\b", "\\b(?:pip3?|pipx)\\s+install\\b", "^uv\\s+(?:sync|pip|tool)\\b"],
+    "skip_dirs": ["venv"]
+  },
   "when": ["**/*.py", "pyproject.toml", "uv.lock"],
   "prefixes": {"uv.lock": "uv run ", "poetry.lock": "poetry run "},
   "checks": {

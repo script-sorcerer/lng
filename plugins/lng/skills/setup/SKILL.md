@@ -17,7 +17,7 @@ You propose, the program checks. Do not edit `.claude/lng.json` by hand before t
 lng setup detect --root <root> > <scratch>/proposal.json
 ```
 
-The proposal lists every check with its `cmd`, `when`, `timeout` and `source`. Sources by trust: `ci:` (CI configuration), `docs:` (the checks section of `AGENTS.md` or `README`), `marker:` (stack markers such as `Cargo.toml`, `package.json` scripts, `pyproject.toml`, `*.uproject`). If detect fails with "no stack", ask the person which commands check this project and write them into the proposal as checks with `cmd` and `when`.
+The proposal lists every check with its `cmd`, `when`, `timeout` and `source`. Sources by trust: `ci:` (CI configuration), `docs:` (the checks section of `AGENTS.md` or `README`), `marker:` (markers of the language profiles: `Cargo.toml`, `package.json` scripts, `pyproject.toml`). If detect fails with "no stack", ask the person which commands check this project and write them into the proposal as checks with `cmd` and `when`. Frameworks and engines have no profile: for an Unreal project (`*.uproject`), start the proposal from the example adapter `docs/examples/unreal.lng.json` in the lng repository and fill its `env` placeholders with the person.
 
 You may refine the proposal file: fix a `when` mask, add a project check the detectors cannot know (a structure script, a service), add lanes. Keep it valid JSON; `lng adapter check <file>` validates it.
 

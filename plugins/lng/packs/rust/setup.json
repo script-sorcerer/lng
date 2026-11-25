@@ -2,6 +2,11 @@
   "stack": "rust",
   "detect": {"markers": ["Cargo.toml"]},
   "commands": ["cargo", "rustc"],
+  "command_forms": {
+    "check_words": ["clippy"],
+    "noise": ["^rustup\\b", "^cargo\\s+install\\b"],
+    "skip_dirs": ["target"]
+  },
   "when": ["**/*.rs", "Cargo.toml", "**/Cargo.toml", "Cargo.lock"],
   "checks": {
     "build": {"cmd": "cargo build --locked --all-targets", "timeout": 1800},

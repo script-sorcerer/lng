@@ -24,8 +24,24 @@
     "\\bgot an unexpected keyword argument\\b",
     "(?<!'NoneType') object has no attribute '"
   ],
-  "ast": "python",
-  "symbols": "python",
+  "parser": "python-ast",
+  "assert_calls": "^(assert|fail$|raises$|expect)",
+  "same_value_asserts": [
+    "assertEqual",
+    "assertEquals",
+    "assertIs",
+    "assertListEqual",
+    "assertDictEqual",
+    "assertTupleEqual",
+    "assertSetEqual",
+    "assertCountEqual",
+    "assertMultiLineEqual",
+    "assertSequenceEqual",
+    "assertAlmostEqual",
+    "assertGreaterEqual",
+    "assertLessEqual"
+  ],
+  "symbols": "python-ast",
   "test_def": "^\\s*(?:async\\s+)?def\\s+(?P<name>test\\w*)",
   "module": "dotted",
   "mock": [
