@@ -110,7 +110,13 @@
   ],
   "symbols": "braces",
   "mutation": {
-    "tool": "stryker"
+    "tool": "stryker",
+    "cmd": "npx stryker run --mutate {ranges} --reporters json",
+    "outcomes": "reports/mutation/mutation.json",
+    "builtin": {
+      "none": "undefined",
+      "nothing": ""
+    }
   },
   "raise_at": {
     "pattern": "\\(((?:[A-Za-z]:)?[^\\s():]+\\.[cm]?[jt]sx?):\\d+:\\d+\\)|\\bat ((?:[A-Za-z]:)?/[^\\s():]+\\.[cm]?[jt]sx?):\\d+:\\d+",
