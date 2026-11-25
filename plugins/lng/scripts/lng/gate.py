@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import adapter as adapters
 from . import integrity, practice_gate, runners, services
+from . import practice_measures
 from . import integrity_blind as blind
 from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, load, matches, msg, now, out,
                      save, trace)
@@ -130,6 +131,9 @@ def evaluate(ctx, cache=None):
         return red({"reason": msg(ctx["lang"], "run_state", n=len(touched)), "evidence": "\n".join(touched[:20])})
     v["lane"] = ctx["lane"] = adapters.lane(ctx["adapter"], ctx["files"])
     problem = practice_gate.check(ctx)
+    if problem:
+        return red(problem)
+    problem = practice_measures.check(ctx)
     if problem:
         return red(problem)
     problem = services.bootstrap(ctx)

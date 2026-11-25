@@ -53,7 +53,7 @@ def validate_adapter(section):
         if not isinstance(item.get("id"), str) or item["id"] not in base_ids:
             errors.append(f"{where}.id: {item.get('id')!r} is not a base entry")
     require = section.get("require", [])
-    mechanical = [e for e in engines.ENGINES if e != "review"]
+    mechanical = [e for e in engines.ENGINES if e != "review"] + ["measures"]
     if not isinstance(require, list) or not all(r in mechanical for r in require):
         errors.append(f"practice.require: a list of engines from {', '.join(mechanical)}")
     return errors
