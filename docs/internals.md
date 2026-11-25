@@ -5,7 +5,7 @@ The core (`gate.py`, `graph.py`, `adapter.py`, `runners.py`, `common.py`, `cli.p
 ## Entry points
 
 - `plugins/lng/bin/lng` → `python3 -I scripts/lng_cli.py` → `lng.cli.main`.
-- `cli.py` imports the core modules and, if present, `integrity`, `services`, `setup`, `runner_manual`, `runner_ssh`, `runner_ci`, `mutation`. Each module may define `register(sub)` to add subcommands to the argparse subparsers.
+- `cli.py` imports the core modules and, if present, `integrity`, `services`, `setup`, `runner_manual`, `runner_ssh`, `runner_ci`, `mutation`, `practice`. Each module may define `register(sub)` to add subcommands to the argparse subparsers.
 - The hook: `hooks/hooks.json`, `SubagentStop` on `^lng:(worker|test-author)$`, runs `lng gate`.
 
 ## Gate context `ctx`
@@ -154,6 +154,22 @@ The transcript JSONL is read for `tool_use` blocks. Tops are the repository and 
 ## Packs — `packs.py`, `packs/<stack>/*.json`
 
 `packs.load_pack(name)` merges every JSON file in `packs/<name>/` under its file stem: `packs/python/setup.json` → `pack["setup"]`, `packs/python/tests.json` → `pack["tests"]`. Setup owns `setup.json` (detectors, check templates, lanes); integrity owns `tests.json` (report parser, static rules, stub forms, mutation binding). The adapter's `tests.static` names the pack whose `tests.json` applies.
+
+## Practice — `practice.py`, `practice_format.py`, `practice_engines.py`, `practice/`
+
+The anti-pattern catalog of spec section 13. Ticket 15 holds the format, the layers and verify; the gate step, the index and the other engines plug into the functions below.
+
+- Layers: the base layer `plugins/lng/practice/` (ids `lng.`) and the project layer `<project>/.claude/lng/practice/` (ids `project.`). `practice_format.discover(dir)` takes every `*.md` under the dir except `README.md` and anything below a directory whose name starts with `_`.
+- `practice_format.parse_entry(text, layer, source)` → `(entry, errors)`. The frontmatter is one JSON object between `---` lines; the body has exactly the sections `## Problem`, `## Before`, `## After`, `## Checklist` (headings inside a fence do not count). `Before` and `After` hold one or more fences, each with one relative `file=<path>` in the info string. The entry is the frontmatter plus `layer`, `source` (`base/<rel>` or `project/<rel>`), `text`, `hash` (sha256 of the text) and `sections` (`Problem`, `Checklist` as text; `Before`, `After` as `[{file, lang, text}]`).
+- Field rules (`_fields`): required `id title languages paths severity engine origin occurrences`, optional `exclude rule justification`, nothing else. `languages` is `["any"]` or profile names; `severity` is `error`, `warn` or `review`; `engine` is `pattern`, `structural`, `command` or `review`, with the rule shape of `practice_engines.validate_rule` (`pattern {regex, flags?}`, `structural {language, rule}`, `command {cmd, parse}` with groups `file line msg`, `review` no rule and severity `review`); `origin` a string or a list of strings; `occurrences` a positive count, below 2 only with a `justification`.
+- `practice.load_layers(project_dir=None, base_dir=None)` → `(entries, errors)`. Every caller fails on any error: an invalid file is never skipped. Ids are unique across both layers.
+- Languages: `practice_format.profiles()` maps profile names to `tests.sources` of the packs (`packs.load_pack(name)["tests"]["sources"]`). `languages_of(path)` and `applies(entry, path)` take a file or a mask (a unit scope) and use `common.overlap`, so a mask such as `src/**` matches every language; `exclude` applies when it matches the path or the mask text.
+- Adapter: `practice.validate_adapter(section)` is called from `adapter.validate`: `practice.off: [{id, reason}]` (reason required, id a base entry) and `practice.require: [pattern|structural|command]`. `practice.resolve(entries, adapter)` drops the off base entries. `adapter.DEFAULT_HOLD` (`.claude/lng.json`, `.claude/lng/practice/**`) is added to `lanes.hold` in `lane` and `planned_lane`; an adapter cannot remove it.
+- `practice.check_project(project_dir, adapter)` → `(entries on, errors)`: both layers valid and every project entry verified (a skipped entry of a required engine is an error). `lng adapter check <path>` takes the layer from `<adapter dir>/lng/practice`; `lng plan` takes it from the integration worktree, before it writes anything.
+- Run copy: `practice.copy_to_run(run_dir, entries, adapter)` writes `runs/<run>/practice/base/...`, `project/...` (read-only, off entries left out) and `off.json`, replacing an older copy. `practice.load_run(run_dir)` → `(entries, errors)` of that copy: the gate (ticket 17) and the contract (ticket 18) read the run's rules from it, never from the worktree.
+- Engines (`practice_engines.py`): `register(engine, fn, version)` adds a scanner `fn(entry, root, files, applies)` → `{"status": "ok"|"skipped", "reason"?, "findings": [{file, line, text}]}`. The caller passes the files (the examples for verify, the tracked files for the gate). `scan(entry, root, files, applies)` dispatches; an engine without a scanner is `skipped`, never a pass. Only `pattern` is registered: a line regex in-process over the files that `applies`. Ticket 16 registers `structural` and `command` and adds the file skipping rules (binary, over 1 MiB, symlinks).
+- Verify: `practice.verify(entries, require=())` → `(results, ok)` with each result `{id, status: pass|fail|skipped|review, reason?}`. Each side runs in its own scratch dir with the examples at their `file=` paths: `Before` needs a finding, `After` none, and an example outside the entry's own `paths`, `exclude` or `languages` fails with that reason. `review` entries are not verified. Pass and fail are cached in `$LNG_HOME/practice/verify/<sha256>.json`, keyed by the engine, its `version`, the entry text and the profile table; `skipped` is never cached. `practice.verified(entry)` answers from that cache for the gate.
+- CLI: `lng practice show <id>`, `lng practice for <paths...> [--json]` (practice.off applied; severity `error`, `warn`, `review`, then id), `lng practice verify` (both layers; exit 1 on a fail or a required skipped engine). Each takes `--root` (default `.`) for the project layer and the adapter at `<root>/.claude/lng.json`.
 
 ## Tests
 

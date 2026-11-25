@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 from . import adapter as adapters
-from . import integrity, runners, services
+from . import integrity, practice, runners, services
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, msg, now, out, overlap,
                      run_dir, save)
 
@@ -143,6 +143,10 @@ def cmd_plan(a):
     rd = run_dir(plan["run"])
     if out(integ, "rev-parse", "--show-toplevel") != str(integ):
         die(f"{integ} is not the root of a worktree")
+    rules, problems = practice.check_project(integ / practice.PROJECT_DIR, adapter)
+    if problems:
+        print("\n".join(problems))
+        return 1
     plan["integration_worktree"] = str(integ)
     plan["adapter"] = str(adapter_path.resolve())
     plan["exclusive"] = {u["id"]: exclusive_hits(adapter, u) for u in plan["units"]}
@@ -158,6 +162,7 @@ def cmd_plan(a):
                 print(f"dropped {gone} (was {status}): stop its worker, its work will not be merged")
     save(rd / "plan.json", plan)
     save(rd / "adapter.json", adapter, readonly=True)
+    practice.copy_to_run(rd, rules, adapter)
     save(rd / "state.json", state)
     for line in adapters.drift(adapter, adapters.tracked_files(integ)):
         print("drift: " + line + " (the adapter may be stale: run /lng:setup again)")

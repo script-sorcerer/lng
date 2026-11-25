@@ -9,6 +9,7 @@ RUNNER_RE = re.compile(r"^(local|manual|remote:ssh:[A-Za-z0-9._-]+|remote:ci:[A-
 MODES = ("none", "required", "mutation")
 LANGS = ("en", "ru")
 DEFAULT_PATH = ".claude/lng.json"
+DEFAULT_HOLD = [DEFAULT_PATH, ".claude/lng/practice/**"]
 
 
 def path_for(project_dir):
@@ -122,6 +123,8 @@ def validate(a):
             if "stubs" in tests and not _strings(tests["stubs"]):
                 errors.append("tests.stubs: a list of stub body forms")
     errors += validate_remotes(a)
+    from .practice import validate_adapter
+    errors += validate_adapter(a.get("practice"))
     return errors
 
 
@@ -192,9 +195,13 @@ def matches_any(files, patterns):
     return any(matches(f, patterns) for f in files)
 
 
+def hold_masks(adapter):
+    return DEFAULT_HOLD + list((adapter.get("lanes") or {}).get("hold", []))
+
+
 def lane(adapter, files):
     lanes = adapter.get("lanes") or {}
-    if matches_any(files, lanes.get("hold", [])):
+    if matches_any(files, hold_masks(adapter)):
         return 3
     if len(files) > lanes.get("wide_files", 25) or matches_any(files, lanes.get("wide", [])):
         return 2
@@ -205,8 +212,8 @@ def planned_lane(adapter, unit):
     from .common import overlap
     lanes = adapter.get("lanes") or {}
     scope = unit.get("scope", [])
-    hit = lambda key: any(overlap(s, p) for s in scope for p in lanes.get(key, []))
-    value = 3 if hit("hold") else 2 if hit("wide") else 1
+    hit = lambda masks: any(overlap(s, p) for s in scope for p in masks)
+    value = 3 if hit(hold_masks(adapter)) else 2 if hit(lanes.get("wide", [])) else 1
     if unit.get("risk") == "risky":
         value = max(value, 2)
     return value
@@ -233,11 +240,17 @@ def cmd_check(a):
     if errors:
         print("\n".join(errors))
         return 1
+    from .practice import check_project
+    entries, problems = check_project(Path(a.path).resolve().parent / "lng" / "practice", data)
+    if problems:
+        print("\n".join(problems))
+        return 1
     root = Path(a.path).resolve().parent.parent
     stale = drift(data, tracked_files(root)) if (root / ".git").exists() else []
     for line in stale:
         print("drift: " + line)
-    print(f"adapter ok: {len(data['checks'])} checks")
+    project = sum(e["layer"] == "project" for e in entries)
+    print(f"adapter ok: {len(data['checks'])} checks, practice {len(entries) - project} base and {project} project entries")
     return 0
 
 
