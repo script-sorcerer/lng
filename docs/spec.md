@@ -130,7 +130,7 @@ Rules:
 | `local` | subprocess in the worker's worktree, own process group, timeout kills the group | default |
 | `remote:ssh:<host>` | the host fetches the exact commit from the shared remote or by `git bundle`, runs the command, returns exit code, log and report | host is a name from `~/.ssh/config`; never a raw address in the adapter |
 | `remote:ci:<name>` | pushes the commit to a scratch ref, waits for that pipeline's result, reads its log | a push is outward-facing: the adapter must allow it, and the first push of a run needs the person's yes |
-| `manual` | verdict `manual-pending` with the adapter's `ask` text; the person answers with `lng evidence --unit U --check C --pass|--fail --note "..."` and optional files | for playtests, hardware, visual approval |
+| `manual` | verdict `manual-pending` with the adapter's `ask` text; the person answers with `lng evidence --run R --unit U --check C --pass|--fail --note "..."` and optional `--file`s; the answer is stored for the checked commit only, so a new commit asks again | for playtests, hardware, visual approval |
 
 A remote or manual check never turns a red local result green. All checks of a unit must pass.
 

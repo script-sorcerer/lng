@@ -43,6 +43,11 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - `runners.Busy` is raised when the heavy lock is not free in `LNG_LOCK_WAIT` seconds; the gate writes `busy` and spends no attempt.
 - Merge and final re-run only `local` checks on the integration branch; remote and manual results apply to the exact commit the gate checked.
 
+### `runner_manual.py`
+
+- `lng evidence --run R --unit U --check C (--pass|--fail) [--note ...] [--file PATH ...]` writes `units/<U>.evidence/<C>.<head>.json` (`head` is the checked commit of the unit's verdict) and copies files to `<C>.<head>.files/`. Then it calls `gate.resume` and prints the new verdict.
+- `run` looks only for a record of the same head. None (or a corrupt one) is `pending` with the check's `ask` as `note`; `pass` and `fail` follow the record. A record for an old head is never read, so a new commit asks again. Lane 3 still ends in `hold` through `integrity.decide`.
+
 ## Test-first split in the graph
 
 - `lng merge` on a `kind: tests` unit does not merge. It sets status `handed-off` with the checked `head`.
