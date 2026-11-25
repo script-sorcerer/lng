@@ -44,7 +44,7 @@ class SplitTest(Case):
         t = unit("t", ["tests/test_add.py", "src/add.py", ".lng/trace/t.json"], tests="required", kind="tests",
                  interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}])
         i = unit("i", ["src/add.py"], tests="required")
-        c = unit("c", ["lib/**"])
+        c = unit("c", ["lib/b.txt"])
         r = self.f.plan([t, i, c], [{"from": "t", "to": "i", "carries": "tests/test_add.py"}])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         first = {d["unit"]: d for d in self.f.dispatch()["dispatch"]}

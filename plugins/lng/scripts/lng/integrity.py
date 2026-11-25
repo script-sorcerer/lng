@@ -4,6 +4,7 @@ from pathlib import Path
 from . import adapter as adapters
 from . import integrity_blind as blind
 from . import integrity_python as py
+from . import integrity_review as review
 from . import integrity_run as tr
 from . import integrity_split as split
 from . import integrity_static as st
@@ -333,7 +334,11 @@ def trace_check(ctx, cfg, pack, info):
 def steps(ctx):
     if ctx["unit"].get("kind") == "tests":
         return [blind_audit, author_scope, stubs, trace_format, static_rules, runs, trace_check]
-    return [static_rules, runs]
+    return ([frozen] if ctx["unit"].get("tests_from") else []) + [static_rules, runs]
+
+
+def frozen(ctx, cfg, pack, info):
+    return review.frozen(ctx, info["root"], info["head"])
 
 
 def before_checks(ctx):
@@ -354,7 +359,7 @@ def after_checks(ctx, results):
 
 
 def decide(ctx, v):
-    return "hold" if v.get("lane") == 3 else "green"
+    return review.decide(ctx, v, ctx["unit"].get("tests"))
 
 
 def strings(value):
@@ -421,8 +426,10 @@ def validate_unit(unit, adapter):
 
 
 def register(sub):
-    pass
+    review.register(sub)
 
 
 def approved(run_dir, unit_id, v):
-    return False
+    plan, adapter = load(Path(run_dir) / "plan.json") or {}, load(Path(run_dir) / "adapter.json") or {}
+    root = plan.get("integration_worktree")
+    return bool(root) and review.approved(run_dir, unit_id, v, root, adapter)
