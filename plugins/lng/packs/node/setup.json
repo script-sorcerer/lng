@@ -1,6 +1,7 @@
 {
   "stack": "node",
   "detect": {"markers": ["package.json"]},
+  "commands": ["npm", "pnpm", "yarn", "npx", "node"],
   "when": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "package.json"],
   "managers": [
     {"lock": "pnpm-lock.yaml", "run": "pnpm run", "bootstrap": "pnpm install --frozen-lockfile"},

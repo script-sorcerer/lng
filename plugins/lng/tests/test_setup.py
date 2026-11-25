@@ -124,7 +124,7 @@ class DetectTest(unittest.TestCase):
         root = Path(self.t.name) / "c"
         root.mkdir()
         workflow = (
-            "name: ci\njobs:\n  t:\n    steps:\n"
+            "name: ci\non: push\njobs:\n  t:\n    steps:\n"
             "      - uses: actions/checkout@v4\n"
             "      - run: cargo test --workspace\n"
             "      - name: lint\n        run: |\n          cargo clippy --all-targets -- -D warnings\n"
@@ -148,9 +148,9 @@ class DetectTest(unittest.TestCase):
     def test_ci_quoting_folding_installs_and_no_stack(self):
         root = Path(self.t.name) / "q"
         root.mkdir()
-        workflow = ("steps:\n  - run: python -m pip install pytest ruff\n"
-                    "  - run: make test --features \"a b\"  # all\n"
-                    "  - run: >\n      make lint\n      --strict\n")
+        workflow = ("on: [push]\njobs:\n  t:\n    steps:\n      - run: python -m pip install pytest ruff\n"
+                    "      - run: make test --features \"a b\"  # all\n"
+                    "      - run: >\n          make lint\n          --strict\n")
         checks = detect(make_repo(root, {".github/workflows/ci.yml": workflow}))["checks"]
         cmds = sorted(c["cmd"] for c in checks.values())
         self.assertEqual(cmds, ['make lint --strict', 'make test --features "a b"'])
@@ -159,7 +159,7 @@ class DetectTest(unittest.TestCase):
     def test_gitea_ci_and_unknown_command_become_a_ci_check(self):
         root = Path(self.t.name) / "g"
         root.mkdir()
-        files = dict(STACKS["rust"]["files"], **{".gitea/workflows/ci.yml": "steps:\n  - run: make check-structure\n"})
+        files = dict(STACKS["rust"]["files"], **{".gitea/workflows/ci.yml": "on: pull_request\njobs:\n  t:\n    steps:\n      - run: make check-structure\n"})
         adapter = detect(make_repo(root, files))
         extra = [c for n, c in adapter["checks"].items() if n.startswith("ci-")]
         self.assertEqual(len(extra), 1)
@@ -176,6 +176,193 @@ class DetectTest(unittest.TestCase):
         adapter = detect(make_repo(root, files))
         docs = [c for c in adapter["checks"].values() if c["source"] == "docs:README.md"]
         self.assertEqual([c["cmd"] for c in docs], ["make test-all"])
+
+
+CLIENT_CI = """name: checks
+on:
+  workflow_call:
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checks
+        run: |
+          . /opt/env.sh
+          cargo fmt -p app -- --check
+          python3 tools/check-structure.py
+          python3 desktop/qt/tools/check_theme_colors.py
+          cargo test --locked -p app
+          cat versions.json | jq -r '.[]
+            | select(test("^v0\\\\.1$"))'
+      - name: Build
+        run: Run cargo build for the release
+"""
+WINDOWS_CI = """on:
+  push:
+    branches: [main]
+jobs:
+  kit:
+    runs-on: windows
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - run: cargo test --locked
+  other:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: cargo clippy --locked
+      - run: |
+          & .\\build.ps1 -Test
+          if ($LASTEXITCODE -ne 0) { throw "failed" }
+      - run: cargo fmt --check
+"""
+RELEASE_CI = """on:
+  push:
+    tags: ["v*"]
+jobs:
+  r:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --release
+"""
+DISPATCH_CI = """on:
+  workflow_dispatch:
+jobs:
+  r:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --locked
+"""
+SERVER_CI = """on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: gateway
+    steps:
+      - name: Tools
+        working-directory: /
+        run: apt-get install -y git
+      - run: |
+          uv run --frozen ruff check .
+          uv run --frozen mypy
+      - run: uv run --frozen pytest -q
+  admin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          pnpm check
+          pnpm test
+"""
+
+
+class RealWorldCiTest(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name) / "r"
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def propose(self, files):
+        return detect(make_repo(self.root, files))
+
+    def cmds(self, adapter):
+        return {n: c["cmd"] for n, c in adapter["checks"].items()}
+
+    def test_non_commands_and_powershell_are_not_checks(self):
+        files = dict(STACKS["rust"]["files"], **{".github/workflows/a.yml": CLIENT_CI})
+        cmds = self.propose(files)["checks"]
+        text = json.dumps(cmds)
+        for bad in ("select(", "jq", "Run cargo", "env.sh"):
+            self.assertNotIn(bad, text)
+        self.assertEqual(self.cmds({"checks": cmds})["test"], "cargo test --locked -p app")
+
+    def test_windows_and_powershell_steps_are_skipped(self):
+        files = dict(STACKS["rust"]["files"], **{".github/workflows/ci.yml": WINDOWS_CI})
+        adapter = self.propose(files)
+        sources = {n: c["source"] for n, c in adapter["checks"].items()}
+        self.assertEqual(adapter["checks"]["fmt"]["source"], "ci:.github/workflows/ci.yml")
+        self.assertEqual(adapter["checks"]["fmt"]["cmd"], "cargo fmt --check")
+        self.assertEqual(adapter["checks"]["test"]["source"], "marker:Cargo.toml")
+        self.assertEqual(adapter["checks"]["clippy"]["source"], "marker:Cargo.toml")
+        self.assertNotIn("ps1", json.dumps(adapter))
+        self.assertNotIn("LASTEXITCODE", json.dumps(adapter))
+        self.assertEqual(len(sources), 4)
+
+    def test_release_and_dispatch_workflows_are_not_sources(self):
+        files = dict(STACKS["rust"]["files"], **{".github/workflows/tags.yml": RELEASE_CI,
+                                                ".github/workflows/manual.yml": DISPATCH_CI,
+                                                ".github/workflows/client-release.yml": WINDOWS_CI.replace("windows", "ubuntu-latest")})
+        adapter = self.propose(files)
+        self.assertTrue(all(c["source"].startswith("marker:") for c in adapter["checks"].values()))
+
+    def test_working_directory_and_subfolder_stacks(self):
+        files = {"gateway/pyproject.toml": "[tool.pytest.ini_options]\n[tool.ruff]\n[tool.mypy]\n",
+                 "gateway/uv.lock": "", "gateway/tests/test_a.py": "x\n",
+                 "admin/package.json": json.dumps({"scripts": {"check": "svelte-check", "test": "vitest", "build": "vite build"}}),
+                 "admin/pnpm-lock.yaml": "", ".github/workflows/server.yml": SERVER_CI}
+        adapter = self.propose(files)
+        cmds = self.cmds(adapter)
+        self.assertEqual(cmds["gateway-test"], "cd gateway && uv run --frozen pytest -q")
+        self.assertEqual(adapter["checks"]["gateway-test"]["when"], ["gateway/**"])
+        self.assertEqual(adapter["checks"]["gateway-test"]["source"], "ci:.github/workflows/server.yml")
+        self.assertEqual(cmds["gateway-lint"], "cd gateway && uv run --frozen ruff check .")
+        self.assertEqual(cmds["gateway-typecheck"], "cd gateway && uv run --frozen mypy")
+        self.assertEqual(cmds["admin-test"], "cd admin && pnpm test")
+        self.assertEqual(cmds["admin-build"], "cd admin && pnpm run build")
+        self.assertEqual(cmds["ci-pnpm-check"], "cd admin && pnpm check")
+        self.assertNotIn("apt-get", json.dumps(cmds))
+        self.assertNotIn("install", json.dumps(cmds))
+        for check in adapter["checks"].values():
+            self.assertNotEqual(check.get("when"), ["**"])
+        boot = {b["cmd"]: b for b in adapter["bootstrap"]}
+        self.assertEqual(boot["cd gateway && uv sync --frozen"]["creates"], "gateway/.venv")
+        self.assertIn("pnpm install", " ".join(boot).replace("cd admin && ", ""))
+        self.assertIn("gateway/uv.lock", adapter["lanes"]["wide"])
+        self.assertIn("admin/pnpm-lock.yaml", adapter["lanes"]["wide"])
+        self.assertIn(".github/**", adapter["lanes"]["hold"])
+        self.assertIn("gateway/**/tests/**", adapter["tests"]["patterns"])
+        self.assertEqual(lng("adapter", "check", self.write(adapter)).returncode, 0)
+
+    def write(self, adapter):
+        path = Path(self.t.name) / "p.json"
+        path.write_text(json.dumps(adapter))
+        return str(path)
+
+    def test_masks_always_and_names(self):
+        files = dict(STACKS["rust"]["files"], **{".github/workflows/a.yml": CLIENT_CI})
+        adapter = self.propose(files)
+        checks = adapter["checks"]
+        self.assertEqual(adapter["always"], ["check-structure"])
+        self.assertNotIn("when", checks["check-structure"])
+        self.assertEqual(checks["check-theme-colors"]["when"], ["desktop/qt/**"])
+        self.assertEqual(checks["test"]["when"], STACK_WHEN["rust"])
+        self.assertEqual(checks["fmt"]["cmd"], "cargo fmt -p app -- --check")
+        for name in checks:
+            self.assertFalse(name.endswith("-"), name)
+
+    def test_long_commands_are_cut_at_a_word_boundary(self):
+        workflow = "on: push\njobs:\n  t:\n    steps:\n      - run: make check-installation-of-everything-here\n"
+        adapter = self.propose({".github/workflows/a.yml": workflow})
+        name = next(iter(adapter["checks"]))
+        self.assertEqual(name, "ci-make-check-installation-of")
+
+
+STACK_WHEN = {"rust": ["**/*.rs", "Cargo.toml", "**/Cargo.toml", "Cargo.lock"]}
 
 
 def fake_adapter(root, stack):
