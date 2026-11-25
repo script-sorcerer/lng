@@ -21,7 +21,7 @@ counter = Path(state) / "count"
 n = int(counter.read_text()) + 1 if counter.exists() else 1
 counter.write_text(str(n))
 result = Path(state) / "result"
-print("running" if n < 2 else (result.read_text().strip() if result.exists() else "success"))
+print("running" if n < 2 else (result.read_text().strip() if result.exists() else "success") + " " + sha)
 """
 
 
@@ -90,6 +90,11 @@ class CiRunTest(CiCase):
             self.assertEqual(runner_ci.run(self.ctx(), self.check())["status"], "fail", word)
         r = runner_ci.run(self.ctx(status="true"), self.check())
         self.assertEqual(r["status"], "fail")
+
+    def test_success_without_the_checked_sha_is_red(self):
+        self.allow()
+        r = runner_ci.run(self.ctx(status="echo success"), self.check())
+        self.assertEqual((r["status"], r["rc"]), ("fail", "sha"))
 
     def test_timeout_is_red(self):
         self.allow()

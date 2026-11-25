@@ -22,7 +22,10 @@ def allow_path(rd):
 
 
 def allowed(rd):
-    data = load(allow_path(rd))
+    try:
+        data = load(allow_path(rd))
+    except ValueError:
+        return False
     return isinstance(data, dict) and bool((data.get("quote") or "").strip())
 
 
@@ -47,6 +50,10 @@ def push(root, remote, head, ref):
     except subprocess.TimeoutExpired:
         return "push timed out"
     return None if r.returncode == 0 else (r.stderr.strip() or "push failed")
+
+
+def first_line(text):
+    return next((line for line in text.splitlines() if line.strip()), "")
 
 
 def state_of(text):
@@ -107,6 +114,8 @@ def run(ctx, check):
         rc, log = exec_text(render(conf["log"], values), ctx["root"], check.get("env"), 120)
         log = log if rc == 0 else f"(log command failed: {rc})\n{log}"
     body = f"pipeline {state} for {head[:12]}\n{log or text}"
+    if state in PASSED and head not in first_line(text).split():
+        return fail("sha", f"the status output does not name the checked commit {head[:12]}\n{text}")
     if state in PASSED:
         return {"rc": 0, "text": body, "status": "pass"}
     return fail(state or "empty", body)
@@ -134,7 +143,11 @@ def cmd_allow(a):
         die("bad unit id")
     save(allow_path(rd), {"quote": a.quote.strip(), "at": now()})
     for unit_id in pending_units(rd, a.unit):
-        v = gate.resume(rd, unit_id)
+        try:
+            v = gate.resume(rd, unit_id)
+        except SystemExit:
+            print(f"{unit_id}: could not resume, run lng recheck after fixing the worktree")
+            continue
         print(f"{unit_id}: {v['verdict']}: {v.get('reason', '')}")
     print(f"run {a.run}: CI pushes allowed")
     return 0

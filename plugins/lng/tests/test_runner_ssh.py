@@ -93,6 +93,12 @@ class SshRunTest(SshCase):
         self.assertEqual(r["status"], "pass")
         self.assertIn("hi there", r["text"])
 
+    def test_output_without_trailing_newline_still_passes(self):
+        r = runner_ssh.run(self.ctx(), self.check("printf ok"))
+        self.assertEqual(r["status"], "pass", r["text"])
+        r = runner_ssh.run(self.ctx(), self.check("true", env={"N": 1}))
+        self.assertEqual(r["status"], "fail")
+
     def test_bad_env_name_is_fail(self):
         r = runner_ssh.run(self.ctx(), self.check("true", env={"A;B": "x"}))
         self.assertEqual(r["status"], "fail")

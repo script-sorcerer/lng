@@ -17,7 +17,10 @@ def evidence_path(rd, unit_id, check, head):
 
 
 def read(rd, unit_id, check, head):
-    data = load(evidence_path(rd, unit_id, check, head))
+    try:
+        data = load(evidence_path(rd, unit_id, check, head))
+    except ValueError:
+        return None
     if isinstance(data, dict) and data.get("head") == head and data.get("result") in ("pass", "fail"):
         return data
     return None
@@ -69,6 +72,10 @@ def cmd_evidence(a):
     files = copy_files(a.file or [], base.with_suffix(".files"))
     save(base, {"check": a.check, "head": head, "result": "pass" if a.passed else "fail",
                 "note": a.note, "files": files, "at": now()})
+    for c in v.get("checks", []):
+        if c.get("name") == a.check:
+            c["status"] = "stale"
+    save(rd / "units" / f"{a.unit}.verdict.json", v)
     nv = gate.resume(rd, a.unit)
     print(f"{a.unit}: {nv['verdict']}: {nv.get('reason', '')}")
     return 0

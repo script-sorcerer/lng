@@ -112,12 +112,19 @@ class ManualTest(ManualCase):
         self.assertNotEqual(self.evidence().returncode, 0)
         self.assertNotEqual(self.evidence("--pass", "--fail").returncode, 0)
 
+    def test_fail_after_pass_for_the_same_head_turns_red(self):
+        self.finish()
+        self.evidence("--pass", "--note", "ok")
+        self.assertEqual(self.f.verdict("a")["verdict"], "green")
+        self.evidence("--fail", "--note", "changed my mind")
+        self.assertEqual(self.f.verdict("a")["verdict"], "red")
+
     def test_corrupt_evidence_counts_as_missing(self):
         self.finish()
         head = self.f.verdict("a")["head"]
         path = self.f.home / f"runs/r1/units/a.evidence/play.{head}.json"
         path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"head": head, "result": "maybe"}))
+        path.write_text("{trunc")
         self.assertEqual(self.f.lng("recheck", "--run", "r1", "--unit", "a").returncode, 0)
         self.assertEqual(self.f.verdict("a")["verdict"], "manual-pending")
 

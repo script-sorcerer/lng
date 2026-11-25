@@ -40,7 +40,7 @@ def remote_script(check, head, ref, nonce, fetch):
             f"{env}"
             f"sh -c {shlex.quote(check['cmd'])}\n"
             f"rc=$?\n"
-            f"echo \"LNG-{nonce} EXIT $rc\"\n"
+            f"printf '\\nLNG-{nonce} EXIT %s\\n' \"$rc\"\n"
             f"exit $rc\n")
 
 
@@ -95,7 +95,7 @@ def run(ctx, check):
         return fail("host", f"bad ssh host in runner {check.get('runner')}")
     if not isinstance(check.get("cmd"), str) or not check["cmd"].strip():
         return fail("cmd", "an ssh check needs a cmd")
-    if any(not ENV_RE.match(k) for k in (check.get("env") or {})):
+    if any(not ENV_RE.match(k) or not isinstance(v, str) for k, v in (check.get("env") or {}).items()):
         return fail("env", "bad environment variable name")
     head = ctx["head"]
     if not re.fullmatch(r"[0-9a-f]{40,64}", head):

@@ -59,7 +59,7 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 
 - Adapter section `ci.<name>`: `allow_push` (must be `true`), `remote` (a git remote name of the worktree), `status` (command template), optional `log` template and `poll` seconds. Placeholders, each shell-quoted: `{ref} {sha} {run} {unit} {job} {remote}`; `{job}` is the check's `cmd`. No vendor code: the status command is the adapter's.
 - Order: adapter allows push, else `fail`; no `<run_dir>/ci-allow.json` → `pending` (note names `lng ci-allow`); else `git push +<head>:refs/lng/ci/<run>/<unit>`, then poll `status` until the check's `timeout` (default 1800 s).
-- Status contract: exit 0 and the first word of stdout. `pending running queued waiting in_progress` keep waiting; `success passed pass` pass; any other word, empty output, a non-zero exit, a push error, or the deadline is `fail`. The `log` command output is appended to the text. The status command is responsible for reporting the state of exactly `{sha}`.
+- Status contract: exit 0 and the first word of stdout. `pending running queued waiting in_progress` keep waiting; `success passed pass` pass; any other word, empty output, a non-zero exit, a push error, or the deadline is `fail`. The `log` command output is appended to the text. A pass also needs the checked commit sha as a word in that first line (`success <sha>`), so a stale pipeline cannot pass a new commit.
 - `lng ci-allow --run R --quote "<their words>" [--unit U]` stores the quote once per run, then calls `gate.resume` for every unit of the run whose verdict is `manual-pending` because of a CI check.
 
 ## Test-first split in the graph
