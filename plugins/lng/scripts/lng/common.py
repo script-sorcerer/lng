@@ -121,7 +121,7 @@ def out(root, *args):
 
 
 def changed_files(root, base, head="HEAD"):
-    return [f for f in out(root, "diff", "--no-renames", "--name-only", f"{base}...{head}").splitlines() if f]
+    return [f for f in out(root, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", f"{base}...{head}").splitlines() if f]
 
 
 def load(path, default=None):

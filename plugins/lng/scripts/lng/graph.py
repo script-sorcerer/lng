@@ -166,7 +166,7 @@ def contract(plan, unit, base):
         "run": plan["run"], "id": unit["id"], "title": unit["title"], "goal": unit.get("goal", ""),
         "done": unit["done"], "scope": unit["scope"], "checks": unit.get("checks", []),
         "risk": unit.get("risk", "regular"), "tests": unit["tests"], "kind": unit.get("kind", "impl"),
-        "base": base, "planned_lane": plan.get("planned_lane", {}).get(unit["id"], 1),
+        "base": base, "planned_lane": lane_with_users(plan, unit),
         "inputs": [{"from": e["from"], "carries": e["carries"]} for e in plan.get("edges") or [] if e["to"] == unit["id"]],
         "forbidden_roots": [plan["integration_worktree"]],
     }
@@ -178,6 +178,15 @@ def contract(plan, unit, base):
     if tests_from:
         c["tests_from"] = tests_from
     return c
+
+
+def lane_with_users(plan, unit):
+    lanes = plan.get("planned_lane", {})
+    own = lanes.get(unit["id"], 1)
+    if unit.get("kind") != "tests":
+        return own
+    users = [e["to"] for e in plan.get("edges") or [] if e["from"] == unit["id"]]
+    return max([own] + [lanes.get(u, 1) for u in users])
 
 
 def write_contract(rd, plan, unit, base, keep_attempts=False):
@@ -290,7 +299,7 @@ def cmd_collect(a):
             "green": lambda: f"{a.unit}: green, {v['head'][:12]}, lane {v.get('lane')}. Next: lng merge --run {a.run} --unit {a.unit}",
             "hold": lambda: (f"{a.unit}: checks passed, but a person decides ({v['reason']}; "
                              f"{', '.join(v.get('files', [])[:5])}). After their yes: lng merge --run {a.run} --unit {a.unit} --approved"),
-            "tests-review": lambda: (f"{a.unit}: {v['reason']}. Ask the person to review the tests; after their explicit yes: "
+            "tests-review": lambda: (f"{a.unit}: {v['reason']}. Run lng review --run {a.run} --unit {a.unit} and show its output to the person; after their explicit yes: "
                                      f"lng approve --run {a.run} --unit {a.unit} --quote \"<their words>\", then lng merge"),
             "manual-pending": lambda: (f"{a.unit}: {v['reason']}. Ask the person; they answer with "
                                        f"lng evidence --run {a.run} --unit {a.unit} --check <name> --pass|--fail --note \"...\""),

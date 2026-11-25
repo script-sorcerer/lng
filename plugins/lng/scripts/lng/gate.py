@@ -119,7 +119,7 @@ def evaluate(ctx, cache=None):
     if problem:
         return red(problem)
     v["verdict"] = integrity.decide(ctx, v)
-    v["reason"] = {"hold": msg(ctx["lang"], "hold"),
+    v["reason"] = v.get("why") or {"hold": msg(ctx["lang"], "hold"),
                    "tests-review": msg(ctx["lang"], "tests_review", lane=unit.get("planned_lane", v["lane"]))
                    }.get(v["verdict"], msg(ctx["lang"], "all_passed"))
     return v

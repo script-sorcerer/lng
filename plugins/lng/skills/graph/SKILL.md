@@ -52,7 +52,7 @@ Do not read the worker's text as the result. An interim "waiting on its own back
 - **manual-pending** → a manual check waits for the person. Ask them with the check's text; they or you, with their answer, run `lng evidence ...` as `collect` prints.
 - **waiting-tests** → the unit waits for its tests unit to be handed off again (green, and approved in lanes 2–3). When it is, `lng retry --run <run> --unit <id>` gives it a base with the new tests; send the output to the worker, `lng started`.
 - **exhausted** → three red attempts: the plan is wrong. Rewrite this unit (narrow or split `scope`, add the missing input or edge), `lng plan`, then `lng retry`, send the output to the worker, `lng started`. Exhausted again after the rewrite → a question for the person.
-- **blocked** → the worker asks. If you can answer, `SendMessage` and `lng started`. If only the person can, the questions file.
+- **blocked** → the worker asks. If you can answer, `SendMessage` and `lng started`. If only the person can, the questions file. If the reason starts with `read blind paths`, the test author has seen the implementation and cannot unsee it: `lng retry`, then start a fresh `lng:test-author` agent with the retry output (never `SendMessage` to the old one), then `lng started`.
 - **busy** → the heavy-check lock was busy. When other workers report, tell this one "Finish again: the gate re-checks", then `lng started`. No attempt is spent.
 - **no-verdict** → look in `~/.cache/lng/gate.log`. Tell the worker once "Finish: commit and stop, the gate will check". Again → treat as `exhausted`.
 

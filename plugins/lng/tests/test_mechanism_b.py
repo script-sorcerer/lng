@@ -142,7 +142,7 @@ class ApprovalTest(GateCase):
     def test_lane_one_tests_for_a_lane_two_implementation_are_reviewed(self):
         units, edges = pair(risky=True)
         d = self.start(units, edges)["t"]
-        self.assertEqual(self.contract(d)["planned_lane"], 1)
+        self.assertEqual(self.contract(d)["planned_lane"], 2)
         self.assertEqual(self.author(d)[1]["verdict"], "tests-review")
 
     def test_lane_one_pair_needs_no_review(self):
