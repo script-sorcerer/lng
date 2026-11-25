@@ -31,6 +31,7 @@ class PracticeGateCase(Case):
     layer = {"no-print.md": entry(),
              "todo.md": entry(uid="project.todo", regex=r"\bTODO\b", severity="warn",
                               before="# TODO later\n", after="# done\n", problem="Untracked work.")}
+    extra = {}
 
     def setUp(self):
         super().setUp()
@@ -38,7 +39,8 @@ class PracticeGateCase(Case):
         folder.mkdir(parents=True)
         for name, text in self.layer.items():
             (folder / name).write_text(text)
-        (self.f.integ / "src/legacy.py").write_text(LEGACY)
+        for rel, text in {"src/legacy.py": LEGACY, **self.extra}.items():
+            (self.f.integ / rel).write_text(text)
         sh(self.f.integ, "git", "add", "-A")
         sh(self.f.integ, "git", "commit", "-qm", "practice layer and legacy code")
         r = self.f.plan([unit("a", ["src/**"])])
@@ -98,6 +100,23 @@ class NewAgainstBaseTest(PracticeGateCase):
         v = self.assertGreen()
         self.assertEqual(v["practice"]["fixed"], {"project.no-print": 1})
         self.assertEqual(v["practice"]["base"], {})
+
+
+class ExportIgnoreTest(PracticeGateCase):
+    extra = {".gitattributes": "src/legacy.py export-ignore\n"}
+
+    def test_the_base_is_a_checkout_so_export_ignore_paths_keep_their_baseline(self):
+        self.f.commit(self.wt, "src/a.txt", "good\n")
+        v = self.assertGreen()
+        self.assertEqual(v["practice"]["base"], {"project.no-print": 1})
+
+
+class TestAuthorTest(PracticeGateCase):
+    def test_a_test_author_stop_runs_the_same_step(self):
+        self.f.commit(self.wt, "src/new.py", "print('x')\n")
+        r = self.f.gate(self.wt, self.prompt, agent_type="lng:test-author")
+        self.assertIn("REASON practice: project.no-print at src/new.py:1", json.loads(r.stdout)["reason"])
+        self.assertEqual(self.f.verdict("a")["practice"]["new"]["project.no-print"]["count"], 1)
 
 
 class SuppressionTest(PracticeGateCase):

@@ -26,6 +26,7 @@ from .common import load, save
 SCHEMA = 1
 SHOWN = 5
 TEXT_MAX = 200
+AFTER_LINES = 40  # as the contract cuts After (graph.AFTER_LINES)
 
 MESSAGES = {
     "en": {
@@ -270,7 +271,10 @@ def _evidence(lang, red, by_id, summary):
         after = entry["sections"]["After"]
         if after:
             ex = after[0]
-            lines += [msg(lang, "after"), f"```{ex.get('lang') or ''} file={ex['file']}", ex["text"].rstrip("\n"), "```"]
+            body = ex["text"].rstrip("\n").split("\n")
+            if len(body) > AFTER_LINES:
+                body = body[:AFTER_LINES] + [f"... ({len(body) - AFTER_LINES} more lines)"]
+            lines += [msg(lang, "after"), f"```{ex.get('lang') or ''} file={ex['file']}", *body, "```"]
     note = not_checked(summary, lang)
     if note:
         lines += ["", note]
