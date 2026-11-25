@@ -160,6 +160,15 @@ class GateTest(Case):
         self.f.commit(self.wt, "src/a.txt", "good\n")
         self.assertIn("does not contain the base", json.loads(self.f.gate(self.wt, self.prompt).stdout)["reason"])
 
+    def test_sibling_and_own_subagent_entries_in_background_tasks_do_not_skip(self):
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        live = [{"id": "s1", "type": "subagent", "status": "running", "agent_type": "lng:test-author"},
+                {"id": "a1", "type": "subagent", "status": "running", "agent_type": "lng:worker"}]
+        self.f.gate(self.wt, self.prompt, background=live)
+        self.assertIsNotNone(self.f.verdict("a"))
+        self.assertEqual(self.f.gate(self.wt, self.prompt, background=[
+            {"id": "b2", "type": "bash", "status": "running"}]).stdout, "")
+
     def test_other_agents_and_interim_stops_are_ignored(self):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
         self.assertEqual(self.f.gate(self.wt, self.prompt, agent_type="general-purpose").stdout, "")

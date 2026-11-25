@@ -51,6 +51,16 @@ def last_said(path):
     return said
 
 
+def own_background(event):
+    """Running background work that may be the stopping agent's own. The payload lists the whole session's
+    tasks: the stopping agent itself and its sibling subagents are there as "running", so subagents never count."""
+    tasks = event.get("background_tasks") or []
+    if not isinstance(tasks, list):
+        return bool(tasks)
+    return [t for t in tasks if not isinstance(t, dict) or (
+        t.get("type") != "subagent" and t.get("id") != event.get("agent_id") and t.get("status", "running") == "running")]
+
+
 def run_adapter(run_dir):
     return load(Path(run_dir) / "adapter.json")
 
@@ -189,7 +199,7 @@ def cmd_gate(_):
     if event.get("agent_type") not in WORKERS:
         trace(decision="skip", why="not an lng agent", **seen)
         return 0
-    if event.get("background_tasks"):
+    if own_background(event):
         trace(decision="skip", why="background tasks still running", **seen)
         return 0
     ref = transcript_unit(event.get("agent_transcript_path"))
