@@ -142,13 +142,16 @@ class VerifyTest(PracticeCase):
         self.assertIn("Before: lib/x.py is outside the entry's paths", r.stdout)
 
     def test_review_is_not_verified_and_missing_engine_is_skipped_unless_required(self):
+        from lng import practice_engines
+        if practice_engines.ast_grep():
+            self.skipTest("ast-grep is installed")
         self.layer({"r.md": entry(uid="project.r", engine="review", severity="review", rule=None),
                     "s.md": entry(uid="project.s", engine="structural",
                                   rule={"language": "python", "rule": {"pattern": "print($A)"}})})
         r = self.practice("verify")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("review   project.r", r.stdout)
-        self.assertIn("skipped  project.s  engine structural is not available", r.stdout)
+        self.assertIn("skipped  project.s  ast-grep not installed", r.stdout)
         self.assertEqual(self.adapter_check().returncode, 0)
         r = self.adapter_check(dict(base_adapter(), practice={"require": ["structural"]}))
         self.assertEqual(r.returncode, 1)
