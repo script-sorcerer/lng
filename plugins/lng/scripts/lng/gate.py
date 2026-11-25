@@ -224,7 +224,7 @@ def resume(run_dir, unit_id):
            "run_dir": run_dir, "unit_dir": unit_dir,
            "agent_type": "lng:test-author" if unit.get("kind") == "tests" else "lng:worker",
            "transcript": old.get("transcript"), "event": {}}
-    cache = {"head": old["head"], "passed": {r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass"}}
+    cache = {"head": old["head"], "passed": {r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
     base_v = {"run": unit["run"], "unit": unit_id, "attempt": attempt, "at": now(), "agent_id": old.get("agent_id")}
     v = finish(ctx, base_v, cache)
     trace(decision=v["verdict"], unit=unit_id, attempt=attempt, reason=v.get("reason"), resumed=True)
