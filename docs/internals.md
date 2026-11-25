@@ -43,6 +43,25 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - `runners.Busy` is raised when the heavy lock is not free in `LNG_LOCK_WAIT` seconds; the gate writes `busy` and spends no attempt.
 - Merge and final re-run only `local` checks on the integration branch; remote and manual results apply to the exact commit the gate checked.
 
+### `runner_manual.py`
+
+- `lng evidence --run R --unit U --check C (--pass|--fail) [--note ...] [--file PATH ...]` writes `units/<U>.evidence/<C>.<head>.json` (`head` is the checked commit of the unit's verdict) and copies files to `<C>.<head>.files/`. Then it calls `gate.resume` and prints the new verdict.
+- `run` looks only for a record of the same head. None (or a corrupt one) is `pending` with the check's `ask` as `note`; `pass` and `fail` follow the record. A record for an old head is never read, so a new commit asks again. Lane 3 still ends in `hold` through `integrity.decide`.
+
+### `runner_ssh.py`
+
+- `remote:ssh:<host>`: the host name must be a plain name (no leading dash). `ctx["head"]` is put under a temporary ref `refs/lng/ssh/<run>/<unit>`, bundled to a temp file, and streamed to `ssh -o BatchMode=yes ... -- <host> sh -c <script>`. The script checks the commit out in a scratch dir (removed on exit), verifies `rev-parse HEAD`, and runs `check["cmd"]` with `check["env"]`.
+- If the adapter has `remotes.<host>.fetch`, the host runs `git fetch <that> <sha>` instead (no bundle).
+- Pass needs all of: ssh exit 0, a nonce-marked line `HEAD <exact sha>`, a nonce-marked `EXIT 0`. Timeout (local kill of the ssh process group), exit 255 after success, a missing confirmation, a mismatching commit and every ssh error are `fail`.
+- The host must have `git` and a POSIX `sh`.
+
+### `runner_ci.py`
+
+- Adapter section `ci.<name>`: `allow_push` (must be `true`), `remote` (a git remote name of the worktree), `status` (command template), optional `log` template and `poll` seconds. Placeholders, each shell-quoted: `{ref} {sha} {run} {unit} {job} {remote}`; `{job}` is the check's `cmd`. No vendor code: the status command is the adapter's.
+- Order: adapter allows push, else `fail`; no `<run_dir>/ci-allow.json` → `pending` (note names `lng ci-allow`); else `git push +<head>:refs/lng/ci/<run>/<unit>`, then poll `status` until the check's `timeout` (default 1800 s).
+- Status contract: exit 0 and the first word of stdout. `pending running queued waiting in_progress` keep waiting; `success passed pass` pass; any other word, empty output, a non-zero exit, a push error, or the deadline is `fail`. The `log` command output is appended to the text. A pass also needs the checked commit sha as a word in that first line (`success <sha>`), so a stale pipeline cannot pass a new commit.
+- `lng ci-allow --run R --quote "<their words>" [--unit U]` stores the quote once per run, then calls `gate.resume` for every unit of the run whose verdict is `manual-pending` because of a CI check.
+
 ## Test-first split in the graph
 
 - `lng merge` on a `kind: tests` unit does not merge. It sets status `handed-off` with the checked `head`.
