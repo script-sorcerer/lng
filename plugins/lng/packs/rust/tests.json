@@ -1,0 +1,80 @@
+{
+  "report": "libtest",
+  "run": "cargo test --no-fail-fast {files}",
+  "file_arg": "--test {stem}",
+  "runnable": [
+    "tests/*.rs",
+    "**/tests/*.rs"
+  ],
+  "sources": [
+    "**/*.rs"
+  ],
+  "stubs": [
+    "todo!()",
+    "unimplemented!()"
+  ],
+  "stub_markers": [
+    "not yet implemented",
+    "not implemented"
+  ],
+  "load_errors": [],
+  "test_def": "^\\s*#\\[(?:tokio::)?test\\]",
+  "test_start": "^\\s*#\\[(?:tokio::)?test\\]",
+  "assertion": "\\b(?:assert|assert_eq|assert_ne|assert_matches|debug_assert|panic)!|#\\[should_panic|\\.unwrap\\(\\)|\\.expect\\(",
+  "rules": [
+    {
+      "id": "skip",
+      "pattern": "#\\[ignore\\b"
+    },
+    {
+      "id": "catch-all",
+      "pattern": "\\bcatch_unwind\\b"
+    },
+    {
+      "id": "trivial-assertion",
+      "pattern": "\\bassert!\\(\\s*true\\s*\\)|\\bassert_eq!\\(\\s*([^,()]+?)\\s*,\\s*\\1\\s*\\)"
+    }
+  ],
+  "snapshots": {
+    "patterns": [
+      "**/snapshots/*.snap"
+    ],
+    "max_updated": 3
+  },
+  "comment": "//",
+  "quotes": "\"",
+  "erase": [
+    "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?use\\b[^;]*;"
+  ],
+  "prefixes": [
+    "^(?:#!?\\[[^\\]]*\\]\\s*)+"
+  ],
+  "functions": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:default\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:extern\\s+\\\"[^\\\"]*\\\"\\s+)?fn\\s+\\w+"
+  ],
+  "containers": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:unsafe\\s+)?(?:impl|trait|mod)\\b",
+    "^extern\\s+\\\"[^\\\"]*\\\"$"
+  ],
+  "records": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|enum|union)\\b"
+  ],
+  "declarations": [
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?fn\\s+\\w+.*\\)(?:\\s*->\\s*.+)?(?:\\s+where\\s+.+)?$",
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:struct|union|type)\\s+\\w+.*$",
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:const|static)\\s+(?:mut\\s+)?\\w+\\s*:\\s*[^=]+=\\s*(?:-?\\d[\\d_.]*(?:[iuf]\\d+|usize|isize)?|\\\"[^\\\"]*\\\"|b\\\"[^\\\"]*\\\"|'.'|true|false)$",
+    "^const\\s+\\w+\\s*:\\s*[^=]+$",
+    "^(?:pub(?:\\([^)]*\\))?\\s+)?(?:mod|extern\\s+crate)\\s+\\w+(?:\\s+as\\s+\\w+)?$"
+  ],
+  "computed": [
+    "(?<![=!<>])=(?![=>])(?!\\s*(?:-?\\d|\\\"|'|true\\b|false\\b))"
+  ],
+  "symbols": "braces",
+  "mutation": {
+    "tool": "cargo-mutants"
+  },
+  "raise_at": {
+    "pattern": "panicked at ([^\\s:]+\\.rs):\\d+",
+    "pick": "last"
+  }
+}

@@ -85,6 +85,54 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - `decide(ctx, v)` → `green`, `hold` or `tests-review` for a unit whose checks all passed. The core default is `hold` for lane 3, else `green`.
 - `approved(run_dir, unit_id, v)` → `True` when a `tests-review` verdict has a valid approval (`<id>.approval.json` matching the current test blobs).
 
+### Modules
+
+| Module | Owns |
+|---|---|
+| `integrity.py` | the seams above, messages (en, ru), the order of steps, `tests` block validation |
+| `integrity_run.py` | report parsers (junit, unittest, libtest), scratch worktrees, the graft commit, git helpers |
+| `integrity_static.py` | pack-driven line rules, deleted tests, assertions, snapshots, code and harness rules |
+| `integrity_python.py` | `ast` rules: assertions, weakened tests, stubs, `enclosing(text, line)` for symbol mapping |
+| `integrity_split.py` | interface files, the generic brace-stack stub check, the trace file |
+| `integrity_blind.py` | the transcript audit of the test author |
+| `integrity_review.py` | `decide`, `lng approve`, `lng review`, approvals, frozen tests |
+
+### Steps
+
+- A tests unit (`kind: tests`): blind audit → only test files, interface files and the trace change → stubs → trace format → static rules → runs → trace check.
+- Any other unit: frozen tests (with `tests_from`) → static rules → runs.
+- Runs happen in throwaway detached worktrees: the head, the base, and without the split a graft of the base tree plus the head's test files. Git runs with `core.hooksPath=/dev/null` and `core.quotePath=false`; the environment adds `PYTHONDONTWRITEBYTECODE=1` and `CI=true`.
+- Red first counts only `fail` and `stub` outcomes. An import or collection error is `load`, never red first. Without the split a test of a brand-new symbol fails to import on the base, so new APIs need the split.
+- Pass to pass: every test that passed on the base passes on the head. That covers the unit's own test files, the upstream tests of `tests_from` (they must all pass, and the tests unit's `new` ids must be present) and, without a `suite: true` check, every runnable test file.
+- The verdict carries `tests`: `mode`, `files`, `new`, `red_first` and, for a tests unit, `trace`.
+
+### Stubs
+
+- Python (`ast`): every new function is a declaration whose body is one not-implemented raise (or `...` under `@overload`/`@abstractmethod`); module and class statements are imports, docstrings, annotations, literal constants, type aliases, `TypeVar`/`NewType`/`auto`/`field`, `if TYPE_CHECKING:` imports. Every base function (by qualified name and position), base statement and class header survives unchanged.
+- Other packs: the head file is cut into statements at `{`, `}` and `;` after comments and the pack's `erase` patterns are blanked. A stack of blocks (`functions`, `containers`, `records` regexes) decides what an added statement may be: inside a function body only a stub form; in a container or at the top only `declarations`; in a record anything but a `computed` value. A new function body without a stub form is red. Removed lines are red.
+
+### Trace
+
+`.lng/trace/<unit>.json` (or `tests.trace` with `{unit}`) maps every `done` criterion to test ids. Ids are normalized (`::` and `/` become `.`, `.py` dropped). Every criterion needs an id that no other criterion lists, every id must be a new test that fails on the stubs, and no key may be outside `done`.
+
+### Blind audit
+
+The transcript JSONL is read for `tool_use` blocks. Tops are the repository and every worktree from `git worktree list`; a path outside them counts when its nearest `.git` ancestor shares the root commit.
+- `Read`, `Edit`, `Write`, notebook tools: the path, resolved and with symlinks followed.
+- `Grep`, `Glob`, `LS`: absolute masks of the area, matched against every hidden file in every top.
+- `Bash`: a hidden path anywhere in the command; recursive searches (`rg`, `ag`, `ack`, `grep -r`, `git grep`, `find`, `fd`, `tree`, `git log -p`) over their path arguments or the whole tree, with `-name`, `-g` and `--include` as filters; other words as paths, with `cd` followed inside one command.
+- `TodoWrite` and other bookkeeping tools are skipped; every other tool is red, and so is anything naming `~/.claude/projects`.
+- A blind hit cannot be repaired by the same agent; the message tells it to stop with `BLOCKED`.
+
+### Mechanism B
+
+- `decide`: the effective planned lane is the unit's own (from `plan.json`) and its actual lane, and for a tests unit also the lanes of its users. A tests unit in lane 2+ → `tests-review`; an implementation in actual lane 3 → `hold`; lane 2+ with `tests: none` → `hold`; lane 2+ without `tests_from` → `tests-review`; else `green`. The reason the person sees is in `v["why"]` (the core writes its fixed `reason`).
+- `lng review --run R --unit U` prints the test diff against the last approved head (or the base), removed test files, `why`, the trace, the red-first outcomes and any `equivalent` marks, and records what it showed in `units/<U>.reviewed.json`.
+- `lng approve --run R --unit U --quote "<words>"` needs a `tests-review` verdict, a non-empty quote and a review that showed exactly the current head and blobs. It appends `{quote, at, head, tests, extra, done}` to `units/<U>.approval.json`: `tests` are the blobs of every file at the head matching the test patterns or the pack's `harness`, `extra` the trace file and interface files, `done` the contract's criteria.
+- `approved` needs the latest approval to have the verdict's head and the same `tests`, `extra` and `done`.
+- Frozen tests, at the gate of an implementation with `tests_from`: a tests unit that is not handed off, or whose head is not in the implementation's base, gives `waiting-tests` (no attempt spent). Otherwise every test or harness file at the implementation's base keeps its blob, and the files a tests unit changed keep the blob of the approval for its handed-off head.
+- An implementation with `tests_from` in lane 2+ whose tests units have no approval for their handed-off heads gets `tests-review` itself.
+
 ## Packs — `packs.py`, `packs/<stack>/*.json`
 
 `packs.load_pack(name)` merges every JSON file in `packs/<name>/` under its file stem: `packs/python/setup.json` → `pack["setup"]`, `packs/python/tests.json` → `pack["tests"]`. Setup owns `setup.json` (detectors, check templates, lanes); integrity owns `tests.json` (report parser, static rules, stub forms, mutation binding). The adapter's `tests.static` names the pack whose `tests.json` applies.

@@ -1,0 +1,282 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from fixture import sh, unit
+from test_integrity import CALC, STUB, GateCase, packs, py, test_module
+
+from lng import integrity_blind as blind  # noqa: E402
+from lng import integrity_split as split  # noqa: E402
+
+TEST_ADD = "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+TEST_NEG = "    def test_neg(self):\n        self.assertEqual(add(-2, -3), -5)\n"
+
+
+def tests_unit(done=("adds",), scope=("tests/test_add.py", "src/add.py", ".lng/trace/t.json"), **kw):
+    return unit("t", list(scope), tests="required", kind="tests", done=list(done),
+                interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}], **kw)
+
+
+def tool(name, **args):
+    return {"type": "assistant", "message": {"role": "assistant",
+                                             "content": [{"type": "tool_use", "id": "x", "name": name, "input": args}]}}
+
+
+class TraceAndStubsTest(GateCase):
+    def run_t(self, trace, body=TEST_ADD, stub=STUB, done=("adds",), extra=()):
+        d = self.start([tests_unit(done)])["t"]
+        wt = self.worktree(d)
+        self.f.commit(wt, "src/add.py", stub)
+        self.f.commit(wt, "tests/test_add.py", test_module("Add", body, "from src.add import add"))
+        if trace is not None:
+            self.f.commit(wt, ".lng/trace/t.json", json.dumps(trace))
+        for rel, text in extra:
+            self.f.commit(wt, rel, text)
+        return self.gate(wt, d, agent="lng:test-author")
+
+    def test_traced_tests_failing_on_stubs_are_green(self):
+        v, out = self.run_t({"adds": ["tests/test_add.py::Add::test_add"]})
+        self.assertEqual(v["verdict"], "green", out)
+        self.assertEqual(v["tests"]["trace"], {"adds": ["tests.test_add.Add.test_add"]})
+
+    def test_criterion_without_a_test_is_red(self):
+        v, out = self.run_t({"adds": ["tests.test_add.Add.test_add"]}, done=("adds", "adds negatives"))
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("no test for: adds negatives", out["reason"])
+
+    def test_listed_test_must_exist(self):
+        v, out = self.run_t({"adds": ["tests.test_add.Add.test_add", "tests.test_add.Add.test_gone"]})
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("tests.test_add.Add.test_gone is not a new test", out["reason"])
+
+    def test_missing_trace_is_red(self):
+        v, out = self.run_t(None)
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn(".lng/trace/t.json is missing", out["reason"])
+
+    def test_stub_with_real_logic_is_red(self):
+        v, out = self.run_t({"adds": ["tests.test_add.Add.test_add"]}, stub="def add(a, b):\n    return a + b\n")
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("stub-has-logic: src/add.py:1:", out["reason"])
+
+    def test_tests_unit_cannot_change_other_files(self):
+        self.f.plan([tests_unit(scope=("tests/**", "src/**", ".lng/trace/t.json"))])
+        d = self.f.dispatch()["dispatch"][0]
+        wt = self.worktree(d)
+        self.f.commit(wt, "src/add.py", STUB)
+        self.f.commit(wt, "src/calc.py", CALC + "\n")
+        self.f.commit(wt, "tests/test_add.py", test_module("Add", TEST_ADD, "from src.add import add"))
+        self.f.commit(wt, ".lng/trace/t.json", json.dumps({"adds": ["tests.test_add.Add.test_add"]}))
+        v, out = self.gate(wt, d, agent="lng:test-author")
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("src/calc.py", out["reason"])
+
+    def test_plan_requires_trace_and_interface_in_scope(self):
+        r = self.f.plan([tests_unit(scope=("tests/**",))])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("trace file .lng/trace/t.json: add it to scope", r.stdout)
+        self.assertIn("interface file src/add.py must be in scope", r.stdout)
+
+
+class WeakAuthorTest(GateCase):
+    def test_deleting_existing_code_and_one_test_for_all_criteria_is_red(self):
+        done = ["multiplies", "keeps the limit", "signs"]
+        t = unit("t", ["tests/test_mul.py", "src/calc.py", ".lng/trace/t.json"], tests="required", kind="tests",
+                 done=done, interface=[{"file": "src/calc.py", "signatures": ["def mul(a, b)"]}])
+        d = self.start([t])["t"]
+        wt = self.worktree(d)
+        self.f.commit(wt, "src/calc.py", "LIMIT = 99\n\n\ndef add(a, b):\n    return a + b\n\n\n"
+                                         "def mul(a, b):\n    raise NotImplementedError\n")
+        self.f.commit(wt, "tests/test_mul.py", test_module("Mul", "    def test_mul(self):\n"
+                                                                  "        self.assertEqual(mul(2, 3), 6)\n",
+                                                           "from src.calc import mul"))
+        self.f.commit(wt, ".lng/trace/t.json", json.dumps({c: ["tests.test_mul.Mul.test_mul"] for c in done}))
+        v, out = self.gate(wt, d, agent="lng:test-author")
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("stub-removes-existing: src/calc.py:5:", out["reason"])
+
+    def test_one_test_for_all_criteria_is_red(self):
+        gaps = split.trace_gaps({"a": ["x"], "b": ["x"], "c": ["x", "y"]}, ["a", "b", "c"], {"x": "stub", "y": "fail"})
+        self.assertEqual(gaps, ["a: needs a test of its own; its tests also cover other criteria",
+                                "b: needs a test of its own; its tests also cover other criteria"])
+
+    def test_done_must_be_distinct_strings(self):
+        r = self.f.plan([unit("t", ["tests/**"], done=["a", "a"])])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("done must be a list of distinct non-empty strings", r.stdout)
+
+
+class BlindTest(GateCase):
+    def run_t(self, *calls, path=None):
+        t = unit("t", ["tests/test_calc_sign.py", ".lng/trace/t.json"], tests="required", kind="tests",
+                 done=["negative numbers give -1"], blind=["src/calc.py"],
+                 interface=[{"file": "src/calc.py", "signatures": ["def sign(x)"]}])
+        r = self.f.plan([t])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        t["scope"].append("src/calc.py")
+        d = self.start([t])["t"]
+        wt = self.worktree(d)
+        self.f.commit(wt, "tests/test_calc_sign.py", test_module("Sign", "    def test_neg(self):\n"
+                                                                         "        self.assertEqual(sign(-2), -1)\n"))
+        self.f.commit(wt, ".lng/trace/t.json", json.dumps({"negative numbers give -1": ["tests.test_calc_sign.Sign.test_neg"]}))
+        calls = [c(wt) if callable(c) else c for c in calls]
+        transcript = self.f.transcript(d["prompt"], [tool(name, **args) for name, args in calls])
+        r = self.f.gate(wt, d["prompt"], agent_type="lng:test-author", said="DONE t", transcript=transcript)
+        return self.f.verdict("t"), (json.loads(r.stdout) if r.stdout.strip() else None)
+
+    def test_reading_a_blind_path_is_red(self):
+        v, out = self.run_t(lambda wt: ("Read", {"file_path": str(wt / "src/calc.py")}))
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("the test author read the implementation", out["reason"])
+        self.assertIn("src/calc.py", out["reason"])
+
+    def test_reading_the_blind_path_in_another_checkout_is_red(self):
+        v, out = self.run_t(("Read", {"file_path": str(self.f.repo / "src/calc.py")}))
+        self.assertEqual(v["verdict"], "red")
+        self.assertIn("read the implementation", out["reason"])
+
+    def test_grep_over_the_whole_tree_and_bash_cat_are_red(self):
+        for call in (("Grep", {"pattern": "def sign"}), ("Bash", {"command": "cat src/calc.py | head"}),
+                     ("Bash", {"command": "grep -rn sign src/"}), ("Glob", {"pattern": "src/*.py"})):
+            with self.subTest(call=call):
+                self.t.cleanup()
+                self.setUp()
+                v, out = self.run_t(call)
+                self.assertEqual(v["verdict"], "red", call)
+
+    def test_reading_tests_and_contract_is_green(self):
+        v, out = self.run_t(lambda wt: ("Read", {"file_path": str(wt / "tests/test_calc.py")}),
+                            ("Grep", {"pattern": "assert", "path": "tests"}),
+                            ("Glob", {"pattern": "tests/**/*.py"}), ("Bash", {"command": "python3 -m unittest -v tests/test_calc_sign.py"}))
+        self.assertEqual(v["verdict"], "green", out)
+
+    def test_unreadable_transcript_is_not_a_pass(self):
+        self.assertIsNone(blind.audit("/nonexistent/t.jsonl", self.f.repo, {"src/calc.py"}, ["src/calc.py"]))
+
+
+class StubRulesTest(unittest.TestCase):
+    FORMS = packs.load_pack("python")["tests"]["stubs"]
+
+    def hits(self, head, base=None):
+        return py.stub_hits(head, base, self.FORMS)
+
+    def test_python_stub_forms(self):
+        good = ('"""Parse."""\nfrom dataclasses import dataclass\n\n\n@dataclass\nclass Amount:\n    value: int\n'
+                '    unit: str = "kzt"\n\n    def scaled(self, k):\n        """Scale."""\n        raise NotImplementedError\n\n\n'
+                'def parse(text: str) -> Amount:\n    raise NotImplementedError("parse")\n')
+        self.assertEqual(self.hits(good), [])
+
+    def test_python_logic_is_flagged(self):
+        self.assertEqual(self.hits("def f(x):\n    if x:\n        raise NotImplementedError\n"), [("stub-has-logic", 1)])
+        self.assertEqual(self.hits("CACHE = load()\n\n\ndef f(x):\n    raise NotImplementedError\n"),
+                         [("stub-has-logic", 1)])
+        self.assertEqual(self.hits("def f(x=load()):\n    raise NotImplementedError\n"), [("stub-has-logic", 1)])
+
+    def test_changing_an_existing_body_is_flagged(self):
+        base = "def f(x):\n    return x + 1\n"
+        self.assertEqual(self.hits("def f(x):\n    raise NotImplementedError\n", base), [("stub-changes-existing", 1)])
+        self.assertEqual(self.hits(base + "\n\ndef g(x):\n    raise NotImplementedError\n", base), [])
+
+    def generic(self, pack, text, added=None, removed=()):
+        lines = text.splitlines()
+        diff = {"removed": list(removed), "added": [(i, x) for i, x in enumerate(lines, 1) if added is None or i in added]}
+        return [h[:2] for h in split.generic_stub_hits(text, diff, [], packs.load_pack(pack)["tests"])]
+
+    def test_generic_stubs(self):
+        rust = ("use std::{fmt, io};\n#[derive(Debug)]\npub struct Amount {\n    pub value: i64,\n}\n"
+                "pub enum Shape { A, B(i32), C { x: i32 }, D = 3 }\npub const MAX: usize = 10;\n"
+                "impl<T> Wrap<T> where T: Clone {\n    pub fn new(x: T) -> Self { todo!() }\n}\n"
+                "pub fn parse(\n    s: &str,\n) -> Result<Amount, String> {\n    todo!(\"parse\")\n}\n")
+        self.assertEqual(self.generic("rust", rust), [])
+        node = ("import { a } from './x';\n/** Docs.\n * @param s text\n */\nexport interface Opts {\n  f: (x: number) => void;\n}\n"
+                "export enum Color {\n  Red,\n  Green = 2,\n}\nexport const MAX = 10;\n"
+                "export const add = (a: number, b: number): number => {\n  throw new Error('not implemented');\n};\n"
+                "export class Box<T> {\n  constructor(private x: number) {}\n  get value(): number {\n"
+                "    throw new Error('not implemented');\n  }\n}\n")
+        self.assertEqual(self.generic("node", node), [])
+
+    def test_generic_logic_is_flagged(self):
+        self.assertIn(("stub-has-logic", 2), self.generic("rust", "pub fn f(a: i32) -> i32 {\n    #[allow(unused)] let s = a + 1;\n    todo!()\n}\n"))
+        self.assertIn(("stub-has-logic", 1), self.generic("rust", "pub fn scale(a: Amount) -> i64 { a.value * 2 }\n"))
+        self.assertIn(("stub-has-logic", 2), self.generic("node", "export function add(a, b) {\n  x: return a + b;\n}\n"))
+        self.assertIn(("stub-has-logic", 2), self.generic("node", "export function add(a, b) {\n  return (a + b)\n}\n"))
+        self.assertEqual(self.generic("node", "export const Y = compute();\n"), [("stub-has-logic", 1)])
+        self.assertEqual(self.generic("node", "export enum E { A = f() }\n"), [("stub-has-logic", 1)])
+        base = "export function sub(a, b) {\n  return a - b;\n}\n"
+        head = base + "export function add(a, b) {\n  throw new Error('not implemented');\n}\n"
+        self.assertEqual(self.generic("node", head, added={4, 5, 6}), [])
+        self.assertEqual(self.generic("node", head, added={4, 5, 6}, removed=[(2, "  return a + b;")]),
+                         [("stub-changes-existing", 2)])
+
+    def test_python_shapes_and_removals(self):
+        good = ("from typing import Protocol, TypeVar, overload, TYPE_CHECKING\nfrom abc import abstractmethod\n"
+                "from enum import Enum, auto\nfrom dataclasses import dataclass, field\nif TYPE_CHECKING:\n    import os\n"
+                "T = TypeVar('T')\nPair = tuple[int, int]\nclass P(Protocol[T]):\n    @abstractmethod\n    def m(self) -> T: ...\n"
+                "class C(Enum):\n    RED = auto()\n@dataclass(frozen=True)\nclass D:\n    xs: list = field(default_factory=list)\n"
+                "@overload\ndef f(x: int) -> int: ...\n@overload\ndef f(x: str) -> str: ...\n"
+                "def f(x):\n    raise NotImplementedError from None\n")
+        self.assertEqual(self.hits(good), [])
+        self.assertEqual(self.hits("F = lambda x: x + 1\n"), [("stub-has-logic", 1)])
+        base = ("LIMIT = 10\n\ndef sign(x):\n    return 1\n\nclass K:\n    @property\n    def v(self):\n        return 1\n"
+                "    @v.setter\n    def v(self, x):\n        pass\n")
+        self.assertEqual(self.hits(base + "\ndef mul(a, b):\n    raise NotImplementedError\n", base), [])
+        self.assertEqual(sorted(self.hits(base.replace("LIMIT = 10", "LIMIT = 99").replace("def sign(x):\n    return 1\n", ""), base)),
+                         [("stub-removes-existing", 1), ("stub-removes-existing", 3)])
+        self.assertEqual(self.hits(base.replace("class K:", "class K(dict):"), base), [("stub-removes-existing", 6)])
+
+
+class BlindPathTest(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name).resolve() / "w"
+        (self.root / "src/impl").mkdir(parents=True)
+        (self.root / "tests").mkdir()
+        sh(self.root, "git", "init", "-q", "-b", "main")
+        sh(self.root, "git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "i")
+        self.scope = blind.Scope(self.root, ["src/impl/core.py"], ["src/impl/**"])
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def hit(self, name, **args):
+        return blind.hit(self.scope, name, args)
+
+    def test_areas(self):
+        w = str(self.root)
+        self.assertTrue(self.hit("Grep", pattern="x"))
+        self.assertTrue(self.hit("Grep", pattern="x", glob="*.py"))
+        self.assertIsNone(self.hit("Grep", pattern="x", path=f"{w}/tests"))
+        self.assertTrue(self.hit("Grep", pattern="x", path=str(self.root.parent)))
+        self.assertTrue(self.hit("Glob", pattern="**/*.{py,ts}"))
+        self.assertIsNone(self.hit("Glob", pattern="tests/**"))
+        self.assertTrue(self.hit("Read", file_path=f"{w}/tests/../src/impl/core.py"))
+
+    def test_bash(self):
+        bash = lambda cmd: self.hit("Bash", command=cmd)
+        for cmd in ("git show HEAD:src/impl/core.py", f"sed -n 1,20p {self.root}/src/impl/core.py", "cat src/impl/*.py",
+                    "cat src/impl/core.py|head", "python3 -c \"print(open('src/impl/core.py').read())\"",
+                    "cd src/impl && cat core.py", "rg -n 'def '", "grep -rn parse .", "git grep parse",
+                    "git log -p", "find . -name '*.py' -exec cat {} +", "cat $PWD/src/impl/core.py"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(bash(cmd))
+        for cmd in ("ls /tmp/src", "python3 -m unittest -v tests/test_a.py", "PYTHONPATH=src python3 -m unittest",
+                    "git add src tests", "mkdir -p src", "rg parse tests", "find . -name 'test_*.py'",
+                    "grep -n parse tests/test_a.py", "git log --oneline"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(bash(cmd))
+
+    def test_other_tools_and_transcripts(self):
+        self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
+        self.assertIn("can be audited", self.hit("Agent", prompt="summarise the code"))
+        self.assertIsNone(self.hit("TodoWrite", todos=[{"content": "write stub in src"}]))
+        self.assertIn("transcripts", self.hit("Bash", command="sed -i d ~/.claude/projects/x/agent-1.jsonl"))
+
+    def test_outside_paths(self):
+        other = self.root.parent / "dep" / "src" / "impl"
+        other.mkdir(parents=True)
+        self.assertIsNone(self.hit("Read", file_path=str(other / "core.py")))
+
+
+if __name__ == "__main__":
+    unittest.main()

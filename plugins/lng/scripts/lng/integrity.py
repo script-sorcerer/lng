@@ -1,4 +1,356 @@
+import re
+from pathlib import Path
+
+from . import adapter as adapters
+from . import integrity_blind as blind
+from . import integrity_python as py
+from . import integrity_review as review
+from . import integrity_run as tr
+from . import integrity_split as split
+from . import integrity_static as st
+from . import packs, services
+from .common import load, matches
+
+REPORTS = tr.REPORTS
+STRICT = ("required", "mutation")
+EMPTY = {"results": {}, "complete": True, "rc": 0, "text": "", "ran": False}
+
+MESSAGES = {
+    "en": {
+        "tests_scope": "fix the tests inside the scope; never delete, skip or weaken a test to get green; ",
+        "static": "static test rules failed: {rules}",
+        "scratch": "could not build the throwaway worktree at the base",
+        "bootstrap": "the throwaway worktree at the base could not be prepared",
+        "incomplete": "could not read every test result ({where}, report {report}); fix the test command or its output",
+        "load": "test modules fail to load at the head: {ids}",
+        "no_tests_found": "no tests were found in {files}",
+        "deleted": "tests that existed at the base are gone: {ids}",
+        "p2p": "tests that passed at the base no longer pass: {ids}",
+        "no_new": "tests {mode}: no new test; write at least one that fails before the change",
+        "not_red": "new tests do not fail at the base for the right reason (an assertion, not an import, "
+                   "collection or compile error): {ids}",
+        "not_red_split": "new tests do not fail on the stubs for the right reason (an assertion or the stub's "
+                         "not-implemented, not an import, collection or compile error): {ids}",
+        "new_fail": "new tests do not pass at the head: {ids}",
+        "base_load": "test modules do not load in the throwaway worktree at the base: {ids}; the adapter's "
+                     "bootstrap must prepare a fresh worktree",
+        "upstream_missing": "the tests unit {unit} has no handed-off head",
+        "upstream_fail": "the tests from {units} do not pass: {ids}",
+        "blind": "the test author read the implementation: {n} tool calls on blind paths",
+        "blind_scope": "this transcript cannot be repaired: stop with `BLOCKED read blind paths`, the orchestrator "
+                       "starts a new test author; ",
+        "no_transcript": "the unit has blind paths but its transcript cannot be read: {path}",
+        "strays": "a tests unit changes only test files, its interface stubs and {trace}: {files}",
+        "stubs": "interface stubs must only raise not-implemented: {rules}",
+        "trace_bad": "the trace file {path} is {why}",
+        "trace_missing": "missing; this unit must write it",
+        "trace_gaps": "the trace from done criteria to tests has gaps",
+    },
+    "ru": {
+        "tests_scope": "исправь тесты внутри границ; никогда не удаляй, не пропускай и не ослабляй тест ради зелёного; ",
+        "static": "статические правила тестов не прошли: {rules}",
+        "scratch": "не удалось создать временный worktree на базе",
+        "bootstrap": "не удалось подготовить временный worktree на базе",
+        "incomplete": "не удалось прочитать все результаты тестов ({where}, отчёт {report}); исправь команду тестов или её вывод",
+        "load": "тестовые модули не загружаются на head: {ids}",
+        "no_tests_found": "в {files} не найдено ни одного теста",
+        "deleted": "тесты, которые были на базе, пропали: {ids}",
+        "p2p": "тесты, которые проходили на базе, больше не проходят: {ids}",
+        "no_new": "тесты {mode}: нет нового теста; нужен хотя бы один, который падает до изменения",
+        "not_red": "новые тесты не падают на базе по правильной причине (assertion, а не ошибка импорта, "
+                   "сбора или компиляции): {ids}",
+        "not_red_split": "новые тесты не падают на заглушках по правильной причине (assertion или not-implemented "
+                         "заглушки, а не ошибка импорта, сбора или компиляции): {ids}",
+        "new_fail": "новые тесты не проходят на head: {ids}",
+        "base_load": "тестовые модули не загружаются во временном worktree на базе: {ids}; bootstrap адаптера "
+                     "должен готовить свежий worktree",
+        "upstream_missing": "у единицы тестов {unit} нет переданного head",
+        "upstream_fail": "тесты из {units} не проходят: {ids}",
+        "blind": "автор тестов читал реализацию: {n} вызовов инструментов по скрытым путям",
+        "blind_scope": "этот транскрипт не исправить: остановись с `BLOCKED read blind paths`, оркестратор "
+                       "запустит нового автора тестов; ",
+        "no_transcript": "у единицы есть скрытые пути, но её транскрипт не читается: {path}",
+        "strays": "единица тестов меняет только тесты, заглушки интерфейса и {trace}: {files}",
+        "stubs": "заглушки интерфейса должны только бросать not-implemented: {rules}",
+        "trace_bad": "файл трассировки {path}: {why}",
+        "trace_missing": "его нет; эта единица должна его написать",
+        "trace_gaps": "в трассировке от критериев done к тестам есть пропуски",
+    },
+}
+
+
+def msg(lang, key, **kw):
+    table = MESSAGES.get(lang) or MESSAGES["en"]
+    return (table.get(key) or MESSAGES["en"][key]).format(**kw)
+
+
+def short(ids, limit=8):
+    ids = list(ids)
+    return ", ".join(ids[:limit]) + (f" (+{len(ids) - limit})" if len(ids) > limit else "")
+
+
+def problem(ctx, key, evidence="", **kw):
+    v = ctx.get("verdict") or {}
+    return {"reason": msg(ctx["lang"], key, **kw), "evidence": evidence,
+            "scope": msg(ctx["lang"], "tests_scope") + v.get("scope", "")}
+
+
+def config(adapter):
+    cfg = (adapter or {}).get("tests")
+    return cfg if isinstance(cfg, dict) and cfg.get("run") else None
+
+
+def pack_of(cfg):
+    pack = packs.load_pack(cfg["static"]) if cfg.get("static") else None
+    tests = dict((pack or {}).get("tests") or {})
+    tests["stubs"] = list(tests.get("stubs", [])) + list(cfg.get("stubs", []))
+    tests["test_patterns"] = cfg["patterns"]
+    if cfg.get("runnable"):
+        tests["runnable"] = cfg["runnable"]
+    return tests
+
+
+def survey(ctx, cfg, pack):
+    root, base, head = ctx["root"], ctx["unit"]["base"], ctx["head"]
+    at_base, at_head = tr.tree_files(root, base), tr.tree_files(root, head)
+    tests = [f for f in ctx["files"] if matches(f, cfg["patterns"])]
+    runnable = pack.get("runnable")
+
+    def pick(files):
+        return [f for f in files if not runnable or matches(f, runnable)]
+
+    return {"root": root, "base": base, "head": head, "at_base": at_base, "at_head": at_head, "tests": tests,
+            "old": pick([f for f in tests if f in at_base]), "new": pick([f for f in tests if f in at_head]),
+            "gone": [f for f in tests if f not in at_head], "code": [f for f in ctx["files"] if f not in tests]}
+
+
+def under_test(ctx, pack, info):
+    unit = ctx["unit"]
+    files = [i["file"] for i in unit.get("interface", [])] if unit.get("kind") == "tests" else info["code"]
+    files = [f for f in files if f in info["at_head"]]
+    if pack.get("ast") != "python":
+        return {f: [] for f in files}
+    return {f: py.top_symbols(tr.show(info["root"], info["head"], f)) for f in files}
+
+
+def static_rules(ctx, cfg, pack, info):
+    full = ctx["unit"]["tests"] in STRICT
+    found = st.hits(info["root"], info["base"], info["head"], info["tests"], ctx["files"],
+                    {"base": info["at_base"], "head": info["at_head"]}, under_test(ctx, pack, info), pack, full)
+    if found:
+        return problem(ctx, "static", evidence(found), rules=", ".join(sorted({x[0] for x in found})))
+    return None
+
+
+def outcomes(ids, results):
+    return "\n".join(f"{i}: {results.get(i, 'missing')}" for i in ids)
+
+
+class Unready(Exception):
+    pass
+
+
+def in_scratch(ctx, commit, groups, cfg, pack):
+    if not any(groups):
+        return [EMPTY for _ in groups]
+    with tr.scratch(ctx["root"], commit) as wt:
+        boot = services.bootstrap({**ctx, "root": str(wt), "cwd": str(wt)})
+        if boot:
+            raise Unready(boot)
+        return [tr.run(wt, files, cfg, pack) for files in groups]
+
+
+def runnable(files, pack):
+    return [f for f in files if not pack.get("runnable") or matches(f, pack["runnable"])]
+
+
+def upstream(ctx, cfg, pack, info):
+    unit = ctx["unit"]
+    if not unit.get("tests_from"):
+        return {}, []
+    state = load(Path(ctx["run_dir"]) / "state.json") or {"units": {}}
+    found, expected = {}, []
+    for t in unit["tests_from"]:
+        head = (state["units"].get(t) or {}).get("head")
+        contract = load(Path(ctx["unit_dir"]) / f"{t}.json") or {}
+        if not head or not contract.get("base"):
+            raise Unready(msg(ctx["lang"], "upstream_missing", unit=t))
+        names = tr.git(info["root"], "diff", "--no-renames", "--name-only", f"{contract['base']}...{head}").stdout.split("\n")
+        found[t] = runnable([f for f in names if f and matches(f, cfg["patterns"]) and f in info["at_head"]], pack)
+        expected += ((load(Path(ctx["unit_dir"]) / f"{t}.verdict.json") or {}).get("tests") or {}).get("new", [])
+    return found, expected
+
+
+def suite_files(ctx, cfg, pack, info, skip):
+    unit = ctx["unit"]
+    if unit.get("kind") == "tests":
+        return []
+    if any(c.get("suite") for c in adapters.select_checks(ctx["adapter"], ctx["files"], unit.get("checks", []))):
+        return []
+    tests = [f for f in sorted(info["at_head"]) if matches(f, cfg["patterns"]) and f not in skip]
+    return runnable(tests, pack)
+
+
+def unclean(res):
+    return res["ran"] and (not res["complete"] or any(o != "pass" for o in res["results"].values()))
+
+
+def runs(ctx, cfg, pack, info):
+    unit = ctx["unit"]
+    split = unit.get("kind") == "tests"
+    fresh = unit["tests"] in STRICT and not split and not unit.get("tests_from")
+    try:
+        up, expected = upstream(ctx, cfg, pack, info)
+        up_files = sorted({f for fs in up.values() for f in fs})
+        suite = suite_files(ctx, cfg, pack, info, set(info["new"]) | set(up_files))
+        head, above, whole = in_scratch(ctx, info["head"], [info["new"], up_files, suite], cfg, pack)
+        before = [f for f in suite if f in info["at_base"]] if unclean(whole) else []
+        base, whole_base = in_scratch(ctx, info["base"], [info["old"], before], cfg, pack)
+        cross = None
+        if fresh:
+            present = [f for f in info["tests"] if f in info["at_head"]]
+            graft = tr.graft(info["root"], info["base"], info["head"], present, info["gone"])
+            cross = in_scratch(ctx, graft, [info["new"]], cfg, pack)[0]
+    except Unready as e:
+        return problem(ctx, "bootstrap", str(e))
+    except RuntimeError as e:
+        return problem(ctx, "scratch", str(e))
+    table = {"base": base, "head": head, "tests at the base": cross, "upstream tests": above,
+            "suite at the head": whole, "suite at the base": whole_base}
+    for where, res in table.items():
+        if res and res["ran"] and not res["complete"]:
+            return problem(ctx, "incomplete", tr.output_tail(res), where=where, report=cfg.get("report", "junit"))
+    return (base_loads(ctx, base) or upstream_check(ctx, above, expected, up)
+            or suite_check(ctx, whole, whole_base) or judge(ctx, info, base, cross, head, split, fresh))
+
+
+def base_loads(ctx, base):
+    broken = tr.loads(base["results"])
+    return problem(ctx, "base_load", tr.output_tail(base), ids=short(broken)) if broken else None
+
+
+def upstream_check(ctx, above, expected, up):
+    if not up:
+        return None
+    results = above["results"]
+    bad = sorted(i for i, o in results.items() if o != "pass") + sorted(i for i in expected if i not in results)
+    if bad or not tr.real(results):
+        return problem(ctx, "upstream_fail", outcomes(bad, results) + "\n" + tr.output_tail(above),
+                       units=", ".join(up), ids=short(bad) or "-")
+    return None
+
+
+def suite_check(ctx, whole, whole_base):
+    now = whole["results"]
+    worse = sorted(i for i, o in tr.real(whole_base["results"]).items() if o == "pass" and now.get(i) != "pass")
+    if worse:
+        return problem(ctx, "p2p", outcomes(worse, now) + "\n" + tr.output_tail(whole), ids=short(worse))
+    return None
+
+
+def judge(ctx, info, base, cross, head, split, fresh):
+    old, now = tr.real(base["results"]), tr.real(head["results"])
+    broken = tr.loads(head["results"])
+    if broken:
+        return problem(ctx, "load", tr.output_tail(head), ids=short(broken))
+    gone = sorted(set(old) - set(now))
+    if gone:
+        return problem(ctx, "deleted", "\n".join(gone[:40]), ids=short(gone))
+    if info["new"] and head["ran"] and not now:
+        return problem(ctx, "no_tests_found", tr.output_tail(head), files=short(info["new"]))
+    worse = sorted(i for i, o in old.items() if o == "pass" and now.get(i) != "pass")
+    if worse:
+        return problem(ctx, "p2p", outcomes(worse, now) + "\n" + tr.output_tail(head), ids=short(worse))
+    new = sorted(set(now) - set(old))
+    first = (cross or EMPTY)["results"] if fresh else now
+    ctx["verdict"]["tests"] = {"mode": ctx["unit"]["tests"], "files": info["tests"], "new": new,
+                               "red_first": {i: first.get(i, "missing") for i in new}}
+    if (split or fresh) and not new:
+        return problem(ctx, "no_new", mode=ctx["unit"]["tests"])
+    if split:
+        bad = [i for i in new if now[i] not in tr.RIGHT]
+        if bad:
+            return problem(ctx, "not_red_split", outcomes(bad, now), ids=short(bad))
+    if fresh:
+        bad = [i for i in new if first.get(i) not in tr.RIGHT]
+        if bad:
+            return problem(ctx, "not_red", outcomes(bad, first) + "\n" + tr.output_tail(cross), ids=short(bad))
+        bad = [i for i in new if now[i] != "pass"]
+        if bad:
+            return problem(ctx, "new_fail", outcomes(bad, now) + "\n" + tr.output_tail(head), ids=short(bad))
+    return None
+
+
+def evidence(found, limit=40):
+    seen, lines = set(), []
+    for rule, f, n, text in found:
+        if (rule, f, n) not in seen:
+            seen.add((rule, f, n))
+            lines.append(f"{rule}: {f}:{n}: {text}"[:300])
+    return "\n".join(lines[:limit])
+
+
+def blind_audit(ctx, cfg, pack, info):
+    masks = ctx["unit"].get("blind")
+    if not masks:
+        return None
+    hits = blind.audit(ctx.get("transcript"), info["root"], info["at_head"] | info["at_base"], masks)
+    if hits is None:
+        return problem(ctx, "no_transcript", path=str(ctx.get("transcript")))
+    if hits:
+        found = problem(ctx, "blind", "\n".join(hits[:40]), n=len(hits))
+        found["scope"] = msg(ctx["lang"], "blind_scope") + (ctx.get("verdict") or {}).get("scope", "")
+        return found
+    return None
+
+
+def author_scope(ctx, cfg, pack, info):
+    trace = split.trace_path(cfg, ctx["unit"]["id"])
+    stray = split.strays(ctx["unit"], info, trace)
+    return problem(ctx, "strays", "\n".join(stray), trace=trace, files=short(stray)) if stray else None
+
+
+def stubs(ctx, cfg, pack, info):
+    found = split.stub_hits(info["root"], info["base"], info["head"], ctx["unit"], info, pack)
+    return problem(ctx, "stubs", evidence(found), rules=", ".join(sorted({x[0] for x in found}))) if found else None
+
+
+def trace_format(ctx, cfg, pack, info):
+    path = split.trace_path(cfg, ctx["unit"]["id"])
+    data, why = split.read_trace(info["root"], info["head"], path) if path in ctx["files"] else (
+        None, msg(ctx["lang"], "trace_missing"))
+    info["trace"] = data
+    return problem(ctx, "trace_bad", path=path, why=why) if why else None
+
+
+def trace_check(ctx, cfg, pack, info):
+    red_first = (ctx["verdict"].get("tests") or {}).get("red_first", {})
+    ctx["verdict"]["tests"]["trace"] = info["trace"]
+    gaps = split.trace_gaps(info["trace"], ctx["unit"]["done"], red_first)
+    known = "new tests: " + (", ".join(sorted(red_first)) or "-")
+    return problem(ctx, "trace_gaps", "\n".join(gaps[:40] + [known])) if gaps else None
+
+
+def steps(ctx):
+    if ctx["unit"].get("kind") == "tests":
+        return [blind_audit, author_scope, stubs, trace_format, static_rules, runs, trace_check]
+    return ([frozen] if ctx["unit"].get("tests_from") else []) + [static_rules, runs]
+
+
+def frozen(ctx, cfg, pack, info):
+    return review.frozen(ctx, info["root"], info["head"])
+
+
 def before_checks(ctx):
+    cfg = config(ctx["adapter"])
+    if cfg is None:
+        return None
+    pack = pack_of(cfg)
+    info = survey(ctx, cfg, pack)
+    for step in steps(ctx):
+        found = step(ctx, cfg, pack, info)
+        if found:
+            return found
     return None
 
 
@@ -7,16 +359,77 @@ def after_checks(ctx, results):
 
 
 def decide(ctx, v):
-    return "hold" if v.get("lane") == 3 else "green"
+    return review.decide(ctx, v, ctx["unit"].get("tests"))
+
+
+def strings(value):
+    return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
+
+
+def rule_packs():
+    return [n for n in packs.names() if (packs.load_pack(n) or {}).get("tests")]
+
+
+def validate_tests(tests):
+    errors = []
+    run = tests.get("run") or ""
+    report = tests.get("report", "junit")
+    if report not in REPORTS:
+        errors.append(f"tests.report: one of {', '.join(REPORTS)}")
+    if report == "junit" and "{report}" not in run:
+        errors.append("tests.run: report junit needs {report} in the command")
+    if report == "unittest" and not re.search(r"(^|\s)(-v|--verbose)(\s|$)", run):
+        errors.append("tests.run: report unittest needs -v, so every test is named")
+    if "static" in tests and tests["static"] not in rule_packs():
+        errors.append(f"tests.static: a pack with test rules ({', '.join(rule_packs())})")
+    if "timeout" in tests and (not isinstance(tests["timeout"], int) or tests["timeout"] <= 0):
+        errors.append("tests.timeout: a positive number of seconds")
+    if "heavy" in tests and not isinstance(tests["heavy"], bool):
+        errors.append("tests.heavy: true or false")
+    if "env" in tests and not (isinstance(tests["env"], dict) and all(isinstance(v, str) for v in tests["env"].values())):
+        errors.append("tests.env: an object of strings")
+    if "runnable" in tests and not strings(tests["runnable"]):
+        errors.append("tests.runnable: a list of masks for the test files the runner accepts")
+    if "file_arg" in tests and not (isinstance(tests["file_arg"], str) and re.search(r"\{(path|stem)\}", tests["file_arg"])):
+        errors.append("tests.file_arg: a template with {path} or {stem}")
+    if "trace" in tests and not (isinstance(tests["trace"], str) and "{unit}" in tests["trace"]):
+        errors.append("tests.trace: a path with {unit}")
+    if "author_model" in tests and not isinstance(tests["author_model"], str):
+        errors.append("tests.author_model: a model name")
+    return errors
 
 
 def validate_unit(unit, adapter):
-    return []
+    errors = []
+    cfg = config(adapter) or {}
+    mode, kind = unit.get("tests"), unit.get("kind", "impl")
+    done = unit.get("done")
+    if not isinstance(done, list) or not all(isinstance(d, str) and d.strip() for d in done) or len(set(done)) != len(done):
+        errors.append("done must be a list of distinct non-empty strings")
+    if kind == "tests" and mode not in STRICT:
+        errors.append("a tests unit needs tests required or mutation")
+    if kind == "tests" and cfg and unit.get("id"):
+        trace = split.trace_path(cfg, unit["id"])
+        scope = unit.get("scope") or []
+        if not matches(trace, scope):
+            errors.append(f"a tests unit writes its trace file {trace}: add it to scope")
+        for f in split.interface_files(unit) if isinstance(unit.get("interface"), list) else []:
+            if not matches(f, scope):
+                errors.append(f"interface file {f} must be in scope: the tests unit writes its stub")
+    if mode in STRICT and cfg:
+        if cfg.get("report", "junit") == "exit":
+            errors.append(f"tests {mode} needs a report that names each test (junit, unittest, libtest); "
+                          "exit cannot tell a failure from an import error")
+        if not cfg.get("static"):
+            errors.append(f"tests {mode} needs tests.static: the pack whose static test rules apply")
+    return errors
 
 
 def register(sub):
-    pass
+    review.register(sub)
 
 
 def approved(run_dir, unit_id, v):
-    return False
+    plan, adapter = load(Path(run_dir) / "plan.json") or {}, load(Path(run_dir) / "adapter.json") or {}
+    root = plan.get("integration_worktree")
+    return bool(root) and review.approved(run_dir, unit_id, v, root, adapter)

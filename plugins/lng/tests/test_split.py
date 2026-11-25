@@ -11,12 +11,20 @@ FILES = {"src/__init__.py": "", "src/calc.py": "def other():\n    return 1\n", "
          "lib/b.txt": "b\n", ".gitignore": ".fail-here\n__pycache__/\n"}
 
 
+TEST_ADD = ("import unittest\nfrom src.add import add\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+
+
+TRACE = '{"t done": ["tests.test_add.T.test_add"]}\n'
+
+
 def split_adapter():
     a = base_adapter()
     a["checks"] = {"guard": a["checks"]["guard"],
                    "suite": {"cmd": SUITE, "timeout": 60, "suite": True}}
     a["always"] = ["guard", "suite"]
-    a["tests"] = {"patterns": ["tests/**"], "run": "python3 -m unittest {files}", "report": "exit"}
+    a["tests"] = {"patterns": ["tests/**"], "run": "python3 -m unittest -v {files}", "report": "unittest",
+                  "static": "python"}
     return a
 
 
@@ -33,10 +41,10 @@ class SplitTest(Case):
         return json.loads(Path(d["prompt"].split()[1]).read_text())
 
     def test_tests_unit_hands_off_and_merges_with_implementation(self):
-        t = unit("t", ["tests/test_add.py", "src/add.py"], tests="required", kind="tests",
+        t = unit("t", ["tests/test_add.py", "src/add.py", ".lng/trace/t.json"], tests="required", kind="tests",
                  interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}])
         i = unit("i", ["src/add.py"], tests="required")
-        c = unit("c", ["lib/**"])
+        c = unit("c", ["lib/b.txt"])
         r = self.f.plan([t, i, c], [{"from": "t", "to": "i", "carries": "tests/test_add.py"}])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         first = {d["unit"]: d for d in self.f.dispatch()["dispatch"]}
@@ -44,9 +52,8 @@ class SplitTest(Case):
 
         wt_t = self.f.worker(self.contract(first["t"])["base"])
         self.f.commit(wt_t, "src/add.py", "def add(a, b):\n    raise NotImplementedError\n")
-        self.f.commit(wt_t, "tests/test_add.py",
-                      "import unittest\nfrom src.add import add\n\n\nclass T(unittest.TestCase):\n"
-                      "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+        self.f.commit(wt_t, "tests/test_add.py", TEST_ADD)
+        self.f.commit(wt_t, ".lng/trace/t.json", TRACE)
         self.assertEqual(self.f.gate(wt_t, first["t"]["prompt"], agent_type="lng:test-author").stdout.strip(), "")
         vt = self.f.verdict("t")
         self.assertEqual(vt["verdict"], "green", vt)
@@ -85,14 +92,15 @@ class SplitTest(Case):
         self.assertEqual(self.f.lng("final", "--run", "r1").returncode, 0)
 
     def test_implementation_editing_tests_is_red(self):
-        t = unit("t", ["tests/test_add.py", "src/add.py"], tests="required", kind="tests",
+        t = unit("t", ["tests/test_add.py", "src/add.py", ".lng/trace/t.json"], tests="required", kind="tests",
                  interface=[{"file": "src/add.py", "signatures": ["def add(a, b)"]}])
         i = unit("i", ["src/add.py"], tests="required")
         self.f.plan([t, i], [{"from": "t", "to": "i", "carries": "tests/test_add.py"}])
         d = self.f.dispatch()["dispatch"][0]
         wt = self.f.worker(self.contract(d)["base"])
         self.f.commit(wt, "src/add.py", "def add(a, b):\n    raise NotImplementedError\n")
-        self.f.commit(wt, "tests/test_add.py", "import unittest\n")
+        self.f.commit(wt, "tests/test_add.py", TEST_ADD)
+        self.f.commit(wt, ".lng/trace/t.json", TRACE)
         self.f.gate(wt, d["prompt"], agent_type="lng:test-author")
         self.f.lng("merge", "--run", "r1", "--unit", "t")
         di = self.f.dispatch()["dispatch"][0]

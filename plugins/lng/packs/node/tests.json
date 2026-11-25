@@ -1,0 +1,138 @@
+{
+  "report": "junit",
+  "run": "npx vitest run {files} --reporter=junit --outputFile={report}",
+  "runnable": [
+    "**/*.test.js",
+    "**/*.test.ts",
+    "**/*.test.jsx",
+    "**/*.test.tsx",
+    "**/*.test.mjs",
+    "**/*.spec.js",
+    "**/*.spec.ts",
+    "**/*.spec.jsx",
+    "**/*.spec.tsx",
+    "**/*.spec.mjs"
+  ],
+  "sources": [
+    "**/*.js",
+    "**/*.ts",
+    "**/*.jsx",
+    "**/*.tsx",
+    "**/*.mjs",
+    "**/*.cjs"
+  ],
+  "stubs": [
+    "throw new Error(\"not implemented\")",
+    "throw new Error('not implemented')"
+  ],
+  "stub_markers": [
+    "[Nn]ot implemented"
+  ],
+  "load_errors": [
+    "^(?:SyntaxError|ReferenceError)\\b",
+    "Cannot find module",
+    "Failed to load url",
+    "does not provide an export named",
+    "error TS\\d+",
+    "\\bis not a function\\b",
+    "\\bis not a constructor\\b",
+    "\\bis not defined\\b"
+  ],
+  "test_def": "^\\s*(?:it|test)(?:\\.\\w+)?\\s*\\(\\s*(['\"`])(?P<name>.+?)\\1",
+  "test_start": "^\\s*(?:it|test)(?:\\.\\w+)?\\s*\\(",
+  "assertion": "\\bexpect\\s*\\(|\\bassert\\b|\\.should\\b|\\bt\\.(?:is|not|deepEqual|true|false|throws|equal|ok|assert)\\b",
+  "module": "basename",
+  "mock": [
+    "\\b(?:jest|vi)\\.(?:mock|doMock|unstable_mockModule)\\(\\s*['\"`][^'\"`]*\\b{module}(?:\\.\\w+)?['\"`]",
+    "\\b(?:jest|vi)\\.spyOn\\(\\s*{module}\\b"
+  ],
+  "rules": [
+    {
+      "id": "only",
+      "pattern": "(?<![\\w.])(?:it|test|describe)(?:\\.\\w+)*\\.only\\b|(?<![\\w.])f(?:it|describe)\\s*\\("
+    },
+    {
+      "id": "skip",
+      "pattern": "(?<![\\w.])(?:it|test|describe)(?:\\.\\w+)*\\.(?:skip|skipIf|runIf|todo|fails)\\b|(?<![\\w.])x(?:it|describe|test)\\s*\\("
+    },
+    {
+      "id": "catch-all",
+      "pattern": "\\bcatch\\s*(?:\\([^)]*\\))?\\s*\\{"
+    },
+    {
+      "id": "trivial-assertion",
+      "pattern": "\\bexpect\\s*\\(\\s*(?:true|false|null|undefined|-?\\d+(?:\\.\\d+)?|'[^']*'|\"[^\"]*\")\\s*\\)|\\bassert(?:\\.ok)?\\s*\\(\\s*true\\s*\\)|\\bassert\\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\\s*\\(\\s*([^,()]+?)\\s*,\\s*\\1\\s*\\)"
+    }
+  ],
+  "snapshots": {
+    "patterns": [
+      "**/__snapshots__/**",
+      "**/*.snap"
+    ],
+    "max_updated": 3
+  },
+  "comment": "//",
+  "quotes": "'\"`",
+  "erase": [
+    "^\\s*import\\b(?:[^;'\\\"]|'[^']*'|\\\"[^\\\"]*\\\")*?['\\\"][^'\\\"\\n]*['\\\"]\\s*;?",
+    "^\\s*export\\s+(?:type\\s+)?\\{[^}]*\\}(?:\\s*from\\s*['\\\"][^'\\\"\\n]*['\\\"])?\\s*;?",
+    "^\\s*export\\s+\\*(?:\\s+as\\s+\\w+)?\\s+from\\s*['\\\"][^'\\\"\\n]*['\\\"]\\s*;?"
+  ],
+  "prefixes": [
+    "^(?:@[\\w.]+(?:\\([^)]*\\))?\\s*)+"
+  ],
+  "functions": [
+    "^(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?function\\b",
+    "^(?:(?:public|private|protected|static|readonly|async|override|abstract|get|set|declare)\\s+)*(?!(?:if|for|while|switch|catch|with|return|function|do|else|try|finally|new|await|typeof|throw|case|default|delete|void)\\b)[\\w$#]+\\s*[?!]?\\s*(?:<.*>)?\\s*\\(.*\\)\\s*(?::\\s*.+)?$",
+    "^(?:export\\s+)?(?:(?:const|let|var|public|private|protected|static|readonly)\\s+)*[\\w$#]+\\s*(?::\\s*.+)?=\\s*(?:async\\s+)?(?:\\(.*\\)|[\\w$]+)\\s*(?::\\s*.+)?=>$"
+  ],
+  "containers": [
+    "^(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:class|namespace|module)\\b"
+  ],
+  "records": [
+    "^(?:export\\s+)?(?:declare\\s+)?(?:const\\s+)?(?:interface|enum)\\b",
+    "^(?:export\\s+)?(?:declare\\s+)?type\\s+[\\w$]+\\s*(?:<.*>)?\\s*=.*$"
+  ],
+  "declarations": [
+    "^(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?function\\b[^=]*\\)(?:\\s*:\\s*.+)?$",
+    "^(?:export\\s+)?(?:declare\\s+)?type\\s+[\\w$]+.*=.+$",
+    "^(?:export\\s+)?(?:declare\\s+)?(?:const|let|var)\\s+[\\w$]+\\s*(?::\\s*[^=(]+)?(?:=\\s*(?:[-+]?\\d[\\d_.eExXa-fA-F]*n?|'[^']*'|\\\"[^\\\"]*\\\"|`[^`$]*`|true|false|null|undefined))?$",
+    "^(?:(?:public|private|protected|static|readonly|declare|abstract|override)\\s+)*[\\w$#]+[?!]?\\s*(?::\\s*[^=(]+)?(?:=\\s*(?:[-+]?\\d[\\d_.eExXa-fA-F]*n?|'[^']*'|\\\"[^\\\"]*\\\"|`[^`$]*`|true|false|null|undefined))?$",
+    "^(?:(?:public|private|protected|static|readonly|async|override|abstract|get|set|declare)\\s+)*(?!(?:if|for|while|switch|catch|with|return|function|do|else|try|finally|new|await|typeof|throw|case|default|delete|void)\\b)[\\w$#]+\\s*[?!]?\\s*(?:<.*>)?\\s*\\(.*\\)\\s*:\\s*.+$",
+    "^export\\s+default\\s+[\\w$]+$",
+    "^declare\\b"
+  ],
+  "empty": [
+    "^(?:(?:public|private|protected)\\s+)?constructor\\b"
+  ],
+  "computed": [
+    "(?<![=!<>])=(?![=>])(?!\\s*(?:-?\\d|['\\\"`]|true\\b|false\\b|null\\b))"
+  ],
+  "symbols": "braces",
+  "mutation": {
+    "tool": "stryker"
+  },
+  "raise_at": {
+    "pattern": "\\(((?:[A-Za-z]:)?[^\\s():]+\\.[cm]?[jt]sx?):\\d+:\\d+\\)|\\bat ((?:[A-Za-z]:)?/[^\\s():]+\\.[cm]?[jt]sx?):\\d+:\\d+",
+    "pick": "first"
+  },
+  "harness": [
+    "**/vitest.config.*",
+    "**/vitest.setup.*",
+    "**/jest.config.*",
+    "**/jest.setup.*",
+    "**/setupTests.*"
+  ],
+  "code_rules": [
+    {
+      "id": "test-framework-in-code",
+      "pattern": "\\bfrom\\s+['\"](?:vitest|@jest/globals|node:test)['\"]|\\brequire\\(\\s*['\"](?:vitest|@jest/globals|node:test)['\"]\\)|\\b(?:globalThis|global)\\.(?:expect|it|test|describe)\\s*=|\\bprocess\\.on\\(\\s*['\"](?:exit|beforeExit)['\"]"
+    }
+  ],
+  "harness_rules": [
+    {
+      "id": "test-outcome-hook",
+      "pattern": "\\b(?:globalThis|global)\\.(?:expect|it|test|describe)\\s*=|\\bpassWithNoTests\\b"
+    }
+  ]
+}
