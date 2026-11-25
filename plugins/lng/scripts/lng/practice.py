@@ -49,7 +49,7 @@ def validate_adapter(section):
             base, base_errors = load_layer(BASE_DIR, "base")
             base_ids = {e["id"] for e in base}
             errors += [f"practice: base catalog: {e}" for e in base_errors]
-        if item.get("id") not in base_ids:
+        if not isinstance(item.get("id"), str) or item["id"] not in base_ids:
             errors.append(f"{where}.id: {item.get('id')!r} is not a base entry")
     require = section.get("require", [])
     mechanical = [e for e in engines.ENGINES if e != "review"]
@@ -133,6 +133,10 @@ def entries_for(entries, paths):
 def _context(a):
     root = Path(a.root).resolve()
     adapter = load(root / ".claude" / "lng.json")
+    errors = validate_adapter((adapter or {}).get("practice")) if isinstance(adapter, dict) else []
+    if errors:
+        print("\n".join(f"{root / '.claude' / 'lng.json'}: {e}" for e in errors))
+        raise SystemExit(1)
     entries, errors = load_layers(root / PROJECT_DIR)
     if errors:
         print("\n".join(errors))

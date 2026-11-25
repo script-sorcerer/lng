@@ -28,14 +28,19 @@ def profiles():
     return result
 
 
+def _hit(path, mask):
+    """A file is matched by the glob; a mask (with * or ?) only has to overlap it. A [ is literal in both."""
+    return overlap(path, mask) if "*" in path or "?" in path else matches(path, [mask])
+
+
 def languages_of(path, table=None):
     """Profile names whose source masks can match `path` (a file or a mask such as a unit scope)."""
     table = profiles() if table is None else table
-    return {name for name, masks in table.items() if any(overlap(path, m) for m in masks)}
+    return {name for name, masks in table.items() if any(_hit(path, m) for m in masks)}
 
 
 def applies(entry, path, table=None):
-    if not any(overlap(path, p) for p in entry["paths"]) or matches(path, entry.get("exclude", [])):
+    if not any(_hit(path, p) for p in entry["paths"]) or matches(path, entry.get("exclude", [])):
         return False
     return entry["languages"] == ["any"] or bool(set(entry["languages"]) & languages_of(path, table))
 

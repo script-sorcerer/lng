@@ -276,6 +276,20 @@ class ForAndShowTest(PracticeCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("off: no compose", r.stdout)
 
+    def test_a_bracket_in_a_file_name_is_literal(self):
+        self.layer({"f.md": entry(uid="project.ts-only", languages=["node"], paths=["**/*.ts"], file="app/x.ts")})
+        self.assertEqual(self.ids("app/[id]/page.css"), [])
+        self.assertIn("project.ts-only", self.ids("app/[id]/page.ts"))
+        self.assertIn("project.ts-only", self.ids("app/**"))
+
+    def test_an_invalid_off_in_the_project_adapter_is_an_error(self):
+        path = self.f.repo / ".claude/lng.json"
+        path.write_text(json.dumps(dict(base_adapter(), practice={"off": [{"id": ["x"]}, {"reason": "r"}]})))
+        r = self.practice("for", "ci/up.sh")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("practice.off[0].reason: required", r.stdout)
+        self.assertIn("practice.off[1].id: None is not a base entry", r.stdout)
+
     def test_show_prints_the_entry(self):
         r = self.practice("show", "project.zeta")
         self.assertEqual(r.returncode, 0, r.stderr)
