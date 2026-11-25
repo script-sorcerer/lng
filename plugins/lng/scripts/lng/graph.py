@@ -534,8 +534,9 @@ def cmd_retry(a):
         die(f"{a.unit}: already merged; a fix is a new unit in the plan")
     old = load(rd / "units" / f"{a.unit}.json") or {}
     tip = base_for(plan, state, unit, out(plan["integration_worktree"], "rev-parse", "HEAD"))
-    changed = {k: x for k, x in contract(plan, unit, tip).items() if k != "base"} != {
-        k: x for k, x in old.items() if k != "base"}
+    derived = ("base", "practice")  # practice follows from the scope and the run's catalog copy
+    changed = {k: x for k, x in contract(plan, unit, tip).items() if k not in derived} != {
+        k: x for k, x in old.items() if k not in derived}
     if v.get("verdict") == "exhausted" and not changed:
         die(f"{a.unit}: exhausted; rewrite the unit in the plan (scope, split, inputs) and lng plan before lng retry")
     path = write_contract(rd, plan, unit, tip, keep_attempts=not changed)
