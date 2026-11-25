@@ -75,11 +75,28 @@ def validate(a):
     for name, s in services.items():
         if not isinstance(s, dict) or not isinstance(s.get("up"), str) or not isinstance(s.get("health"), str):
             errors.append(f"services.{name}: needs up and health commands")
+            continue
+        if "down" in s and (not isinstance(s["down"], str) or not s["down"].strip()):
+            errors.append(f"services.{name}.down: a non-empty command")
+        for field in ("timeout", "health_timeout"):
+            if field in s and (not isinstance(s[field], int) or isinstance(s[field], bool) or s[field] <= 0):
+                errors.append(f"services.{name}.{field}: a positive number of seconds")
+        if "shared" in s and not isinstance(s["shared"], bool):
+            errors.append(f"services.{name}.shared: true or false")
     boot = a.get("bootstrap", [])
     if isinstance(boot, dict):
         boot = [boot]
     if not isinstance(boot, list) or not all(isinstance(b, dict) and isinstance(b.get("cmd"), str) for b in boot):
         errors.append("bootstrap: a list of {when, cmd, creates}")
+        boot = []
+    for i, b in enumerate(boot):
+        if "when" in b and not _strings(b["when"]):
+            errors.append(f"bootstrap[{i}].when: a list of path masks")
+        if "creates" not in b and "when" not in b:
+            errors.append(f"bootstrap[{i}]: needs creates or when")
+        c = b.get("creates")
+        if "creates" in b and (not isinstance(c, str) or not c or c.startswith("/") or c == "." or ".." in c.split("/")):
+            errors.append(f"bootstrap[{i}].creates: a path inside the worktree")
     lanes = a.get("lanes") or {}
     for key in ("hold", "wide", "exclusive"):
         if key in lanes and not _strings(lanes[key]):

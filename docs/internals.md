@@ -52,9 +52,11 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 
 ## Services — `services.py`
 
-- `ensure(ctx, check)` → `None` or a problem text. Starts the check's services once per machine (shared by worktrees), waits for `health`.
-- `bootstrap(ctx)` → `None` or a problem text. Runs the adapter's `bootstrap` entries whose `when` matches and whose `creates` is missing in the worktree.
-- Stopping: only services lng started; the CLI subcommand is the ticket's choice.
+- `ensure(ctx, check)` → `None` or a problem text (the check fails red). For each service in `check["services"]`: run `health`; if unhealthy, take `~/.cache/lng/services/<name>-<hash of health>.lock` (flock, bounded wait), re-check, run `up`, write `<key>.json` (name, health, `down`, `timeout`, `cwd`, time), poll `health` until `health_timeout`. The key includes a hash of the health command, so two projects with the same service name do not share one record. A failing `up` writes no record and keeps an older one. `up` and `down` must return promptly with output redirected (a backgrounded daemon holding the pipe stalls until the timeout). A health timeout keeps the record, because `up` did run.
+- A service that is already healthy is never recorded, so `lng services stop` never touches it. Known limit: if lng started a service, a person stopped it and something else started it again, `stop` stops that one too.
+- Adapter keys per service: `up`, `health` (required), `down`, `timeout` (seconds for `up` and `down`, default 300), `health_timeout` (default 60), `shared`.
+- `lng services status` lists services lng started and their health. `lng services stop [--name N]` runs the recorded `down` in the recorded cwd (or `LNG_HOME` if that worktree is gone) under the same lock, then removes the record. A failed `down` or a missing `down` keeps the record and exits 1.
+- `bootstrap(ctx)` → `None` or a problem text. Entries are `{when, cmd, creates, ...}` (a dict or a list), run in `ctx["root"]`. With `creates`: runs when that path is missing and `when` matches a tracked file of the worktree (`git ls-files`; no `when` matches always); after the command `creates` must exist. This is the case for a fresh worktree: after `npm ci` is needed, `package-lock.json` is tracked but is not in the unit's diff, so matching changed files would never fire. Without `creates` there is no way to know whether it ran, so it runs only when a changed file of the unit matches `when`. Bootstrap timeout is 1800 s.
 
 ## Integrity — `integrity.py`
 
