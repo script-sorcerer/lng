@@ -7,6 +7,8 @@ the base entry's business (ticket 19), not this module's.
 """
 from pathlib import Path
 
+from .practice_engines import split_lines
+
 SUPPRESSION_ID = "lng.suppression-without-reason"
 MARK = "lng-allow:"
 CLOSERS = ("*/", "-->", "#}", "%}", "}}", "*)")
@@ -48,7 +50,7 @@ def collect(root, files, known):
         data = (Path(root) / rel).read_bytes()
         if MARK.encode() not in data:
             continue
-        for n, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+        for n, line in enumerate(split_lines(data.decode("utf-8", errors="replace")), 1):
             if MARK not in line:
                 continue
             ids, problems = parse_line(line, known)

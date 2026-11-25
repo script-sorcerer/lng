@@ -295,6 +295,19 @@ class SuppressionTest(Tree):
         self.assertEqual(msgs, ["lng-allow names no entry id"] + ["lng-allow: project.no-print has no reason"] * 2
                          + ["lng-allow names an unknown entry project.nope"])
 
+    def test_known_ids_cover_entries_left_out_of_the_scan(self):
+        self.repo({"src/a.py": "x = 1  # lng-allow: project.unverified not scanned on this machine\n"})
+        self.assertIn(suppress.SUPPRESSION_ID, scan.scan_all([make()], self.root, {}))
+        results = scan.scan_all([make()], self.root, {}, known_ids={"project.unverified"})
+        self.assertNotIn(suppress.SUPPRESSION_ID, results)
+
+    def test_line_numbers_count_newlines_only(self):
+        self.repo({"src/a.py": "x = 1\f# page\r\nprint(1)  # lng-allow: project.no-print form feed above\r\n\r\nprint(2)\n"})
+        r = scan.scan_all([make()], self.root, {})["project.no-print"]
+        self.assertEqual(self.lines(r), [("src/a.py", 4)])
+        self.assertEqual(r["findings"][0]["text"], "print(2)")
+        self.assertEqual([f["line"] for f in r["suppressed"]], [2])
+
     def test_malformed_markers_join_a_catalog_entry_of_that_id(self):
         self.repo({"src/a.py": "x = 1  # lng-allow: project.no-print\n"})
         own = make(uid=suppress.SUPPRESSION_ID.replace("lng.", "project."), rule={"regex": "nothing-matches"})

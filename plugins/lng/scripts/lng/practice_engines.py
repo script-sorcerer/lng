@@ -139,8 +139,17 @@ def scan(entry, root, files, applies, classified=None):
     return result
 
 
+def split_lines(text):
+    """Lines split on \\n only (a trailing \\r dropped), as compilers and linters count them; str.splitlines
+    would also split on form feed and U+2028 and shift every later line number."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
 def _read_lines(root, rel):
-    return (Path(root) / rel).read_bytes().decode("utf-8", errors="replace").splitlines()
+    return split_lines((Path(root) / rel).read_bytes().decode("utf-8", errors="replace"))
 
 
 def _pattern(entry, root, files, applies):
