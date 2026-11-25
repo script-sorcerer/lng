@@ -161,6 +161,10 @@ class GeneratorTest(unittest.TestCase):
             (">=", ">", "boundary"), ("&&", "||", "logic"), ("===", "!==", "equality"),
             ("log(a);", "", "call"), ("a", "undefined", "return")])
 
+    def test_python_arithmetic_is_binary_only(self):
+        found = gen.builtin("m.py", "def f(a, b):\n    return -a + b * g(-2)\n", {2}, PYTHON)
+        self.assertEqual([(m["old"], m["new"]) for m in found if m["kind"] == "arithmetic"], [("+", "-"), ("*", "/")])
+
     def test_ids_follow_content_not_line_numbers(self):
         a = gen.builtin("m.py", "def f(x):\n    return x > 0\n", {2}, PYTHON)
         b = gen.builtin("m.py", "\n\ndef f(x):\n    return x > 0\n", {4}, PYTHON)

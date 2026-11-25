@@ -290,7 +290,7 @@ The prototype on branch `spec/agent-loops-graphs` (`tools/loop/loop.py`, 20 test
 
 - Where is the scratch ref for `remote:ci` pushed, and which CI systems first (Gitea Actions for adam-ai, GitHub for the Revit plugin)?
 - The docs do not state the `subagent_type` string for a plugin agent in the Agent tool. `lng:worker` is the likely form; ticket 1 checks it.
-- Mapping a mutant to its enclosing public symbol needs per-stack symbol ranges. Which packs can do it cheaply (Python `ast`, Rust via `syn` or the compiler's JSON, TypeScript via the compiler API) is decided in ticket 11.
+- Mapping a mutant to its enclosing public symbol needs per-stack symbol ranges. Which packs can do it cheaply (Python `ast`, Rust via `syn` or the compiler's JSON, TypeScript via the compiler API) is decided in ticket 11. Decided: Python maps exactly through `ast` from the standard library. Rust needs no parser: cargo-mutants names the enclosing function of every mutant (`function.function_name` in `outcomes.json`). Node/TypeScript (Stryker) and the built-in mutator on brace languages use a best-effort brace matcher over the pack's declaration patterns; the compiler API would need Node at gate time and is not used. A mutant that cannot be mapped goes to the orchestrator, never to `T`.
 
 ## 14. Tickets
 

@@ -12,7 +12,7 @@ from .common import die, load, matches, now, run_dir, save, tail
 
 THRESHOLD = 0.8
 KILLED = ("killed", "timeout")
-KINDS = ("boundary", "comparison", "equality", "logic", "boolean", "constant", "return", "call", "other")
+KINDS = ("boundary", "comparison", "equality", "logic", "arithmetic", "boolean", "constant", "return", "call", "other")
 
 MESSAGES = {
     "en": {
@@ -20,6 +20,7 @@ MESSAGES = {
         "comparison": "a comparison operator changed",
         "equality": "an equality check was inverted",
         "logic": "a logical and/or was swapped",
+        "arithmetic": "an arithmetic operator was swapped",
         "boolean": "a boolean constant was flipped",
         "constant": "a numeric constant changed",
         "return": "the return value was replaced",
@@ -49,6 +50,7 @@ MESSAGES = {
         "comparison": "изменён оператор сравнения",
         "equality": "проверка равенства обращена",
         "logic": "логические и/или переставлены",
+        "arithmetic": "арифметический оператор заменён",
         "boolean": "логическая константа инвертирована",
         "constant": "изменена числовая константа",
         "return": "возвращаемое значение подменено",
@@ -253,7 +255,12 @@ def hand_back(ctx, owned):
     by_unit = {}
     for m in owned:
         by_unit.setdefault(m["owner"], []).append((m["symbol"], m["kind"] if m["kind"] in KINDS else "other"))
+    state = (load(Path(ctx["run_dir"]) / "state.json") or {}).get("units") or {}
     for t, items in by_unit.items():
+        st = state.get(t) or {}
+        if st.get("status") != "handed-off" or tr.git(ctx["root"], "merge-base", "--is-ancestor", st.get("head", ""),
+                                                      ctx["head"]).returncode:
+            continue
         path = Path(ctx["unit_dir"]) / f"{t}.verdict.json"
         v = load(path) or {"run": unit["run"], "unit": t}
         lines = [msg(lang, "symbol_line", symbol=s, what=msg(lang, k)) + (f" ({n})" if n > 1 else "")

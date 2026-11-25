@@ -9,11 +9,15 @@ from .integrity_static import code_part
 COMPARE = {">": ">=", ">=": ">", "<": "<=", "<=": "<", "==": "!=", "!=": "==", "===": "!==", "!==": "==="}
 BOUNDARY = {">", ">=", "<", "<="}
 EQUALITY = {"==", "!=", "===", "!=="}
+ARITH = {"+": "-", "-": "+", "*": "/", "/": "*"}
 LOGIC = {"and": "or", "or": "and", "&&": "||", "||": "&&"}
 BOOLS = {"True": "False", "False": "True", "true": "false", "false": "true"}
+SKIP = (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT)
+PY_WORDS = {"return", "and", "or", "not", "if", "else", "elif", "in", "is", "lambda", "yield", "await", "assert",
+            "while", "for", "del", "raise", "print"}
 INT = re.compile(r"\d+\Z")
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?\Z")
-OPS = re.compile(r"(?<![<>=!\-])(===|!==|>=|<=|==|!=|>|<)(?![<>=])|(&&|\|\|)")
+OPS = re.compile(r"(?<![<>=!\-])(===|!==|>=|<=|==|!=|>|<)(?![<>=])|(&&|\|\|)|(?<=[\w)\]] )([-+*/])(?= [\w(\[])")
 WORDS = re.compile(r"(?<![\w$.])(true|false|True|False|\d+)(?![\w$.])")
 RETURN = re.compile(r"^(\s*return\s+)(.*?)(\s*;?\s*)$")
 CALL = re.compile(r"^\s*[A-Za-z_$][\w$.]*\s*\(.*\)\s*;?\s*$")
@@ -35,6 +39,8 @@ def classify(old, new):
         return "logic"
     if pair <= set(BOOLS):
         return "boolean"
+    if pair <= set(ARITH):
+        return "arithmetic"
     if all(NUMBER.match(x) for x in pair):
         return "constant"
     return "other"
@@ -69,14 +75,16 @@ def char_col(line, byte_col):
 def py_tokens(path, text, lines, changed):
     found = []
     try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type not in SKIP]
     except (tokenize.TokenError, SyntaxError, IndentationError):
         return found
-    for tok in tokens:
+    for k, tok in enumerate(tokens):
         if tok.start[0] not in changed:
             continue
         s = tok.string
-        if tok.type == tokenize.OP and s in COMPARE and s not in ("===", "!=="):
+        if tok.type == tokenize.OP and s in ARITH and k and binary(tokens[k - 1]):
+            found.append(mutant(path, lines, tok.start, tok.end, s, ARITH[s], "arithmetic"))
+        elif tok.type == tokenize.OP and s in COMPARE and s not in ("===", "!=="):
             found.append(mutant(path, lines, tok.start, tok.end, s, COMPARE[s], classify(s, COMPARE[s])))
         elif tok.type == tokenize.NAME and s in ("True", "False", "and", "or"):
             new = BOOLS.get(s) or LOGIC[s]
@@ -84,6 +92,11 @@ def py_tokens(path, text, lines, changed):
         elif tok.type == tokenize.NUMBER and INT.match(s):
             found.append(mutant(path, lines, tok.start, tok.end, s, str(int(s) + 1), "constant"))
     return found
+
+
+def binary(prev):
+    return prev.type in (tokenize.NAME, tokenize.NUMBER, tokenize.STRING) and prev.string not in PY_WORDS or \
+        prev.string in (")", "]", "}")
 
 
 def span(lines, node):
@@ -110,7 +123,7 @@ def py_nodes(path, text, lines, changed):
 
 
 def python(path, text, changed):
-    lines = text.splitlines()
+    lines = text.split("\n")
     found = py_tokens(path, text, lines, changed) + py_nodes(path, text, lines, changed)
     return [m for m in found if viable_python(apply(text, m))]
 
@@ -148,7 +161,7 @@ def generic_line(path, n, line, lines, pack):
     found = []
     for m in OPS.finditer(code):
         s = m.group(0)
-        new = COMPARE.get(s) or LOGIC[s]
+        new = COMPARE.get(s) or LOGIC.get(s) or ARITH[s]
         found.append(mutant(path, lines, (n, m.start()), (n, m.end()), s, new, classify(s, new)))
     for m in WORDS.finditer(code):
         s = m.group(1)
@@ -175,7 +188,7 @@ def balanced(code):
 
 
 def generic(path, text, changed, pack):
-    lines = text.splitlines()
+    lines = text.split("\n")
     return [m for n in sorted(changed) if 0 < n <= len(lines) for m in generic_line(path, n, lines[n - 1], lines, pack)]
 
 
@@ -186,11 +199,11 @@ def builtin(path, text, changed, pack):
 
 
 def offset(lines, pos):
-    return sum(len(x) for x in lines[:pos[0] - 1]) + pos[1]
+    return sum(len(x) + 1 for x in lines[:pos[0] - 1]) + pos[1]
 
 
 def apply(text, m):
-    lines = text.splitlines(keepends=True)
+    lines = text.split("\n")
     a, b = offset(lines, m["start"]), offset(lines, m["end"])
     return text[:a] + m["new"] + text[b:]
 
@@ -230,7 +243,7 @@ def brace_end(lines, start, comment):
 
 
 def brace_chain(text, line, wanted, pack):
-    lines = (text or "").splitlines()
+    lines = (text or "").split("\n")
     decls = [re.compile(d) for d in pack.get("declarations", [])]
     found = []
     for name in wanted:
