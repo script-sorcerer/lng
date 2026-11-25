@@ -3,7 +3,7 @@ import importlib
 import sys
 
 CORE = ("gate", "graph", "adapter")
-OPTIONAL = ("integrity", "services", "setup", "runner_manual", "runner_ssh", "runner_ci", "mutation")
+OPTIONAL = ("integrity", "services", "setup", "runner_manual", "runner_ssh", "runner_ci", "mutation", "practice")
 
 
 def parser():
