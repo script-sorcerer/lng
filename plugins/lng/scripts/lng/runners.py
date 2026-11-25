@@ -88,8 +88,10 @@ def run_checks(ctx, checks, log_path, services=None, cache=None):
     results, failure = [], None
     with open(log_path, "a" if cache else "w") as log:
         for check in checks:
-            if cache and check["name"] in cache:
-                results.append(dict(cache[check["name"]], cached=True))
+            hit = (cache or {}).get(check["name"])
+            if hit and hit.get("cmd") == (check.get("cmd") or check.get("ask")) \
+                    and hit.get("runner", "local") == check.get("runner", "local"):
+                results.append(dict(hit, cached=True))
                 continue
             started = time.monotonic()
             try:

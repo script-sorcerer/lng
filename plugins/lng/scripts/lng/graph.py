@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 from . import adapter as adapters
-from . import integrity, runners
+from . import integrity, runners, services
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, msg, now, out, overlap,
                      run_dir, save)
 
@@ -56,6 +56,11 @@ def validate(plan, adapter=None):
             errors.append(f"edge {e.get('from')}->{e.get('to')}: unknown or the same unit")
         if not (e.get("carries") or "").strip():
             errors.append(f"edge {e.get('from')}->{e.get('to')}: carries is empty; name what crosses or drop the edge")
+    kinds = {u.get("id"): u.get("kind", "impl") for u in units}
+    for u in units:
+        if u.get("kind") == "tests" and not any(e.get("from") == u["id"] and kinds.get(e.get("to")) == "impl"
+                                                for e in edges):
+            errors.append(f"{u['id']}: a tests unit needs an edge to the implementation unit that receives its tests")
     if errors:
         return errors
     reach = reachability(ids, edges)
@@ -145,9 +150,12 @@ def cmd_plan(a):
     state = load(rd / "state.json") or {"start": out(integ, "rev-parse", "HEAD"), "units": {}}
     for u in plan["units"]:
         state["units"].setdefault(u["id"], {"status": "pending"})
-    for gone in set(state["units"]) - {u["id"] for u in plan["units"]}:
-        if state["units"][gone]["status"] == "pending":
+    for gone in sorted(set(state["units"]) - {u["id"] for u in plan["units"]}):
+        status = state["units"][gone]["status"]
+        if status != "merged":
             del state["units"][gone]
+            if status != "pending":
+                print(f"dropped {gone} (was {status}): stop its worker, its work will not be merged")
     save(rd / "plan.json", plan)
     save(rd / "adapter.json", adapter, readonly=True)
     save(rd / "state.json", state)
@@ -246,35 +254,39 @@ def cmd_next(a):
     adapter = load(rd / "adapter.json")
     tip = out(plan["integration_worktree"], "rev-parse", "HEAD")
     units = state["units"]
-    merged = {i for i, s in units.items() if s["status"] == "merged"}
-    busy = [i for i, s in units.items() if s["status"] in RUNNING]
+    ids = [u["id"] for u in plan["units"]]
+    busy = [i for i in ids if units[i]["status"] in RUNNING]
     edges = plan.get("edges") or []
     hits = plan.get("exclusive", {})
-    taken = {m for i, s in units.items() if active(s["status"]) for m in hits.get(i, [])}
+    holders = {i: set(hits.get(i, [])) for i in ids if active(units[i]["status"])}
     ready, held = [], []
     for u in plan["units"]:
         if units[u["id"]]["status"] != "pending":
             continue
-        if not all(satisfied(plan, units, e["from"]) for e in edges if e["to"] == u["id"]):
+        inputs = [e["from"] for e in edges if e["to"] == u["id"]]
+        if not all(satisfied(plan, units, i) for i in inputs):
             continue
-        if set(hits.get(u["id"], [])) & taken:
+        own_tests = {i for i in inputs if units[i]["status"] == "handed-off"}
+        blocking = set().union(*(m for i, m in holders.items() if i not in own_tests))
+        if set(hits.get(u["id"], [])) & blocking:
             held.append(u["id"])
             continue
         ready.append(u)
-        taken |= set(hits.get(u["id"], []))
+        holders[u["id"]] = set(hits.get(u["id"], []))
     picked = ready[:max(0, a.max - len(busy))]
     result = []
     for u in picked:
         try:
             base = base_for(plan, state, u, tip)
-        except ValueError as e:
+        except (ValueError, SystemExit) as e:
             print(f"{u['id']}: {e}", file=__import__("sys").stderr)
             continue
         units[u["id"]].update(status="working", base=base, dispatched=now())
         result.append(dispatch(u, write_contract(rd, plan, u, base), adapter))
+        save(rd / "state.json", state)
     save(rd / "state.json", state)
     print(json.dumps({"dispatch": result, "waiting": len(ready) - len(picked), "exclusive_wait": held, "busy": busy,
-                      "done": len(merged) == len(plan["units"])}, ensure_ascii=False, indent=2))
+                      "done": all(units[i]["status"] == "merged" for i in ids)}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -293,6 +305,8 @@ def cmd_collect(a):
         st["status"] = "no-verdict"
         line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
                 "Tell the worker once: finish: commit and stop, the gate will check.")
+    elif st["status"] in SETTLED:
+        line = settled_line(a, st)
     else:
         st["status"] = v["verdict"]
         lines = {
@@ -303,8 +317,7 @@ def cmd_collect(a):
                                      f"lng approve --run {a.run} --unit {a.unit} --quote \"<their words>\", then lng merge"),
             "interface-gap": lambda: (f"{a.unit}: mutants survived outside the tests unit's interface ({v['reason']}). "
                                       f"Extend the interface in the plan, lng plan, then lng retry --run {a.run} --unit <tests unit>"),
-            "manual-pending": lambda: (f"{a.unit}: {v['reason']}. Ask the person; they answer with "
-                                       f"lng evidence --run {a.run} --unit {a.unit} --check <name> --pass|--fail --note \"...\""),
+            "manual-pending": lambda: pending_line(a, v),
             "waiting-tests": lambda: f"{a.unit}: waiting for its tests unit to be green again: {v['reason']}",
             "exhausted": lambda: (f"{a.unit}: {MAX_ATTEMPTS} attempts without green: {v['reason']}. "
                                   "Rewrite the unit in the plan (scope, split), lng plan, then lng retry"),
@@ -316,6 +329,64 @@ def cmd_collect(a):
     save(rd / "state.json", state)
     print(line)
     return 0
+
+
+SETTLED = {"merged", "handed-off", "integration-red", "conflict"}
+
+
+def settled_line(a, st):
+    if st["status"] == "merged":
+        return f"{a.unit}: already merged at {st.get('merge', '')[:12]}"
+    if st["status"] == "handed-off":
+        return f"{a.unit}: tests handed off at {st.get('head', '')[:12]}; they merge with their implementation unit"
+    reason = (st.get("integration") or {}).get("reason") or "merge conflict with the integration branch"
+    return f"{a.unit}: {st['status']}: {reason}. Next: lng retry --run {a.run} --unit {a.unit}"
+
+
+def pending_line(a, v):
+    lines = [f"{a.unit}: {v['reason']}."]
+    for r in v.get("checks") or []:
+        if r.get("status") != "pending":
+            continue
+        if r.get("runner", "local") == "manual":
+            lines.append(f"  {r['name']}: ask the person: {r.get('cmd')}; with their answer: lng evidence --run {a.run} "
+                         f"--unit {a.unit} --check {r['name']} --pass|--fail --note \"...\"")
+        else:
+            lines.append(f"  {r['name']}: {r.get('note') or r.get('cmd')}")
+    lines.append(f"  Then: lng recheck --run {a.run} --unit {a.unit}")
+    return "\n".join(lines)
+
+
+def tests_problem(plan, state, unit, v):
+    for e in plan.get("edges") or []:
+        t_id = e["from"]
+        if e["to"] != unit["id"] or unit_of(plan, t_id).get("kind") != "tests":
+            continue
+        t = state["units"][t_id]
+        if t["status"] not in ("handed-off", "merged"):
+            return f"its tests unit {t_id} is {t['status']}: wait until it is handed off again, then lng retry --unit {unit['id']}"
+        if t["status"] == "handed-off" and git(plan["integration_worktree"], "merge-base", "--is-ancestor",
+                                               t["head"], v["head"]).returncode:
+            return (f"the tests of {t_id} changed after this unit was checked ({t['head'][:12]} is not in "
+                    f"{v['head'][:12]}): lng retry --unit {unit['id']}")
+    return None
+
+
+def integration_checks(plan, rd, adapter, unit, files, head, log):
+    integ = plan["integration_worktree"]
+    ctx = {"root": integ, "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
+    checks = [c for c in adapters.select_checks(adapter, files, (unit or {}).get("checks", []) if unit else
+                                                [c for u in plan["units"] for c in u.get("checks", [])])
+              if c.get("runner", "local") == "local"]
+    problem = services.bootstrap(ctx)
+    if problem:
+        return [{"name": "bootstrap", "cmd": "bootstrap", "rc": "bootstrap", "status": "fail"}], {
+            "name": "bootstrap", "evidence": problem}
+    try:
+        return runners.run_checks(ctx, checks, log, services=services.ensure)
+    finally:
+        git(integ, "reset", "-q", "--hard", "HEAD")
+        git(integ, "clean", "-fdq")
 
 
 def mergeable(rd, unit_id, v, approved_flag):
@@ -338,6 +409,11 @@ def cmd_merge(a):
     if not mergeable(rd, a.unit, v, a.approved):
         die(f"verdict {v['verdict']}: not mergeable" + (" (needs --approved after the person's yes)" if v["verdict"] == "hold" else ""))
     integ = plan["integration_worktree"]
+    if st["status"] == "merged":
+        die(f"{a.unit}: already merged")
+    blocker = tests_problem(plan, state, unit, v) if unit.get("kind") != "tests" else None
+    if blocker:
+        die(f"{a.unit}: not merged: {blocker}")
     if unit.get("kind") == "tests":
         st.update(status="handed-off", head=v["head"], handed=now())
         save(rd / "state.json", state)
@@ -358,25 +434,34 @@ def cmd_merge(a):
     merged_at = out(integ, "rev-parse", "HEAD")
     adapter = load(rd / "adapter.json")
     files = changed_files(integ, before, merged_at)
-    checks = [c for c in adapters.select_checks(adapter, files, unit.get("checks", []))
-              if c.get("runner", "local") == "local"]
-    ctx = {"root": integ, "head": merged_at, "unit": unit, "adapter": adapter, "run_dir": rd}
+
+    def undo():
+        if out(integ, "rev-parse", "HEAD") == merged_at:
+            git(integ, "reset", "-q", "--hard", before)
+            git(integ, "clean", "-fdq")
+            return True
+        return False
+
     try:
-        results, failure = runners.run_checks(ctx, checks, rd / "units" / f"{a.unit}.integration.log")
+        results, failure = integration_checks(plan, rd, adapter, unit, files, merged_at,
+                                              rd / "units" / f"{a.unit}.integration.log")
     except runners.Busy:
-        git(integ, "reset", "--hard", before)
+        if not undo():
+            die(f"{a.unit}: the heavy-check lock was busy and {integ} moved from {merged_at[:12]}: "
+                "the merge is NOT undone, check the integration branch by hand", 4)
         print(f"{a.unit}: the heavy-check lock was busy; merge undone, try lng merge again later")
         return 3
     if failure:
-        if out(integ, "rev-parse", "HEAD^1") == before and not out(integ, "status", "--porcelain"):
-            git(integ, "reset", "--hard", before)
         failed = results[-1]
         st.update(status="integration-red", integration={
             "reason": f"after the merge {failed['name']} failed: {failed['cmd']} (exit {failed['rc']})",
             "evidence": failure["evidence"]})
         save(rd / "state.json", state)
+        if not undo():
+            die(f"{a.unit}: {st['integration']['reason']}, and {integ} moved from {merged_at[:12]}: "
+                "the merge is NOT undone, check the integration branch by hand", 4)
         print(f"{a.unit}: merge undone, {st['integration']['reason']}. Next: lng retry --run {a.run} --unit {a.unit}")
-        return 1
+        return 5
     st.update(status="merged", merge=merged_at, approved=bool(a.approved) or None)
     for t_id in handed_tests(plan, state["units"], unit):
         state["units"][t_id].update(status="merged", merge=merged_at)
@@ -399,12 +484,19 @@ def cmd_retry(a):
         reason, evidence = st["integration"]["reason"], st["integration"]["evidence"]
     elif st["status"] == "conflict":
         reason, evidence = "merge conflict with the integration branch", ""
+    if st["status"] == "merged":
+        die(f"{a.unit}: already merged; a fix is a new unit in the plan")
+    old = load(rd / "units" / f"{a.unit}.json") or {}
     tip = base_for(plan, state, unit, out(plan["integration_worktree"], "rev-parse", "HEAD"))
-    path = write_contract(rd, plan, unit, tip)
+    changed = {k: x for k, x in contract(plan, unit, tip).items() if k != "base"} != {
+        k: x for k, x in old.items() if k != "base"}
+    if v.get("verdict") == "exhausted" and not changed:
+        die(f"{a.unit}: exhausted; rewrite the unit in the plan (scope, split, inputs) and lng plan before lng retry")
+    path = write_contract(rd, plan, unit, tip, keep_attempts=not changed)
     st.update(status="working", base=tip, retried=now())
     save(rd / "state.json", state)
     print("\n".join([
-        f"UNIT {a.unit}", f"VERDICT {v.get('verdict') or st['status']}", f"REASON {reason}",
+        f"LNG-UNIT: {path}", f"UNIT {a.unit}", f"VERDICT {v.get('verdict') or st['status']}", f"REASON {reason}",
         "EVIDENCE", evidence or "-",
         f"SCOPE {msg(lang, 'scope_line', masks=', '.join(unit['scope']))}",
         f"The contract is updated: {path}. Re-read it, run git merge {tip}, fix the cause, commit and finish.",
@@ -415,14 +507,17 @@ def cmd_retry(a):
 def cmd_final(a):
     rd, plan, state = plan_and_state(a.run)
     adapter = load(rd / "adapter.json")
-    open_units = [i for i, s in state["units"].items() if s["status"] != "merged"]
+    open_units = [u["id"] for u in plan["units"] if state["units"][u["id"]]["status"] != "merged"]
     integ = plan["integration_worktree"]
+    if out(integ, "status", "--porcelain"):
+        die(f"{integ}: uncommitted changes")
     head = out(integ, "rev-parse", "HEAD")
     files = changed_files(integ, state["start"], head)
-    extra = [c for u in plan["units"] for c in u.get("checks", [])]
-    checks = [c for c in adapters.select_checks(adapter, files, extra) if c.get("runner", "local") == "local"]
-    ctx = {"root": integ, "head": head, "unit": None, "adapter": adapter, "run_dir": rd}
-    results, failure = runners.run_checks(ctx, checks, rd / "final.log")
+    try:
+        results, failure = integration_checks(plan, rd, adapter, None, files, head, rd / "final.log")
+    except runners.Busy:
+        print("final: the heavy-check lock was busy; run lng final again later")
+        return 3
     report = {"at": now(), "head": head, "open": open_units, "lane": adapters.lane(adapter, files),
               "checks": results, "verdict": "green" if failure is None and not open_units else "red",
               "evidence": failure and failure["evidence"]}

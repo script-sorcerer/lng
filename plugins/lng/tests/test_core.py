@@ -195,7 +195,7 @@ class GateTest(Case):
         before = sh(self.f.integ, "git", "rev-parse", "HEAD")
         (self.f.integ / ".fail-here").write_text("")
         m = self.f.lng("merge", "--run", "r1", "--unit", "a")
-        self.assertEqual(m.returncode, 1, m.stdout + m.stderr)
+        self.assertEqual(m.returncode, 5, m.stdout + m.stderr)
         self.assertEqual(sh(self.f.integ, "git", "rev-parse", "HEAD"), before)
         self.assertEqual(self.f.state()["units"]["a"]["status"], "integration-red")
         retry = self.f.lng("retry", "--run", "r1", "--unit", "a").stdout

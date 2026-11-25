@@ -37,6 +37,7 @@ MESSAGES = {
         "tests_review": "lane {lane}: a person approves the tests before the implementation",
         "manual_pending": "waiting for manual evidence: {names}",
         "busy": "the heavy-check lock was busy for more than {secs} s",
+        "tree_moved": "the checks changed tracked files or HEAD, so they did not test the committed tree; make the commands leave tracked files alone (or commit what they generate) and finish again",
         "attempt": "attempt {n} of {max}",
         "fix_and_stop": "Fix only this, commit, and finish again: the gate re-checks when you stop.",
     },
@@ -62,6 +63,7 @@ MESSAGES = {
         "tests_review": "полоса {lane}: тесты одобряет человек до реализации",
         "manual_pending": "ждём ручного подтверждения: {names}",
         "busy": "замок тяжёлых проверок занят дольше {secs} с",
+        "tree_moved": "проверки изменили отслеживаемые файлы или HEAD, то есть проверили не закоммиченное дерево; пусть команды не трогают отслеживаемые файлы (или закоммитьте то, что они создают), и завершите снова",
         "attempt": "попытка {n} из {max}",
         "fix_and_stop": "Исправь только это, закоммить и заверши работу снова: gate перепроверит при остановке.",
     },
@@ -132,7 +134,7 @@ def load(path, default=None):
 def save(path, data, readonly=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     if path.exists() and readonly:
         path.chmod(0o644)

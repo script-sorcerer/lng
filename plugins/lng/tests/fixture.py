@@ -61,7 +61,13 @@ class Fixture:
         return subprocess.run([sys.executable, "-I", str(CLI), *args], input=stdin, capture_output=True,
                               text=True, env=self.env)
 
-    def plan(self, units, edges=(), run="r1"):
+    def plan(self, units, edges=(), run="r1", companions=True):
+        units, edges = list(units), list(edges)
+        if companions:
+            for u in list(units):
+                if u.get("kind") == "tests" and not any(e["from"] == u["id"] for e in edges):
+                    units.append(unit(f"{u['id']}-impl", [f"impl/{u['id']}/**"]))
+                    edges.append({"from": u["id"], "to": f"{u['id']}-impl", "carries": "the tests"})
         path = self.tmp / f"plan-{run}.json"
         path.write_text(json.dumps({"run": run, "integration_worktree": str(self.integ),
                                     "adapter": str(self.adapter_path), "units": units, "edges": list(edges)}))

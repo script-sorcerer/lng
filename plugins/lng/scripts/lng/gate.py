@@ -116,13 +116,26 @@ def evaluate(ctx, cache=None):
         v.update(verdict="manual-pending", reason=msg(ctx["lang"], "manual_pending", names=", ".join(waiting)))
         return v
     problem = integrity.after_checks(ctx, results)
-    if problem:
+    if problem and problem.get("verdict") != "hold":
         return red(problem)
     v["verdict"] = integrity.decide(ctx, v)
+    if problem:
+        if v["verdict"] != "tests-review":
+            return red(problem)
+        v["why"] = f"{v.get('why')}; {problem['reason']}"
+        v["evidence"] = problem.get("evidence", "")
+    if not tree_unchanged(ctx):
+        return red({"reason": msg(ctx["lang"], "tree_moved"), "evidence": out(ctx["root"], "status", "--porcelain")[:3000]})
     v["reason"] = v.get("why") or {"hold": msg(ctx["lang"], "hold"),
                    "tests-review": msg(ctx["lang"], "tests_review", lane=unit.get("planned_lane", v["lane"]))
                    }.get(v["verdict"], msg(ctx["lang"], "all_passed"))
     return v
+
+
+def tree_unchanged(ctx):
+    root = ctx["root"]
+    return (out(root, "rev-parse", "HEAD") == ctx["head"]
+            and not out(root, "status", "--porcelain", "--untracked-files=no"))
 
 
 def return_text(v, lang):
@@ -192,7 +205,8 @@ def finish(ctx, base_v, cache=None):
     except runners.Busy:
         partial = ctx.get("verdict") or {}
         v = {**base_v, "verdict": "busy", "reason": msg(lang, "busy", secs=runners.LOCK_WAIT),
-             **{k: partial[k] for k in ("worktree", "head", "files", "lane", "checks", "kind") if k in partial}}
+             **{k: partial[k] for k in ("worktree", "head", "files", "lane", "checks", "kind") if k in partial},
+             **({"transcript": ctx["transcript"]} if ctx.get("transcript") else {})}
         save(verdict_path(unit_dir, unit["id"]), v)
         return v
     v["agent_id"] = base_v.get("agent_id")
@@ -224,7 +238,8 @@ def resume(run_dir, unit_id):
            "run_dir": run_dir, "unit_dir": unit_dir,
            "agent_type": "lng:test-author" if unit.get("kind") == "tests" else "lng:worker",
            "transcript": old.get("transcript"), "event": {}}
-    cache = {"head": old["head"], "passed": {r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
+    cache = {"head": old["head"], "passed": {r["name"]: r for r in old.get("checks", [])
+                                             if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
     base_v = {"run": unit["run"], "unit": unit_id, "attempt": attempt, "at": now(), "agent_id": old.get("agent_id")}
     v = finish(ctx, base_v, cache)
     trace(decision=v["verdict"], unit=unit_id, attempt=attempt, reason=v.get("reason"), resumed=True)
