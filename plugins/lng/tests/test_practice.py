@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import stat
 import unittest
 
@@ -141,6 +142,7 @@ class VerifyTest(PracticeCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("Before: lib/x.py is outside the entry's paths", r.stdout)
 
+    @unittest.skipIf(shutil.which("ast-grep") or shutil.which("sg"), "ast-grep is installed")
     def test_review_is_not_verified_and_missing_engine_is_skipped_unless_required(self):
         self.layer({"r.md": entry(uid="project.r", engine="review", severity="review", rule=None),
                     "s.md": entry(uid="project.s", engine="structural",
@@ -148,7 +150,7 @@ class VerifyTest(PracticeCase):
         r = self.practice("verify")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("review   project.r", r.stdout)
-        self.assertIn("skipped  project.s  engine structural is not available", r.stdout)
+        self.assertIn("skipped  project.s  ast-grep not installed", r.stdout)
         self.assertEqual(self.adapter_check().returncode, 0)
         r = self.adapter_check(dict(base_adapter(), practice={"require": ["structural"]}))
         self.assertEqual(r.returncode, 1)

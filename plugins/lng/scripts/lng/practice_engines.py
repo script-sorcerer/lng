@@ -1,11 +1,13 @@
-"""Practice engines: rule shapes, the scan registry, verify and its cache (spec 13.3, 13.4)."""
+"""Practice engines: rule shapes, the scanners, file skipping, verify and its cache (spec 13.3, 13.4)."""
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
-from . import common
+from . import common, runners
 
 ENGINES = ("pattern", "structural", "command", "review")
 FLAGS = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL, "x": re.VERBOSE}
@@ -52,11 +54,14 @@ def _structural_rule(rule):
 
 
 def _command_rule(rule):
-    errors = _keys(rule, ("cmd", "parse"))
+    errors = _keys(rule, ("cmd", "parse"), ("timeout",))
     if errors:
         return errors
     if not isinstance(rule["cmd"], str) or not rule["cmd"].strip():
         errors.append("rule.cmd: a non-empty command")
+    t = rule.get("timeout", 600)
+    if not isinstance(t, (int, float)) or isinstance(t, bool) or t <= 0:
+        errors.append("rule.timeout: a positive number of seconds")
     return errors + _regex("rule.parse", rule["parse"], groups=("file", "line", "msg"))
 
 
@@ -78,12 +83,14 @@ def pattern_flags(letters):
     return value
 
 
-# The scan registry. A scanner is fn(entry, root, files, applies) -> {"status": "ok"|"skipped", "reason"?,
-# "findings": [{"file", "line", "text"}]}. `files` are paths relative to `root` chosen by the caller (the
-# examples for verify, the tracked files for the gate); `applies(entry, path)` filters them by paths,
-# exclude and languages. Ticket 16 registers `structural` and `command` here and adds file skipping rules.
+# The scan registry. A scanner is fn(entry, root, files, applies) -> {"status": "ok"|"skipped"|"error",
+# "reason"?, "findings": [{"file", "line", "text", "msg"?}]}. `scan` hands it only the eligible files: those
+# the caller chose (the examples for verify, the tracked files for the gate) that `applies(entry, path)`
+# accepts and that are not skipped (symlinks, binary, over MAX_BYTES). `text` is the source line at
+# file:line, which is what a finding key and a suppression look at; `msg` is the tool's message.
 SCANNERS = {}
 VERSIONS = {}
+MAX_BYTES = 1 << 20
 
 
 def register(engine, fn, version):
@@ -91,11 +98,49 @@ def register(engine, fn, version):
     VERSIONS[engine] = version
 
 
-def scan(entry, root, files, applies):
+def classify(root, files):
+    """(readable, skipped) of `files` under `root`. Skipped: symlinks, files over 1 MiB, files with a NUL byte.
+    A path that is missing or not a regular file (a submodule) is in neither list."""
+    root = Path(root)
+    readable, skipped = [], []
+    for rel in files:
+        path = root / rel
+        if path.is_symlink():
+            skipped.append(rel)
+            continue
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > MAX_BYTES:
+                skipped.append(rel)
+                continue
+            data = path.read_bytes()
+        except OSError:
+            skipped.append(rel)
+            continue
+        (skipped if b"\0" in data else readable).append(rel)
+    return readable, skipped
+
+
+def scan(entry, root, files, applies, classified=None):
+    """Runs the entry's scanner over the eligible files. `classified` is a (readable, skipped) pair from
+    `classify` when the caller shares one across entries. The result carries `skipped_files`: the skipped
+    files the entry applies to."""
+    root = Path(root)
+    readable, skipped = classified if classified is not None else classify(root, files)
+    count = sum(1 for rel in skipped if applies(entry, rel))
     fn = SCANNERS.get(entry["engine"])
     if fn is None:
-        return {"status": "skipped", "reason": f"engine {entry['engine']} is not available", "findings": []}
-    return fn(entry, Path(root), files, applies)
+        return {"status": "skipped", "reason": f"engine {entry['engine']} is not available", "findings": [],
+                "skipped_files": count}
+    result = fn(entry, root, [rel for rel in readable if applies(entry, rel)], applies)
+    result.setdefault("findings", [])
+    result["skipped_files"] = count
+    return result
+
+
+def _read_lines(root, rel):
+    return (Path(root) / rel).read_bytes().decode("utf-8", errors="replace").splitlines()
 
 
 def _pattern(entry, root, files, applies):
@@ -103,17 +148,166 @@ def _pattern(entry, root, files, applies):
     regex = re.compile(rule["regex"], pattern_flags(rule.get("flags", "")))
     findings = []
     for rel in files:
-        path = root / rel
-        if not applies(entry, rel) or path.is_symlink() or not path.is_file():
-            continue
-        text = path.read_bytes().decode("utf-8", errors="replace")
-        for n, line in enumerate(text.splitlines(), 1):
+        for n, line in enumerate(_read_lines(root, rel), 1):
             if regex.search(line):
                 findings.append({"file": rel, "line": n, "text": line})
     return {"status": "ok", "findings": findings}
 
 
-register("pattern", _pattern, 1)
+def _relative(root, reported):
+    """A tool's file path as a root-relative posix path, or None when it points outside the root."""
+    reported = reported.strip()
+    path = Path(reported)
+    if path.is_absolute():
+        try:
+            return path.resolve().relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            return None
+    parts = [p for p in reported.replace("\\", "/").split("/") if p not in ("", ".")]
+    return "/".join(parts) if parts and ".." not in parts else None
+
+
+class _Lines:
+    """Source lines of eligible files, read once each, for the `text` of a tool's finding."""
+
+    def __init__(self, root):
+        self.root, self.cache = root, {}
+
+    def at(self, rel, n, fallback):
+        if rel not in self.cache:
+            try:
+                self.cache[rel] = _read_lines(self.root, rel)
+            except OSError:
+                self.cache[rel] = []
+        lines = self.cache[rel]
+        return lines[n - 1] if 1 <= n <= len(lines) else fallback
+
+
+def parse_command(output, root, files, parse):
+    """(findings, parsed): every output line that `parse` matches with a numeric line; findings keep only
+    the eligible `files`. `parsed` counts the matches before that filter."""
+    regex = re.compile(parse) if isinstance(parse, str) else parse
+    eligible, lines = set(files), _Lines(root)
+    findings, parsed = [], 0
+    for raw in output.splitlines():
+        m = regex.search(raw)
+        if not m:
+            continue
+        try:
+            n = int(m.group("line"))
+        except (TypeError, ValueError):
+            continue
+        parsed += 1
+        rel = _relative(root, m.group("file") or "")
+        if rel in eligible:
+            msg = (m.group("msg") or "").strip()
+            findings.append({"file": rel, "line": n, "text": lines.at(rel, n, msg), "msg": msg})
+    return findings, parsed
+
+
+def _command(entry, root, files, applies):
+    rule = entry["rule"]
+    timeout = rule.get("timeout", 600)
+    try:
+        rc, output = runners.shell(rule["cmd"], str(root), timeout=timeout)
+    except OSError as e:
+        return {"status": "skipped", "reason": f"command cannot start: {e}", "findings": []}
+    except UnicodeDecodeError as e:
+        return {"status": "error", "reason": f"command output is not text: {e}", "findings": []}
+    output = output or ""
+    if rc == "timeout":
+        return {"status": "error", "reason": f"command timed out after {timeout} s: {common.tail(output, 5)}",
+                "findings": []}
+    findings, parsed = parse_command(output, root, files, rule["parse"])
+    if rc in (126, 127) and not parsed:
+        return {"status": "skipped", "reason": f"command cannot start (exit {rc}): {common.tail(output, 5)}",
+                "findings": []}
+    if rc != 0 and not parsed:
+        shown = common.tail(output, 5).strip() or "no output"
+        return {"status": "error", "reason": f"command exit {rc} with no parsable finding: {shown}",
+                "findings": []}
+    return {"status": "ok", "findings": findings}
+
+
+def ast_grep():
+    """The ast-grep binary, or None. `sg` counts only when `--version` names ast-grep: on Linux `sg` is
+    usually shadow-utils' switch-group command."""
+    found = shutil.which("ast-grep")
+    if found:
+        return found
+    found = shutil.which("sg")
+    if not found:
+        return None
+    try:
+        r = subprocess.run([found, "--version"], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return found if "ast-grep" in (r.stdout + r.stderr).lower() else None
+
+
+def parse_structural(output, root, files, rule_id=None):
+    """Findings from ast-grep's `--json=stream` output (one JSON match per line). ast-grep's line numbers
+    are 0-based. Raises ValueError on a line that is not a JSON match object."""
+    eligible, lines = set(files), _Lines(root)
+    findings = []
+    for raw in output.splitlines():
+        if not raw.strip():
+            continue
+        item = json.loads(raw)
+        if not isinstance(item, dict) or "file" not in item or "range" not in item:
+            raise ValueError(f"not an ast-grep match: {raw[:200]}")
+        if rule_id and item.get("ruleId") not in (None, rule_id):
+            continue
+        rel = _relative(root, item["file"])
+        if rel not in eligible:
+            continue
+        n = int(item["range"]["start"]["line"]) + 1
+        spanned = (item.get("lines") or item.get("text") or "").splitlines()
+        msg = item.get("message") or item.get("text") or ""
+        findings.append({"file": rel, "line": n, "text": lines.at(rel, n, spanned[0] if spanned else msg),
+                         "msg": msg})
+    return findings
+
+
+AST_GREP_CHUNK = 200
+AST_GREP_TIMEOUT = 600
+
+
+def _structural(entry, root, files, applies):
+    binary = ast_grep()
+    if binary is None:
+        return {"status": "skipped", "reason": "ast-grep not installed", "findings": []}
+    rule = entry["rule"]
+    # JSON is YAML, so the rule goes inline as JSON. Severity warning keeps the exit code 0 on matches.
+    inline = json.dumps({"id": entry["id"], "language": rule["language"], "severity": "warning",
+                         "message": entry.get("title", entry["id"]), "rule": rule["rule"]})
+    findings = []
+    for i in range(0, len(files), AST_GREP_CHUNK):
+        chunk = files[i:i + AST_GREP_CHUNK]
+        try:
+            r = subprocess.run([binary, "scan", "--inline-rules", inline, "--json=stream", *chunk], cwd=root,
+                               capture_output=True, text=True, errors="replace", timeout=AST_GREP_TIMEOUT,
+                               stdin=subprocess.DEVNULL)
+        except OSError as e:
+            return {"status": "skipped", "reason": f"ast-grep cannot start: {e}", "findings": []}
+        except subprocess.TimeoutExpired:
+            return {"status": "error", "reason": f"ast-grep timed out after {AST_GREP_TIMEOUT} s", "findings": []}
+        try:
+            found = parse_structural(r.stdout, root, chunk, entry["id"])
+        except (ValueError, KeyError, TypeError) as e:
+            return {"status": "error", "reason": f"ast-grep output: {e}: {common.tail(r.stderr, 5)}",
+                    "findings": []}
+        if r.returncode != 0 and not found:
+            shown = common.tail(r.stderr or r.stdout, 5).strip() or "no output"
+            return {"status": "error", "reason": f"ast-grep exit {r.returncode}: {shown}", "findings": []}
+        findings += found
+    return {"status": "ok", "findings": findings}
+
+
+register("pattern", _pattern, 2)
+register("structural", _structural, 1)
+register("command", _command, 1)
 
 
 def _cache_path(entry, profiles):
@@ -132,7 +326,7 @@ def verify_entry(entry, applies, profiles):
     if hit and hit.get("status") in ("pass", "fail"):
         return dict(hit, id=entry["id"], cached=True)
     result = _run(entry, applies)
-    if result["status"] in ("pass", "fail"):
+    if result["status"] in ("pass", "fail") and not result.pop("transient", False):
         common.save(cache, {k: v for k, v in result.items() if k != "id"})
     return result
 
@@ -159,6 +353,10 @@ def _run(entry, applies):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(ex["text"])
             r = scan(entry, root, [ex["file"] for ex in entry["sections"][section]], applies)
+        if r["status"] == "error":
+            # A scanner error is never a pass. It may be transient (a timeout), so it is not cached.
+            return {"id": uid, "status": "fail", "reason": f"{section}: {r.get('reason', 'error')}",
+                    "transient": True}
         if r["status"] != "ok":
             return {"id": uid, "status": "skipped", "reason": r.get("reason", "skipped")}
         counts[section] = r["findings"]
