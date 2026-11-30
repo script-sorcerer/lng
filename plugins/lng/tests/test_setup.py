@@ -7,7 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fixture import CLI, sh
+from fixture import CLI, PLUGIN, sh
+
+sys.path.insert(0, str(PLUGIN / "scripts"))
+
+from lng import setup as lng_setup  # noqa: E402
 
 OK = "import sys\nsys.exit(0)\n"
 FAIL = "import sys\nprint('boom: broken on clean HEAD')\nsys.exit(1)\n"
@@ -547,6 +551,42 @@ class CalibrateTest(unittest.TestCase):
         written = json.loads((root / ".claude/lng.json").read_text())
         self.assertEqual(list(written["checks"]), ["a"])
 
+    def test_a_long_check_with_a_faster_one_on_its_paths_becomes_final(self):
+        root = make_repo(Path(self.t.name), {"src/a.txt": "a\n", "docs/b.txt": "b\n"})
+        adapter = {"version": 1, "checks": {"quick": {"cmd": "true", "when": ["src/**"]},
+                                            "long": {"cmd": "sleep 0.6", "when": ["src/**"]},
+                                            "alone": {"cmd": "sleep 0.6", "when": ["docs/**"]}}}
+        r, out = self.calibrate(root, adapter, "--final-secs", "0.3", "--heavy-secs", "100")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        checks = json.loads(out.read_text())["checks"]
+        self.assertTrue(checks["long"]["final"])
+        self.assertNotIn("final", checks["alone"], "no faster check watches docs/: it stays at the gate")
+        self.assertNotIn("final", checks["quick"])
+        self.assertRegex(r.stdout, r"long: ok \(0\.\ds\) final\n")
+        self.assertRegex(r.stdout, r"alone: ok \(0\.\ds\) gate\n")
+        self.assertEqual(lng("adapter", "check", str(out)).stdout.count("warning:"), 0)
+
+    def test_the_longest_gate_checks_are_deferred_until_the_rest_fit_the_hook(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        adapter = {"version": 1, "checks": {"a": {"cmd": "sleep 0.6", "when": ["**"]},
+                                            "b": {"cmd": "sleep 0.3", "when": ["**"]},
+                                            "c": {"cmd": "true", "when": ["**"]}}}
+        r, out = self.calibrate(root, adapter, "--hook-secs", "0.5", "--heavy-secs", "100")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        checks = json.loads(out.read_text())["checks"]
+        self.assertEqual([n for n, c in checks.items() if c.get("defer")], ["a"])
+        self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) deferred\n")
+        self.assertRegex(r.stdout, r"b: ok \(0\.\ds\) gate\n")
+
+    def test_default_thresholds_leave_quick_checks_at_the_gate(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        adapter = {"version": 1, "checks": {"a": {"cmd": "sleep 0.6", "when": ["**"]},
+                                            "b": {"cmd": "true", "when": ["**"]}}}
+        r, out = self.calibrate(root, adapter)
+        checks = json.loads(out.read_text())["checks"]
+        self.assertEqual(checks["a"], {"cmd": "sleep 0.6", "when": ["**"], "heavy": True})
+        self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) gate, heavy\n")
+
     def test_stdout_gets_the_adapter_without_out(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
         path = Path(self.t.name) / "in.json"
@@ -554,6 +594,51 @@ class CalibrateTest(unittest.TestCase):
         r = lng("setup", "calibrate", "--root", str(root), "--adapter", str(path))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout.split("adapter:\n", 1)[1])["checks"]["a"]["cmd"], "true")
+
+
+class PlaceTest(unittest.TestCase):
+    FILES = ["src/a.py", "src/deep/b.py", "docs/c.md"]
+
+    def place(self, checks, timed, always=(), final_secs=10, hook_secs=None):
+        final = {"checks": json.loads(json.dumps(checks)), "always": list(always)}
+        lng_setup.place(final, timed, self.FILES, final_secs, hook_secs)
+        return {n: sorted(k for k in ("final", "defer") if c.get(k)) for n, c in final["checks"].items()}
+
+    def test_final_needs_a_faster_check_on_every_watched_file(self):
+        checks = {"unit": {"when": ["src/*.py"]}, "full": {"when": ["src/**"]}}
+        self.assertEqual(self.place(checks, {"unit": 1, "full": 60}), {"unit": [], "full": []},
+                         "src/deep/b.py would lose its only check")
+        checks["unit"]["when"] = ["src/**"]
+        self.assertEqual(self.place(checks, {"unit": 1, "full": 60})["full"], ["final"])
+
+    def test_a_slower_or_untimed_check_does_not_guard_the_path(self):
+        checks = {"a": {"when": ["src/**"]}, "b": {"when": ["src/**"]}, "ci": {"when": ["src/**"], "runner": "manual"}}
+        self.assertEqual(self.place(checks, {"a": 60, "b": 90}), {"a": [], "b": ["final"], "ci": []})
+
+    def test_a_final_check_does_not_guard_a_slower_one(self):
+        checks = {"quick": {"when": ["src/**"]}, "mid": {"when": ["**"]}, "slow": {"when": ["docs/**"]}}
+        placed = self.place(checks, {"quick": 1, "mid": 20, "slow": 40})
+        self.assertEqual(placed, {"quick": [], "mid": [], "slow": ["final"]}, "mid stays: docs/ has no faster check")
+
+    def test_an_always_check_is_guarded_only_by_a_faster_always_check(self):
+        checks = {"guard": {}, "sweep": {}, "unit": {"when": ["src/**"]}}
+        self.assertEqual(self.place(checks, {"guard": 1, "sweep": 60, "unit": 2}, always=["guard", "sweep"])["sweep"],
+                         ["final"])
+        self.assertEqual(self.place(checks, {"sweep": 60, "unit": 2}, always=["sweep"])["sweep"], [])
+
+    def test_a_check_that_watches_no_file_stays(self):
+        checks = {"quick": {"when": ["**"]}, "gone": {"when": ["legacy/**"]}}
+        self.assertEqual(self.place(checks, {"quick": 1, "gone": 60})["gone"], [])
+
+    def test_flags_from_the_proposal_stay_and_count(self):
+        checks = {"a": {"when": ["**"], "defer": True}, "b": {"when": ["**"]}, "c": {"when": ["**"], "final": True}}
+        placed = self.place(checks, {"a": 500, "b": 200, "c": 900}, final_secs=1000, hook_secs=300)
+        self.assertEqual(placed, {"a": ["defer"], "b": [], "c": ["final"]}, "only b is left at the gate, and it fits")
+
+    def test_defer_takes_the_longest_first(self):
+        checks = {n: {"when": ["**"]} for n in "abcd"}
+        placed = self.place(checks, {"a": 200, "b": 150, "c": 100, "d": 5}, final_secs=None, hook_secs=120)
+        self.assertEqual(placed, {"a": ["defer"], "b": ["defer"], "c": [], "d": []})
 
 
 if __name__ == "__main__":

@@ -9,8 +9,8 @@ from pathlib import Path
 
 from . import ci, packs
 from . import practice_measures
-from .adapter import DEFAULT_PATH, dumps, validate
-from .common import die, git, save
+from .adapter import DEFAULT_PATH, dumps, tracked_files, validate
+from .common import die, git, matches, save
 from .runners import shell
 
 DOC_FILES = ("AGENTS.md", "README.md")
@@ -437,7 +437,7 @@ def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
     return results
 
 
-def finalize(adapter, results):
+def finalize(adapter, results, files=(), final_secs=None, hook_secs=None):
     final = json.loads(json.dumps(adapter))
     excluded = {}
     for name, res in results.items():
@@ -447,9 +447,40 @@ def finalize(adapter, results):
         elif res["kind"] not in ("kept",):
             excluded[name] = dict(res, cmd=final["checks"].pop(name).get("cmd", ""))
     final["always"] = [n for n in final.get("always", []) if n in final["checks"]]
+    place(final, {n: r["seconds"] for n, r in results.items() if r["kind"] == "ok"}, list(files), final_secs, hook_secs)
     if excluded:
         final["excluded"] = excluded
     return final
+
+
+def place(final, timed, files, final_secs, hook_secs):
+    """Place each check by its measured time (spec 7), so the person does not sort checks by hand. A flag the
+    proposal already carries stays: calibration only adds."""
+    checks, always = final["checks"], set(final.get("always", []))
+
+    def watched(name):
+        return files if name in always else [f for f in files if matches(f, checks[name].get("when", []))]
+
+    if final_secs is not None:
+        for name in sorted(timed, key=timed.get):
+            mine = watched(name)
+            if timed[name] <= final_secs or checks[name].get("final") or not mine:
+                continue
+            faster = [n for n in timed if n != name and timed[n] < timed[name] and not checks[n].get("final")]
+            masks = [m for n in faster for m in checks[n].get("when", [])]
+            if any(n in always for n in faster) or all(matches(f, masks) for f in mine):
+                checks[name]["final"] = True
+    if hook_secs is not None:
+        gate = [n for n in timed if not checks[n].get("final") and not checks[n].get("defer")]
+        while gate and sum(timed[n] for n in gate) > hook_secs:
+            longest = max(gate, key=timed.get)
+            checks[longest]["defer"] = True
+            gate.remove(longest)
+
+
+def placed(check):
+    where = "final" if check.get("final") else "deferred" if check.get("defer") else "gate"
+    return where + (", heavy" if check.get("heavy") else "")
 
 
 def report(results, final):
@@ -457,7 +488,7 @@ def report(results, final):
     for name, res in results.items():
         kind = res["kind"]
         if kind == "ok":
-            lines.append(f"{name}: ok ({res['seconds']:.1f}s)" + (" heavy" if res["heavy"] else ""))
+            lines.append(f"{name}: ok ({res['seconds']:.1f}s) {placed(final['checks'][name])}")
         elif kind == "kept":
             lines.append(f"{name}: kept, {res['reason']}")
         else:
@@ -499,7 +530,7 @@ def cmd_calibrate(a):
     adapter = read_adapter(a.adapter)
     results = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs,
                                 boot_entries(adapter) if a.bootstrap else (), set(a.keep or []))
-    final = finalize(adapter, results)
+    final = finalize(adapter, results, tracked_files(root), a.final_secs, a.hook_secs)
     measured = practice_measures.calibrate(root, adapter.get("measures") or {}, set(a.skip or []))
     final = practice_measures.finalize(final, measured)
     print("\n".join(report(results, final) + practice_measures.report(measured)))
@@ -528,7 +559,11 @@ def register(sub):
     c.add_argument("--root", required=True)
     c.add_argument("--adapter", required=True)
     c.add_argument("--out")
-    c.add_argument("--heavy-secs", type=float, default=60.0)
+    c.add_argument("--heavy-secs", type=float, default=60.0, help="a check slower than this takes the machine-wide heavy lock")
+    c.add_argument("--final-secs", type=float, default=300.0,
+                   help="a check slower than this runs only in lng final, when faster checks watch every path it watches")
+    c.add_argument("--hook-secs", type=float, default=300.0,
+                   help="the gate checks together fit this, or the longest of them are deferred to lng recheck")
     c.add_argument("--skip", action="append")
     c.add_argument("--keep", action="append", help="keep this check as a gate without running it here")
     c.add_argument("--bootstrap", action="store_true", help="run the adapter's bootstrap commands in the throwaway worktree first (may touch the network)")

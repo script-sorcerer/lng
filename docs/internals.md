@@ -279,6 +279,14 @@ Ticket 21, spec 13.10. `gate.finish` calls `practice_ledger.record(ctx, v)` once
 - CLI (wired in `practice.register`, which adds `--root`): `lng practice propose [--min 2] [--json]`, each proposal plus `similar: [{id, title}]` (practice.off applied). `lng practice draft <hash> --out <file> [--force]` writes a skeleton for a proposal (any unit count): id `project.ledger-<hash>`, `origin: ["ledger:<hash>", "<run>/<unit>"...]`, `occurrences` the row count, engine `pattern` with a never-matching regex `(?!)FILL...`, `FILL` placeholders, and the examples quoted in `Problem`. It parses, so verify gives the reason: `Before: no finding`. `lng practice verify --file <file>` (`practice_ledger.verify_file`) parses the file as a project entry, refuses an id another file of the layers uses (the file itself, when it is in the layer, is not a clash), and runs `practice.verify` on it: exit 0 only on `pass` (or `review`), else `refused: ...` and exit 1. Both layers must load, as for every `lng practice` command.
 - The graph skill's End step 2: after a green `lng final`, `propose`, `draft` to a file outside the run state, fill, `verify --file`, then a `tests: none` unit with scope `.claude/lng/practice/<name>.md` that comes back `hold` (lane hold by default), so the person approves the entry.
 
+## Setup placement — `setup.py`
+
+Spec 7. `finalize(adapter, results, files, final_secs, hook_secs)` drops what calibration excluded and calls `place(final, timed, files, final_secs, hook_secs)`; `timed` holds the seconds of the checks that ran here and passed twice (the slower of the two runs).
+- `final`: checks are visited from the fastest. One slower than `final_secs` becomes final when every tracked file it watches (`when`, or every file for a check in `always`) matches the `when` of a strictly faster check that is not final, or such a check is in `always`. The files are `adapter.tracked_files(root)`, not mask algebra: masks that only overlap do not guard a path. A check that watches no tracked file stays.
+- `defer`: while the timed checks that are neither final nor deferred sum over `hook_secs`, the longest gets `defer`.
+- Untimed checks (manual and remote runners, `--keep`) guard nothing and count for nothing. `None` for a threshold switches its step off.
+- `report` prints each passing check as `<name>: ok (<secs>s) <gate|deferred|final>[, heavy]`.
+
 ## Tests
 
 `plugins/lng/tests/fixture.py` builds a throwaway repo with an integration worktree, writes the adapter outside the repo, and drives the CLI as a subprocess with `LNG_HOME` in a temp dir. One test file per module: `test_<module>.py`. Run all: `cd plugins/lng && python3 -m unittest discover -s tests -t tests`.

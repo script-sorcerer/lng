@@ -10,7 +10,7 @@ from test_setup import lng, make_repo
 sys.path.insert(0, str(PLUGIN / "scripts"))
 
 from lng import packs  # noqa: E402
-from lng.adapter import select_checks, validate  # noqa: E402
+from lng.adapter import select_checks, unguarded, validate  # noqa: E402
 
 EXAMPLE = PLUGIN.parent.parent / "docs" / "examples" / "unreal.lng.json"
 
@@ -48,13 +48,14 @@ class UnrealExampleTest(unittest.TestCase):
 
     def test_example_has_build_automation_package_and_playtest(self):
         checks = self.adapter["checks"]
-        self.assertEqual(sorted(checks), ["automation", "editor-build", "package", "playtest"])
+        self.assertEqual(sorted(checks), ["automation", "automation-full", "editor-build", "package", "playtest"])
         build, auto, play = checks["editor-build"], checks["automation"], checks["playtest"]
         self.assertIn("Build.sh", build["cmd"])
         self.assertIn("${UE_PROJECT}Editor", build["cmd"])
         self.assertIn("$UE_PROJECT.uproject", build["cmd"])
         self.assertIn("UnrealEditor-Cmd", auto["cmd"])
-        self.assertIn("Automation RunTests", auto["cmd"])
+        self.assertIn("Automation RunTests $UE_SMOKE", auto["cmd"])
+        self.assertIn("Automation RunTests Project", checks["automation-full"]["cmd"])
         for flag in ("-unattended", "-nullrhi"):
             self.assertIn(flag, auto["cmd"])
         self.assertTrue(auto["suite"])
@@ -79,6 +80,14 @@ class UnrealExampleTest(unittest.TestCase):
         self.assertEqual(self.names(["Plugins/Fx/Source/Fx/Fx.cpp"]), ["automation", "editor-build"])
         self.assertEqual(self.names(["Game.uproject"]), ["automation", "editor-build", "package"])
 
+    def test_the_whole_project_suite_runs_once_at_the_end(self):
+        full = self.adapter["checks"]["automation-full"]
+        self.assertTrue(full["final"])
+        self.assertEqual(full["covers"], ["automation"])
+        at_final = sorted(c["name"] for c in select_checks(self.adapter, ["Source/Game/Game.cpp"], final=True))
+        self.assertEqual(at_final, ["automation-full", "editor-build"], "the full suite replaces the fast filter")
+        self.assertEqual(unguarded(self.adapter), [], "every path of the final suite has a gate check")
+
     def test_asset_edit_selects_only_the_playtest(self):
         self.assertEqual(self.names(["Content/Maps/start.umap"]), ["playtest"])
         self.assertEqual(self.names(["Content/Characters/hero.uasset"]), [])
@@ -90,7 +99,7 @@ class UnrealExampleTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         final = json.loads(out.read_text())
         self.assertEqual(list(final["checks"]), ["playtest"])
-        for name in ("editor-build", "automation", "package"):
+        for name in ("editor-build", "automation", "automation-full", "package"):
             self.assertEqual(final["excluded"][name]["kind"], "env")
 
 

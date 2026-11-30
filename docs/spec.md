@@ -163,8 +163,8 @@ A remote or manual check never turns a red local result green. All checks of a u
    - cannot run here (missing toolchain) → `requires` with another runner proposed.
    The measured times then place each check, so the person does not sort checks by hand:
    - longer than `--heavy-secs` (60) → `heavy`;
-   - longer than `--final-secs` (300), while every path it watches is also watched by a faster check → `final`;
-   - the stop hook dies after about ten minutes of silence, so while the gate checks together take longer than `--hook-secs` (300), the longest of them gets `defer`;
+   - longer than `--final-secs` (300), while every tracked file it watches is also watched by a faster check that stays at the gate → `final`. A check that would leave a file with no gate check stays;
+   - the stop hook dies after about ten minutes of silence, so while the gate checks together take longer than `--hook-secs` (300), the longest of them gets `defer`. A flag the proposal already carries stays: calibration only adds;
    - the second run of the checks that are local, not heavy and need no service is made with all of them at once. All pass → `parallel` is set. One fails → it runs alone once more: a pass means the checks disturb each other and `parallel` stays off; a second failure is `flaky`.
 4. Show the result once: each check with its time and its place (gate, deferred, final, parallel), and what was excluded. After the person's yes, write `.claude/lng.json` and suggest a commit.
 
