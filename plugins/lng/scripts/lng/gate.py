@@ -171,8 +171,11 @@ def evaluate(ctx, cache=None):
     if problem and problem.get("verdict") != "hold":
         return red(problem)
     v["verdict"] = integrity.decide(ctx, v)
-    if v["verdict"] == "green" and ctx.get("practice_hold"):
-        v.update(verdict="hold", why=ctx["practice_hold"])
+    held = "; ".join(x for x in (ctx.get("practice_hold"), ctx.get("tests_hold")) if x)
+    if v["verdict"] == "green" and held:
+        v.update(verdict="hold", why=held)
+    elif ctx.get("tests_hold") and v["verdict"] in ("hold", "tests-review"):
+        v["why"] = "; ".join(x for x in (v.get("why"), ctx["tests_hold"]) if x)  # the person sees both questions
     if problem:
         if v["verdict"] != "tests-review":
             return red(problem)

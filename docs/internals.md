@@ -94,9 +94,10 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 | `integrity_run.py` | report parsers (junit, unittest, libtest), scratch worktrees, the graft commit, git helpers |
 | `integrity_static.py` | the catalog's static line rules (tests, code and harness classes), deleted tests, assertions, snapshots |
 | `integrity_python.py` | `ast` rules: assertions, weakened tests, stubs, `enclosing(text, line)` for symbol mapping |
-| `integrity_split.py` | interface files, the generic brace-stack stub check, the trace file |
+| `integrity_split.py` | interface files, the generic brace-stack stub check, the trace file, the hand-back of a red to a tests unit |
 | `integrity_blind.py` | the transcript audit of the test author |
 | `integrity_review.py` | `decide`, `lng approve`, `lng review`, approvals, frozen tests |
+| `integrity_budget.py` | the time budget for new tests: what one run says, what two runs agree on, the verdict record |
 
 ### Steps
 
@@ -106,6 +107,18 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - Red first counts only `fail` and `stub` outcomes. An import or collection error is `load`, never red first. Without the split a test of a brand-new symbol fails to import on the base, so new APIs need the split.
 - Pass to pass: every test that passed on the base passes on the head. That covers the unit's own test files, the upstream tests of `tests_from` (they must all pass, and the tests unit's `new` ids must be present) and, without a `suite: true` check, every runnable test file.
 - The verdict carries `tests`: `mode`, `files`, `new`, `red_first` and, for a tests unit, `trace`.
+
+### Time budget
+
+Spec 9.9. `integrity.budget` is the last part of `runs`, after `judge`, and only when `tests.budget` is set and the unit is not `kind: tests`.
+- `runners.run_local` returns `took` (seconds around the command, without the wait for the heavy lock); `integrity_run.run` passes it on with `times` (`junit_times`: seconds per test id from the report's `time` attributes, `None` when it carries none). `EMPTY` and a run without files have neither: read both with `.get`.
+- `budget_parts` says who is judged, on which run that already happened: the unit's own new tests (`verdict.tests.new` that pass; `["*"]` with the `exit` report) on the head run of its changed test files, with the base run's `took` as `before`; and, per `tests_from` unit whose state is `handed-off`, its verdict's `tests.new` on the upstream run. A merged tests unit is not a part: the implementation that merged with it judged it.
+- `integrity_budget.measure` flags `run` only when `took` is over the limit and `before` is absent, inside the limit, or more than the limit below `took`.
+- A part that is over is measured again by `timed`: that part's files alone, in a fresh scratch at the head (the upstream run holds every tests unit's files, so it cannot say which unit is over). For a tests unit's `run`, `before_of` runs, at that unit's contract base, its files that existed there. Only ids over in both runs, and a `run` over in both, count. A scratch that cannot be built or a second run that cannot be read is a problem, never a pass.
+- Own tests over → red, with the ids and both timings. Upstream tests over → `budget_back`: `integrity_split.give_back` writes a red into the owning tests unit's verdict (`returned: {by, at, budget}`; the evidence is ids and seconds, never the test output, which holds implementation lines), and the implementation gets `waiting-tests`.
+- One return per tests unit: `units/<T>.budget-returned.json` records it (`integrity_budget.remember`), whichever implementation sent it. A tests unit is returned when `integrity_split.returnable` holds (handed off at a head the implementation contains; shared with the mutation hand-back) and either it has no record or its verdict still carries `returned.budget`, which means it has not been through its gate since. Otherwise nothing is returned and `ctx["tests_hold"]` is set; `gate.evaluate` turns a green into `hold` with that reason after every check ran, and appends it to the reason of a `hold` or `tests-review`. Tests units that can be returned are returned first; the hold comes only when none can.
+- A re-plan of `T` (`write_contract` without `keep_attempts`) removes the record; a plain `lng retry` keeps it.
+- `graph.contract` adds `budget` when the adapter has one; `cmd_retry` treats it as derived, like `practice`, so a changed budget does not reset attempts.
 
 ### Stubs
 

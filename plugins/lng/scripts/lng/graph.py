@@ -194,6 +194,9 @@ def contract(plan, unit, base):
                   if e["to"] == unit["id"] and unit_of(plan, e["from"]).get("kind") == "tests"]
     if tests_from:
         c["tests_from"] = tests_from
+    budget = ((load(run_dir(plan["run"]) / "adapter.json") or {}).get("tests") or {}).get("budget")
+    if budget:
+        c["budget"] = budget
     c["practice"] = practice_brief(run_dir(plan["run"]), unit["scope"])
     return c
 
@@ -241,6 +244,7 @@ def write_contract(rd, plan, unit, base, keep_attempts=False):
     save(path, contract(plan, unit, base), readonly=True)
     if not keep_attempts:
         (rd / "units" / f"{unit['id']}.attempts").unlink(missing_ok=True)
+        (rd / "units" / f"{unit['id']}.budget-returned.json").unlink(missing_ok=True)
     (rd / "units" / f"{unit['id']}.verdict.json").unlink(missing_ok=True)
     return path
 
@@ -603,7 +607,7 @@ def cmd_retry(a):
         die(f"{a.unit}: already merged; a fix is a new unit in the plan")
     old = load(rd / "units" / f"{a.unit}.json") or {}
     tip = base_for(plan, state, unit, out(plan["integration_worktree"], "rev-parse", "HEAD"))
-    derived = ("base", "practice")  # practice follows from the scope and the run's catalog copy
+    derived = ("base", "practice", "budget")  # practice and budget follow from the run's catalog and adapter copies
     changed = {k: x for k, x in contract(plan, unit, tip).items() if k not in derived} != {
         k: x for k, x in old.items() if k not in derived}
     if v.get("verdict") == "exhausted" and not changed:

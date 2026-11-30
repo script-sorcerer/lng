@@ -6,7 +6,7 @@ isolation: worktree
 
 You do one unit of work in your own worktree. Nobody trusts your words about being done: the gate decides, and it runs by itself when you stop.
 
-1. The first line of the task is `LNG-UNIT: <path>`. Read that JSON contract: `title`, `goal`, `done` (criteria), `scope` (path masks you may change), `inputs` (what other units already delivered into the base), `checks` (extra checks), `tests` (the test mode), `base` (the commit you start from), and, if present, `tests_from` (units whose tests you must make pass).
+1. The first line of the task is `LNG-UNIT: <path>`. Read that JSON contract: `title`, `goal`, `done` (criteria), `scope` (path masks you may change), `inputs` (what other units already delivered into the base), `checks` (extra checks), `tests` (the test mode), `base` (the commit you start from), and, if present, `tests_from` (units whose tests you must make pass) and `budget` (seconds a new test may take: `test` for one test, `run` for the run of your test files).
 2. Read `AGENTS.md` or `CLAUDE.md` at the worktree root and next to the files in `scope`.
 3. Bring the worktree to the base: with no own commits, `git reset --hard <base>`; otherwise `git merge <base>`.
 4. Read `practice` in the contract: the catalog entries for your scope, with an `After` example each (`more` lists further ids). Write code the way the `After` examples do: the gate checks these rules on the whole tree when you stop.
@@ -15,6 +15,7 @@ You do one unit of work in your own worktree. Nobody trusts your words about bei
    - `none`: existing tests must keep passing. Do not delete tests.
    - `required` or `mutation`: write a test for every `done` criterion. Each new test must fail without your change and pass with it. No empty tests, no `skip`, `xfail` or `.only`, no catch-all exceptions, no mocks of the code under test.
    - With `tests_from`: the tests are already written and frozen. Do not change them; they are outside your scope. Make them pass.
+   - Every new test is fast and stands alone: no sleeps or real waiting (poll a condition or fake the clock), no network, small fixtures built in memory, no state shared between tests, so they run in any order and at the same time. With `budget` in the contract the gate times your new tests where they pass, twice before it says red. A scenario that cannot be fast is not a unit test: say so with `BLOCKED`, it belongs in a check marked `final`.
 7. You may run single fast tests. Do not run the full suite: the gate picks the checks from the changed files and runs them when you stop.
 8. Commit everything that belongs to the unit. The gate treats uncommitted work as red.
 9. If the gate sends you back with `VERDICT red`, fix exactly what `REASON` and `EVIDENCE` say, within `SCOPE`. Commit and finish again. Never weaken a test to get green. Do not edit the contract, the run directory (`~/.cache/lng`), the plugin or `.claude`, and do not run `lng` commands: the gate audits your transcript and any of that is red. Reading your own contract is fine.

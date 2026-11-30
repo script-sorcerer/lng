@@ -152,6 +152,24 @@ def parse_junit(path, pack):
     return results, True
 
 
+def junit_times(path):
+    """Seconds per test id from the report's time attributes; None when the report carries none."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    times = {}
+    for case in root.iter("testcase"):
+        cls, name = case.get("classname") or "", case.get("name") or ""
+        try:
+            secs = float(case.get("time"))
+        except (TypeError, ValueError):
+            continue
+        tid = norm(f"{cls}.{name}" if cls else name)
+        times[tid] = max(secs, times.get(tid, 0.0))
+    return times or None
+
+
 def lt_binary(path):
     stem = Path(path).stem
     return "" if stem in ("lib", "main") and "/tests/" not in "/" + path else stem + "."
@@ -207,8 +225,10 @@ def run(root, files, cfg, pack, env=None):
     try:
         res = runners.run_local({"root": str(root)}, check)
         text, kind = res.get("text") or "", cfg.get("report", "junit")
+        times = None
         if kind == "junit":
             results, complete = parse_junit(report, pack)
+            times = junit_times(report)
         elif kind == "unittest":
             results, complete = parse_unittest(text, pack)
         elif kind == "libtest":
@@ -219,7 +239,8 @@ def run(root, files, cfg, pack, env=None):
         shutil.rmtree(tmp, ignore_errors=True)
     if res["rc"] == "timeout" or (kind != "exit" and results and not consistent(res["rc"], results)):
         complete = False
-    return {"results": results, "complete": complete, "rc": res["rc"], "text": text, "ran": True, "cmd": cmd}
+    return {"results": results, "complete": complete, "rc": res["rc"], "text": text, "ran": True, "cmd": cmd,
+            "took": res.get("took"), "times": times}
 
 
 def real(results):

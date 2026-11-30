@@ -56,11 +56,13 @@ def run_local(ctx, check):
     try:
         if lock:
             acquire(lock)
+        started = time.monotonic()
         rc, text = shell(check["cmd"], ctx["root"], check.get("env"), check.get("timeout", 600))
+        took = time.monotonic() - started
     finally:
         if lock:
             lock.close()
-    return {"rc": rc, "text": text, "status": "pass" if rc == 0 else "fail"}
+    return {"rc": rc, "text": text, "status": "pass" if rc == 0 else "fail", "took": round(took, 3)}
 
 
 def kind(runner):

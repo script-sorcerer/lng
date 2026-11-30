@@ -1,9 +1,11 @@
 import json
 import re
+from pathlib import Path
 
 from . import integrity_python as py
 from . import packs
 from . import integrity_run as tr
+from .common import load, now, save
 from .integrity_static import code_part
 
 TRACE = ".lng/trace/{unit}.json"
@@ -157,3 +159,20 @@ def trace_gaps(trace, done, red_first):
                 gaps.append(f"{criterion}: {tid} does not fail on the base ({red_first[tid]})")
     gaps += [f"not a done criterion: {k}" for k in trace if k not in done]
     return gaps
+
+
+def returnable(ctx, t):
+    """A tests unit takes a red back from an implementation only while it is handed off at a head the
+    implementation contains: otherwise its tests have moved on, and the finding is about old ones."""
+    st = ((load(Path(ctx["run_dir"]) / "state.json") or {}).get("units") or {}).get(t) or {}
+    return st.get("status") == "handed-off" and not tr.git(ctx["root"], "merge-base", "--is-ancestor",
+                                                           st.get("head", ""), ctx["head"]).returncode
+
+
+def give_back(ctx, t, reason, evidence, returned):
+    """Write the red into the tests unit's verdict; `lng retry` on that unit then carries it to its worker."""
+    path = Path(ctx["unit_dir"]) / f"{t}.verdict.json"
+    v = load(path) or {"run": ctx["unit"]["run"], "unit": t}
+    v.update(verdict="red", reason=reason, evidence=evidence,
+             returned={"by": ctx["unit"]["id"], "at": now(), **returned})
+    save(path, v)
