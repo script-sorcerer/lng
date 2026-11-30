@@ -293,12 +293,15 @@ Known gaps, found by a red team and left open on purpose:
 
 Workers write many tests, and the gate runs them at every stop, so a slow new test taxes every later unit. `tests.budget` bounds them:
 - `test`: seconds one new test may take. It needs per-test times, which only the `junit` report carries; with another report the verdict records the budget as `skipped` with the reason, never as passed.
-- `run`: seconds the run of the unit's test files may take, measured around the command, so it includes the runner's start. It works with every report.
+- `run`: seconds the run of the unit's test files may take, measured around the command, so it includes the runner's start. It works with every report, `exit` included. When the same files were over the limit at the base already, that time is not the unit's: the run counts only when it adds more than the limit on top.
+
+Each value is a positive number of seconds; either key may be absent.
 
 Rules:
-- Only tests new against the base are judged, and only in a run where they pass. The red-first run times stubs and is not judged.
+- Only tests new against the base are judged, and only in a run where they pass, in every tests mode (`none` included: a unit may add tests without being asked). The red-first run times stubs and is not judged.
 - Timing is noisy on a loaded machine and a red costs one of three attempts. An overrun is measured once more in a fresh run, and the verdict is red only when both runs are over the budget.
-- With the split, the tests of `T` fail on stubs, so `T`'s gate does not judge them. The gate of `I` does, on `T`'s tests at `I`'s head. `I` cannot edit tests: an overrun goes back to `T` the way surviving mutants do, and `I` gets `waiting-tests`.
+- With the split, the tests of `T` fail on stubs, so `T`'s gate does not judge them. The gate of `I` does, on `T`'s tests at `I`'s head. `I` cannot edit tests: an overrun goes back to `T` the way surviving mutants do, as test ids and seconds only, and `I` gets `waiting-tests`. A slow implementation looks the same as a slow test, so a tests unit gets one return, whichever implementation sent it: when `T` has been through its gate again and its tests are still over, `I` ends in `hold` and the person decides. For `run`, `T`'s files are run alone, and against a run of the same files at `T`'s base. A tests unit that is already merged is not judged again: its tests are not new for a later unit.
+- The verdict's `tests.budget` holds, per key, the limit and `pass`, `over`, `skipped` (with the reason) or `none` when no new passing test was there to judge.
 - The contract carries the budget, and both agent prompts say how to stay inside it: no sleeps or real waiting, no network, small fixtures built in memory, no state shared between tests, so the tests can run in any order and at the same time.
 - A scenario that cannot be fast is not a unit test: it belongs in a check marked `final`.
 

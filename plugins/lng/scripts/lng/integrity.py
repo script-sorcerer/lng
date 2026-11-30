@@ -3,6 +3,7 @@ from pathlib import Path
 
 from . import adapter as adapters
 from . import integrity_blind as blind
+from . import integrity_budget as bud
 from . import integrity_python as py
 from . import integrity_review as review
 from . import integrity_run as tr
@@ -46,6 +47,17 @@ MESSAGES = {
         "trace_bad": "the trace file {path} is {why}",
         "trace_missing": "missing; this unit must write it",
         "trace_gaps": "the trace from done criteria to tests has gaps",
+        "budget": "new tests are over the time budget, measured twice: {what}",
+        "budget_run": "the run of the test files",
+        "budget_scope": "make the tests fast: no sleeps or real waiting, no network, small fixtures built in memory, "
+                        "no state shared between tests; if the scenario cannot be fast it is not a unit test: stop "
+                        "with BLOCKED and say it belongs in a check marked final; ",
+        "budget_returned": "the tests from {units} are over the time budget, measured twice: {what}; they went "
+                           "back: lng retry --run {run} --unit {first}",
+        "budget_tests_reason": "the implementation unit {unit} measured these tests over the time budget against "
+                               "the real code, twice; make them fast, or stop with BLOCKED if the scenario cannot be",
+        "budget_hold": "the tests of {units} are still over the time budget after their one return ({what}): the "
+                       "implementation is the slow part, or the scenario cannot be fast; a person decides",
     },
     "ru": {
         "tests_scope": "исправь тесты внутри границ; никогда не удаляй, не пропускай и не ослабляй тест ради зелёного; ",
@@ -77,6 +89,18 @@ MESSAGES = {
         "trace_bad": "файл трассировки {path}: {why}",
         "trace_missing": "его нет; эта единица должна его написать",
         "trace_gaps": "в трассировке от критериев done к тестам есть пропуски",
+        "budget": "новые тесты не укладываются в бюджет времени, измерено дважды: {what}",
+        "budget_run": "прогон тестовых файлов",
+        "budget_scope": "сделай тесты быстрыми: без sleep и реального ожидания, без сети, маленькие фикстуры в "
+                        "памяти, без общего состояния между тестами; если сценарий не может быть быстрым, это не "
+                        "модульный тест: остановись с BLOCKED и скажи, что ему место в проверке с пометкой final; ",
+        "budget_returned": "тесты из {units} не укладываются в бюджет времени, измерено дважды: {what}; они "
+                           "вернулись: lng retry --run {run} --unit {first}",
+        "budget_tests_reason": "единица реализации {unit} дважды измерила эти тесты на настоящем коде: они не "
+                               "укладываются в бюджет времени; сделай их быстрыми или остановись с BLOCKED, если "
+                               "сценарий не может быть быстрым",
+        "budget_hold": "тесты {units} всё ещё не укладываются в бюджет времени после своего единственного возврата ({what}): "
+                       "медленная часть в реализации, или сценарий не может быть быстрым; решает человек",
     },
 }
 
@@ -229,7 +253,8 @@ def runs(ctx, cfg, pack, info):
                 continue  # the new tests do not build against the old code: that is red first in a compiled language
             return problem(ctx, "incomplete", tr.output_tail(res), where=where, report=cfg.get("report", "junit"))
     return (base_loads(ctx, base) or upstream_check(ctx, above, expected, up)
-            or suite_check(ctx, whole, whole_base) or judge(ctx, info, base, cross, head, split, fresh))
+            or suite_check(ctx, whole, whole_base) or judge(ctx, info, base, cross, head, split, fresh)
+            or budget(ctx, cfg, pack, info, head, base, above, expected, up))
 
 
 def base_loads(ctx, base):
@@ -287,6 +312,114 @@ def judge(ctx, info, base, cross, head, split, fresh):
         if bad:
             return problem(ctx, "new_fail", outcomes(bad, now) + "\n" + tr.output_tail(head), ids=short(bad))
     return None
+
+
+def timed(ctx, cfg, pack, commit, files, where=None):
+    """A fresh run of files at a commit, for the time budget. `where` names the run whose results must be
+    readable; a run that is only timed (the base) need not be."""
+    try:
+        res = in_scratch(ctx, commit, [files], cfg, pack)[0]
+    except Unready as e:
+        return None, problem(ctx, "bootstrap", str(e))
+    except RuntimeError as e:
+        return None, problem(ctx, "scratch", str(e))
+    if where and not res["complete"]:
+        return None, problem(ctx, "incomplete", tr.output_tail(res), where=where, report=cfg.get("report", "junit"))
+    return res, None
+
+
+def budget_parts(ctx, cfg, info, head, base, above, up):
+    """Who is judged, on which run. The unit's own new tests on its head run, with the base run of the same
+    files as `before`. The new tests of each tests unit that is handed off, on the upstream run: a merged
+    tests unit was judged by the implementation that merged with it, and its tests are not new here."""
+    unit_dir = Path(ctx["unit_dir"])
+    state = (load(Path(ctx["run_dir"]) / "state.json") or {}).get("units") or {}
+
+    def passed(ids, res):
+        return [i for i in ids if res["results"].get(i) == "pass"]
+
+    own = passed(["*"] if cfg.get("report", "junit") == "exit" else ctx["verdict"]["tests"]["new"], head)
+    parts = [{"owner": None, "res": head, "files": info["new"], "ids": own,
+              "before": base.get("took") if base["ran"] else None}]
+    for t in sorted(up):
+        if (state.get(t) or {}).get("status") == "handed-off":
+            new = ((load(unit_dir / f"{t}.verdict.json") or {}).get("tests") or {}).get("new") or []
+            parts.append({"owner": t, "res": above, "files": up[t], "ids": passed(new, above), "before": None})
+    return parts
+
+
+def before_of(ctx, cfg, pack, info, part):
+    """What a tests unit's files took before it touched them: a run, at its base, of those that existed there."""
+    base = (load(Path(ctx["unit_dir"]) / f"{part['owner']}.json") or {}).get("base")
+    old = sorted(set(part["files"]) & tr.tree_files(info["root"], base)) if base else []
+    if not old:
+        return None, None
+    res, failed = timed(ctx, cfg, pack, base, old)
+    return (res or {}).get("took"), failed
+
+
+def budget(ctx, cfg, pack, info, head, base, above, expected, up):
+    """Spec 9.9. New tests are judged where they pass. A tests unit is not judged: its tests fail on stubs."""
+    lim = bud.limits(cfg)
+    if not lim or ctx["unit"].get("kind") == "tests":
+        return None
+    report = cfg.get("report", "junit")
+    parts = budget_parts(ctx, cfg, info, head, base, above, up)
+    for part in parts:
+        part["judged"] = bool(part["ids"]) and part["res"]["ran"]
+        part["found"] = bud.measure(lim, part["res"], part["ids"], report, part["before"])
+        if not bud.over(part["found"]):
+            continue
+        # the second run takes this part's files alone: the upstream run holds every tests unit's files
+        second, failed = timed(ctx, cfg, pack, info["head"], part["files"], "the second run for the time budget")
+        if not failed and part["owner"] and part["found"]["run"] is not None:
+            part["before"], failed = before_of(ctx, cfg, pack, info, part)
+        if failed:
+            return failed
+        part["again"] = True
+        part["found"] = bud.both(part["found"], bud.measure(lim, second, part["ids"], report, part["before"]))
+    ctx["verdict"]["tests"]["budget"] = bud.record(lim, parts)
+    own = parts[0]["found"]
+    if bud.over(own):
+        found = problem(ctx, "budget", "\n".join(bud.lines(own, lim)), what=budget_what(ctx, own))
+        found["scope"] = msg(ctx["lang"], "budget_scope") + (ctx.get("verdict") or {}).get("scope", "")
+        return found
+    owed = {p["owner"]: p["found"] for p in parts[1:] if bud.over(p["found"])}
+    return budget_back(ctx, lim, owed) if owed else None
+
+
+def budget_what(ctx, found):
+    return short(sorted(found["test"])) if found["test"] else msg(ctx["lang"], "budget_run")
+
+
+def budget_back(ctx, lim, owed):
+    """The implementation cannot edit a tests unit's tests: the overrun goes back to that unit, as ids and seconds
+    only, once. A slow implementation looks the same as a slow test, so a tests unit that has been through its
+    gate again since its return and is still over is a person's question, not another return."""
+    unit, lang, unit_dir = ctx["unit"], ctx["lang"], Path(ctx["unit_dir"])
+
+    def waiting(t):
+        back = (load(unit_dir / f"{t}.verdict.json") or {}).get("returned") or {}
+        return "budget" in back
+
+    def text(units):
+        rows = [row for t in units for row in bud.lines(owed[t], lim)]
+        what = "; ".join(budget_what(ctx, owed[t]) for t in units)
+        return what, "\n".join(rows)
+
+    first = sorted(t for t in owed if split.returnable(ctx, t) and (waiting(t) or not bud.returned(unit_dir, t)))
+    if not first:
+        what, _ = text(sorted(owed))
+        ctx["tests_hold"] = msg(lang, "budget_hold", units=", ".join(sorted(owed)), what=what)
+        return None
+    for t in first:
+        split.give_back(ctx, t, msg(lang, "budget_tests_reason", unit=unit["id"]),
+                        "\n".join(bud.lines(owed[t], lim)), {"budget": {k: owed[t][k] for k in bud.KEYS}})
+        bud.remember(unit_dir, t, unit["id"])
+    what, shown = text(first)
+    found = problem(ctx, "budget_returned", shown, units=", ".join(first), what=what, run=unit["run"], first=first[0])
+    found["verdict"] = "waiting-tests"
+    return found
 
 
 def evidence(found, limit=40):
@@ -420,7 +553,7 @@ def validate_tests(tests):
     if "author_model" in tests and not isinstance(tests["author_model"], str):
         errors.append("tests.author_model: a model name")
     from .mutation import validate
-    return errors + validate(tests)
+    return errors + bud.validate(tests) + validate(tests)
 
 
 def validate_unit(unit, adapter):

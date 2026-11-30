@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import integrity_run as tr
+from . import integrity_split as split
 from . import mutation_gen as gen
 from . import mutation_tools as tools
 from . import packs, runners, services
@@ -304,21 +305,14 @@ def hand_back(ctx, owned):
     by_unit = {}
     for m in owned:
         by_unit.setdefault(m["owner"], []).append((m["symbol"], m["kind"] if m["kind"] in KINDS else "other"))
-    state = (load(Path(ctx["run_dir"]) / "state.json") or {}).get("units") or {}
     written = []
     for t, items in sorted(by_unit.items()):
-        st = state.get(t) or {}
-        if st.get("status") != "handed-off" or tr.git(ctx["root"], "merge-base", "--is-ancestor", st.get("head", ""),
-                                                      ctx["head"]).returncode:
+        if not split.returnable(ctx, t):
             continue
-        path = Path(ctx["unit_dir"]) / f"{t}.verdict.json"
-        v = load(path) or {"run": unit["run"], "unit": t}
         lines = [msg(lang, "symbol_line", symbol=s, what=msg(lang, k)) + (f" ({n})" if n > 1 else "")
                  for (s, k), n in sorted(Counter(items).items())]
-        v.update(verdict="red", reason=msg(lang, "tests_reason", unit=unit["id"], n=len(items)),
-                 evidence="\n".join(lines), returned={"by": unit["id"], "at": now(),
-                                                      "survivors": [{"symbol": s, "kind": k} for s, k in items]})
-        save(path, v)
+        split.give_back(ctx, t, msg(lang, "tests_reason", unit=unit["id"], n=len(items)), "\n".join(lines),
+                        {"survivors": [{"symbol": s, "kind": k} for s, k in items]})
         written.append(t)
     return written
 
