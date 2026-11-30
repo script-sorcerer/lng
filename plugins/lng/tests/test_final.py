@@ -41,6 +41,35 @@ class SelectTest(unittest.TestCase):
         self.assertTrue(any("checks.full.final" in e for e in adapters.validate(a)), adapters.validate(a))
         a["checks"]["full"] = {"when": ["src/**"], "cmd": "true", "final": "yes"}
         self.assertTrue(any("checks.full.final: true or false" in e for e in adapters.validate(a)))
+        a["remotes"] = {"box": {"host": "box", "dir": "/srv/x"}}
+        a["checks"]["full"] = {"when": ["src/**"], "cmd": "true", "runner": "remote:ssh:box", "final": True}
+        self.assertTrue(any("checks.full.final" in e and "remote:ssh:box" in e for e in adapters.validate(a)),
+                        adapters.validate(a))
+
+    def test_a_gate_check_cannot_cover_a_final_check(self):
+        a = self.adapter()
+        a["checks"]["smoke"]["covers"] = ["full"]
+        del a["checks"]["full"]["covers"]
+        self.assertEqual(adapters.validate(a), [
+            "checks.smoke.covers: full is final, and a check outside lng final cannot cover it: it would never run"])
+        a["checks"]["smoke"]["final"] = True
+        self.assertEqual(adapters.validate(a), [], "one final check may cover another")
+
+    def test_a_final_check_in_always_runs_in_final_only(self):
+        a = self.adapter()
+        a["always"] = ["full"]
+        del a["checks"]["full"]["covers"]
+        self.assertEqual([c["name"] for c in adapters.select_checks(a, ["docs/x.md"])], [])
+        self.assertEqual([c["name"] for c in adapters.select_checks(a, ["docs/x.md"], final=True)], ["full"])
+        self.assertEqual(adapters.unguarded(a), ["checks.full: final and always, and no gate check is in always"])
+
+    def test_with_the_files_a_narrower_gate_mask_does_not_hide_the_rest(self):
+        a = self.adapter()
+        a["checks"]["smoke"]["when"] = ["src/a/**"]
+        self.assertEqual(adapters.unguarded(a), [], "masks alone cannot tell")
+        self.assertEqual(adapters.unguarded(a, ["src/a/x.py", "src/b/y.py", "src/b/z.py", "docs/r.md"]), [
+            "checks.full.when: src/** has no gate check for 2 files, only this final one (for example src/b/y.py)"])
+        self.assertEqual(adapters.unguarded(a, ["src/a/x.py", "docs/r.md"]), [])
 
     def test_a_path_with_only_a_final_check_is_reported(self):
         a = self.adapter()
@@ -101,6 +130,18 @@ class FinalStageTest(Case):
                    [{"from": "a", "to": "fix", "carries": "src/a.txt"}])
         f = self.f.lng("final", "--run", "r1")
         self.assertEqual(f.returncode, 0, f.stdout + f.stderr)
+
+    def test_a_failed_bootstrap_in_final_asks_for_no_fix_unit(self):
+        a = with_final()
+        a["bootstrap"] = {"when": ["src/**"], "cmd": 'test ! -f "$LNG_HOME/broken"'}
+        self.f.set_adapter(a)
+        self.green("a", "good\n", [unit("a", ["src/**"])])
+        (self.f.home / "broken").write_text("")
+        f = self.f.lng("final", "--run", "r1")
+        self.assertEqual(f.returncode, 1, f.stdout + f.stderr)
+        self.assertIn("the worktree could not be prepared", f.stdout)
+        self.assertNotIn("add a unit", f.stdout)
+        self.assertEqual(self.runs(), 0)
 
 
 if __name__ == "__main__":

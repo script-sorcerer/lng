@@ -72,6 +72,9 @@ def validate(a):
             errors.append(f"{where}.inputs: a list of path masks")
         if "covers" in c and not (_strings(c["covers"]) and all(n in checks and n != name for n in c["covers"])):
             errors.append(f"{where}.covers: a list of other check names")
+        elif c.get("final") is not True:
+            errors += [f"{where}.covers: {n} is final, and a check outside lng final cannot cover it: it would never run"
+                       for n in c.get("covers", []) if isinstance(checks[n], dict) and checks[n].get("final") is True]
         if "env" in c and not (isinstance(c["env"], dict) and all(isinstance(v, str) for v in c["env"].values())):
             errors.append(f"{where}.env: an object of strings")
         for s in c.get("services", []):
@@ -292,8 +295,9 @@ def drift(adapter, tracked):
     return stale
 
 
-def unguarded(adapter):
-    """Paths that only `final` checks watch: units that change them reach the integration branch unchecked."""
+def unguarded(adapter, files=None):
+    """Paths that only `final` checks watch: units that change them reach the integration branch unchecked.
+    With the project's files the answer is exact; without them two masks that overlap count as guarded."""
     from .common import overlap
     checks = adapter["checks"]
     gate = [c for c in checks.values() if not c.get("final")]
@@ -307,8 +311,15 @@ def unguarded(adapter):
             continue
         if name in adapter.get("always", []):
             lines.append(f"checks.{name}: final and always, and no gate check is in always")
-        lines += [f"checks.{name}.when: {mask} has no gate check, only this final one"
-                  for mask in check.get("when", []) if not any(overlap(mask, g) for g in gate_masks)]
+        for mask in check.get("when", []):
+            if files is None:
+                if not any(overlap(mask, g) for g in gate_masks):
+                    lines.append(f"checks.{name}.when: {mask} has no gate check, only this final one")
+                continue
+            bare = [f for f in files if matches(f, [mask]) and not matches(f, gate_masks)]
+            if bare:
+                lines.append(f"checks.{name}.when: {mask} has no gate check for {len(bare)} files, only this final one "
+                             f"(for example {bare[0]})")
     return lines
 
 
@@ -330,10 +341,10 @@ def cmd_check(a):
         print("\n".join(problems))
         return 1
     root = Path(a.path).resolve().parent.parent
-    stale = drift(data, tracked_files(root)) if (root / ".git").exists() else []
-    for line in stale:
+    files = tracked_files(root) if (root / ".git").exists() else None
+    for line in drift(data, files) if files is not None else []:
         print("drift: " + line)
-    for line in unguarded(data):
+    for line in unguarded(data, files):
         print("warning: " + line)
     project = sum(e["layer"] == "project" for e in entries)
     print(f"adapter ok: {len(data['checks'])} checks, practice {len(entries) - project} base and {project} project entries")
