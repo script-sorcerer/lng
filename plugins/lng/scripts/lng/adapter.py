@@ -46,6 +46,8 @@ def validate(a):
     if not isinstance(services, dict):
         errors.append("services: an object")
         services = {}
+    if "parallel" in a and (isinstance(a["parallel"], bool) or not isinstance(a["parallel"], int) or a["parallel"] < 1):
+        errors.append("parallel: how many light checks may run at once, a whole number from 1")
     for name, c in checks.items():
         where = f"checks.{name}"
         if not isinstance(c, dict):

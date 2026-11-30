@@ -50,13 +50,14 @@ Run it with `run_in_background: true` when the checks are long. It measures ever
 - `gate`: runs at every worker stop;
 - `heavy` (slower than `--heavy-secs`, 60): one at a time per machine;
 - `deferred` (the gate checks together are over `--hook-secs`, 300; the longest go first): too long for the stop hook, `lng recheck` runs it;
-- `final` (slower than `--final-secs`, 300, and a faster check watches every file it watches): runs once, in `lng final`.
+- `final` (slower than `--final-secs`, 300, and a faster check watches every file it watches): runs once, in `lng final`;
+- `parallel`: the second run of the local checks that are not heavy and need no service is made with all of them at once. All pass → the adapter gets `parallel: N` and these checks run at the same time from then on. `parallel: off (...)` names the checks that pass alone and fail beside the others: they share something (a port, a file, a cache directory).
 
 Excluded, and not gates: `excluded (fails)` on a clean HEAD with the reason, `excluded (flaky)` when the two runs differ, `excluded (requires)` when the command is not installed here (with a proposed other runner), `excluded (env)` when an `env` placeholder is not filled.
 
 ## 5. Show the result once
 
-One message, a short table: each check with its command, its time and its place; the excluded ones with their reasons and what would fix them; the lanes; the bootstrap commands. Say what a `final` check means for the person: it runs once before the merge question, not per unit. Then one question: write it?
+One message, a short table: each check with its command, its time and its place; the excluded ones with their reasons and what would fix them; the lanes; the bootstrap commands. Say what a `final` check means for the person: it runs once before the merge question, not per unit. When `parallel` is off, name the checks that disturb each other and what they share if the commands show it: fixing that is what turns it on at the next setup. Then one question: write it?
 
 ## 6. Write
 

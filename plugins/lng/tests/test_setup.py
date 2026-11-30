@@ -562,8 +562,8 @@ class CalibrateTest(unittest.TestCase):
         self.assertTrue(checks["long"]["final"])
         self.assertNotIn("final", checks["alone"], "no faster check watches docs/: it stays at the gate")
         self.assertNotIn("final", checks["quick"])
-        self.assertRegex(r.stdout, r"long: ok \(0\.\ds\) final\n")
-        self.assertRegex(r.stdout, r"alone: ok \(0\.\ds\) gate\n")
+        self.assertRegex(r.stdout, r"long: ok \(0\.\ds\) final, parallel\n")
+        self.assertRegex(r.stdout, r"alone: ok \(0\.\ds\) gate, parallel\n")
         self.assertEqual(lng("adapter", "check", str(out)).stdout.count("warning:"), 0)
 
     def test_the_longest_gate_checks_are_deferred_until_the_rest_fit_the_hook(self):
@@ -575,8 +575,8 @@ class CalibrateTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         checks = json.loads(out.read_text())["checks"]
         self.assertEqual([n for n, c in checks.items() if c.get("defer")], ["a"])
-        self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) deferred\n")
-        self.assertRegex(r.stdout, r"b: ok \(0\.\ds\) gate\n")
+        self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) deferred, parallel\n")
+        self.assertRegex(r.stdout, r"b: ok \(0\.\ds\) gate, parallel\n")
 
     def test_default_thresholds_leave_quick_checks_at_the_gate(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
@@ -586,6 +586,53 @@ class CalibrateTest(unittest.TestCase):
         checks = json.loads(out.read_text())["checks"]
         self.assertEqual(checks["a"], {"cmd": "sleep 0.6", "when": ["**"], "heavy": True})
         self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) gate, heavy\n")
+
+    @unittest.skipUnless((os.cpu_count() or 1) > 1, "one processor: calibration leaves parallel off")
+    def test_light_checks_that_pass_together_set_parallel(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n", "tools/slow.py": SLOW})
+        adapter = {"version": 1, "checks": {"a": {"cmd": "true", "when": ["**"]},
+                                            "b": {"cmd": "true", "when": ["**"]},
+                                            "slow": {"cmd": "python3 tools/slow.py", "when": ["**"]}}}
+        r, out = self.calibrate(root, adapter)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        final = json.loads(out.read_text())
+        self.assertEqual(final["parallel"], 2, "the heavy check is not one of them")
+        self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) gate, parallel\n")
+        self.assertRegex(r.stdout, r"slow: ok \(0\.\ds\) gate, heavy\n")
+        self.assertIn("parallel: 2 (the light checks passed while running together)", r.stdout)
+        self.assertEqual(lng("adapter", "check", str(out)).returncode, 0)
+
+    def test_checks_that_fail_only_together_leave_parallel_off(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        alone = "mkdir .only-one 2>/dev/null || exit 1; sleep 0.4; rmdir .only-one"
+        adapter = {"version": 1, "parallel": 4, "checks": {"a": {"cmd": alone, "when": ["**"]},
+                                                           "b": {"cmd": alone, "when": ["**"]}}}
+        r, out = self.calibrate(root, adapter, "--heavy-secs", "100")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        final = json.loads(out.read_text())
+        self.assertEqual(sorted(final["checks"]), ["a", "b"], "both pass alone: neither is excluded")
+        self.assertNotIn("parallel", final, "a parallel the proposal carried is taken out when it is disproved")
+        self.assertRegex(r.stdout, r"parallel: off \([ab] passed alone and not while the others ran\)")
+        self.assertRegex(r.stdout, r"a: ok \(0\.\ds\) gate\n")
+
+    @unittest.skipUnless((os.cpu_count() or 1) > 1, "one processor: calibration leaves parallel off")
+    def test_a_check_that_fails_twice_is_flaky_and_the_rest_stay_parallel(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        first_only = "test ! -f .seen || exit 1; touch .seen"
+        adapter = {"version": 1, "checks": {"a": {"cmd": "true", "when": ["**"]},
+                                            "b": {"cmd": "true", "when": ["**"]},
+                                            "f": {"cmd": first_only, "when": ["**"]}}}
+        r, out = self.calibrate(root, adapter)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        final = json.loads(out.read_text())
+        self.assertEqual(final["excluded"]["f"]["kind"], "flaky")
+        self.assertEqual(final["parallel"], 2)
+
+    def test_one_light_check_gets_no_parallel(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        r, out = self.calibrate(root, {"version": 1, "checks": {"a": {"cmd": "true", "when": ["**"]}}})
+        self.assertNotIn("parallel", out.read_text())
+        self.assertNotIn("parallel", r.stdout)
 
     def test_stdout_gets_the_adapter_without_out(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})

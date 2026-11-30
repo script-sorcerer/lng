@@ -3,7 +3,9 @@ import importlib
 import os
 import signal
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import common
@@ -35,28 +37,61 @@ def heavy_lock():
     return open(common.HOME / "heavy.lock", "w")
 
 
-def shell(cmd, cwd, env=None, timeout=600):
+def kill(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+class Group:
+    """The commands of checks that run at the same time. `stop` kills them all, and any that starts later."""
+
+    def __init__(self):
+        self.lock, self.procs, self.stopped = threading.Lock(), set(), False
+
+    def add(self, proc):
+        with self.lock:
+            self.procs.add(proc)
+            late = self.stopped
+        if late:
+            kill(proc)
+
+    def drop(self, proc):
+        with self.lock:
+            self.procs.discard(proc)
+
+    def stop(self):
+        with self.lock:
+            self.stopped, procs = True, list(self.procs)
+        for proc in procs:
+            kill(proc)
+
+
+def shell(cmd, cwd, env=None, timeout=600, group=None):
     proc = subprocess.Popen(cmd, shell=True, cwd=cwd, env={**os.environ, **(env or {})}, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
+    if group is not None:
+        group.add(proc)
     try:
         text, _ = proc.communicate(timeout=timeout)
         return proc.returncode, text
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill(proc)
         text, _ = proc.communicate()
         return "timeout", text
+    finally:
+        if group is not None:
+            group.drop(proc)
 
 
-def run_local(ctx, check):
+def run_local(ctx, check, group=None):
     lock = heavy_lock() if check.get("heavy") else None
     try:
         if lock:
             acquire(lock)
-        rc, text = shell(check["cmd"], ctx["root"], check.get("env"), check.get("timeout", 600))
+        rc, text = shell(check["cmd"], ctx["root"], check.get("env"), check.get("timeout", 600), group)
     finally:
         if lock:
             lock.close()
@@ -71,11 +106,11 @@ def kind(runner):
     return runner
 
 
-def run_one(ctx, check):
+def run_one(ctx, check, group=None):
     runner = check.get("runner", "local")
     k = kind(runner)
     if k == "local":
-        return run_local(ctx, check)
+        return run_local(ctx, check, group)
     try:
         mod = importlib.import_module(f".runner_{k}", __package__)
     except ImportError:
@@ -83,32 +118,90 @@ def run_one(ctx, check):
     return mod.run(ctx, check)
 
 
+def light(check):
+    """A check that may run beside others: local, without the machine-wide heavy lock and without a service."""
+    return check.get("runner", "local") == "local" and not check.get("heavy") and not check.get("services")
+
+
+def limit_of(ctx):
+    n = (ctx.get("adapter") or {}).get("parallel")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 1 else 1
+
+
+def attempt(ctx, check, services, cache, group=None):
+    """One check: its result row and its output; the output is None for a pass taken from the cache."""
+    hit = (cache or {}).get(check["name"])
+    if hit and hit.get("cmd") == (check.get("cmd") or check.get("ask")) \
+            and hit.get("runner", "local") == check.get("runner", "local"):
+        return dict(hit, cached=True), None
+    started = time.monotonic()
+    problem = services(ctx, check) if services is not None and check.get("services") else None
+    res = {"rc": "service", "text": problem, "status": "fail"} if problem else run_one(ctx, check, group)
+    row = {"name": check["name"], "cmd": check.get("cmd") or check.get("ask"),
+           "runner": check.get("runner", "local"), "rc": res["rc"], "status": res["status"],
+           "secs": round(time.monotonic() - started), **({"note": res["note"]} if res.get("note") else {})}
+    return row, res.get("text") or ""
+
+
+def write_log(log, check, row, text):
+    log.write(f"$ [{check.get('runner', 'local')}] {check.get('cmd') or check.get('ask')}\n{text}\nexit {row['rc']}\n\n")
+    log.flush()
+
+
+def run_together(ctx, checks, limit, log, cache):
+    """Up to `limit` light checks at once. The first red kills the ones still running and keeps the rest from
+    starting, so a cheap red returns at once; a killed check leaves no row."""
+    group, lock, done, failure = Group(), threading.Lock(), {}, []
+
+    def work(check):
+        if group.stopped:
+            return
+        row, text = attempt(ctx, check, None, cache, group)
+        with lock:
+            if failure:
+                return
+            if text is not None:
+                write_log(log, check, row, text)
+            done[check["name"]] = row
+            if row["status"] == "fail":
+                failure.append({"name": check["name"], "evidence": tail(text)})
+                group.stop()
+
+    with ThreadPoolExecutor(max_workers=limit) as pool:
+        list(pool.map(work, checks))
+    return done, failure[0] if failure else None
+
+
 def run_checks(ctx, checks, log_path, services=None, cache=None):
+    """Run the selected checks until the first failure. Returns the result rows in the order of `checks` with
+    the failed one last, and the failure. With `parallel` in the adapter the light checks run first, together;
+    the others follow one at a time."""
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-    results, failure = [], None
+    limit = limit_of(ctx)
+    together = [c for c in checks if light(c)] if limit > 1 else []
+    if len(together) < 2:
+        together = []
+    done, failure = {}, None
+
+    def rows():
+        found = [done[c["name"]] for c in checks if c["name"] in done and c["name"] != (failure or {}).get("name")]
+        return found + ([done[failure["name"]]] if failure else [])
+
     with open(log_path, "a" if cache else "w") as log:
-        for check in checks:
-            hit = (cache or {}).get(check["name"])
-            if hit and hit.get("cmd") == (check.get("cmd") or check.get("ask")) \
-                    and hit.get("runner", "local") == check.get("runner", "local"):
-                results.append(dict(hit, cached=True))
-                continue
-            started = time.monotonic()
+        if together:
+            done, failure = run_together(ctx, together, limit, log, cache)
+        for check in [] if failure else [c for c in checks if c not in together]:
             try:
-                problem = services(ctx, check) if services is not None and check.get("services") else None
-                res = {"rc": "service", "text": problem, "status": "fail"} if problem else run_one(ctx, check)
+                row, text = attempt(ctx, check, services, cache)
             except Busy:
-                raise Busy(results)
-            text = res.get("text") or ""
-            log.write(f"$ [{check.get('runner', 'local')}] {check.get('cmd') or check.get('ask')}\n{text}\nexit {res['rc']}\n\n")
-            log.flush()
-            results.append({"name": check["name"], "cmd": check.get("cmd") or check.get("ask"),
-                            "runner": check.get("runner", "local"), "rc": res["rc"], "status": res["status"],
-                            "secs": round(time.monotonic() - started), **({"note": res["note"]} if res.get("note") else {})})
-            if res["status"] == "fail":
+                raise Busy(rows())
+            if text is not None:
+                write_log(log, check, row, text)
+            done[check["name"]] = row
+            if row["status"] == "fail":
                 failure = {"name": check["name"], "evidence": tail(text)}
                 break
-    return results, failure
+    return rows(), failure
 
 
 def pending(results):

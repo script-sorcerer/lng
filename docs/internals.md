@@ -63,6 +63,17 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - Status contract: exit 0 and the first word of stdout. `pending running queued waiting in_progress` keep waiting; `success passed pass` pass; any other word, empty output, a non-zero exit, a push error, or the deadline is `fail`. The `log` command output is appended to the text. A pass also needs the checked commit sha as a word in that first line (`success <sha>`), so a stale pipeline cannot pass a new commit.
 - `lng ci-allow --run R --quote "<their words>" [--unit U]` stores the quote once per run, then calls `gate.resume` for every unit of the run whose verdict is `manual-pending` because of a CI check.
 
+### Parallel checks
+
+Spec 5, `parallel: N`. `run_checks` is the one place that knows about it, so the gate, `lng recheck`, `lng merge` and `lng final` all get it.
+- `light(check)`: a local check without `heavy` and without `services`. With `parallel` over 1 and at least two light checks selected, `run_together` runs them first on a thread pool of N; the other checks follow one at a time, in their order. With one light check, or without the key, the run is the old loop.
+- `Group` holds the running commands of the light checks. `shell(..., group)` registers the process, which leads its own session; the first failed check calls `group.stop()`, which kills every process group and any that registers later. A check that has not started returns without running.
+- A killed check has no row: it neither passed nor failed. So the rows are the checks that finished before the failure, in the order of `checks`, then the failed one, last: `results[-1]` is the failure for every caller, as in the sequential run. Only the first failure is reported.
+- The log is written under one lock, one block per finished check, in the order they finish.
+- A kept pass (`cache`, spec 5 `pure`) is taken inside the group like anywhere else and runs nothing.
+- `runners.Busy` cannot come from the group: only `heavy` checks take the machine lock.
+- `adapter.validate`: `parallel` is a whole number from 1 (`true` is not a number here).
+
 ## Test-first split in the graph
 
 - `lng merge` on a `kind: tests` unit does not merge. It sets status `handed-off` with the checked `head`.
@@ -285,7 +296,8 @@ Spec 7. `finalize(adapter, results, files, final_secs, hook_secs)` drops what ca
 - `final`: checks are visited from the fastest. One slower than `final_secs` becomes final when every tracked file it watches (`when`, or every file for a check in `always`) matches the `when` of a strictly faster check that is not final, or such a check is in `always`. The files are `adapter.tracked_files(root)`, not mask algebra: masks that only overlap do not guard a path. A check that watches no tracked file stays.
 - `defer`: while the timed checks that are neither final nor deferred sum over `hook_secs`, the longest gets `defer`.
 - Untimed checks (manual and remote runners, `--keep`) guard nothing and count for nothing. `None` for a threshold switches its step off.
-- `report` prints each passing check as `<name>: ok (<secs>s) <gate|deferred|final>[, heavy]`.
+- `report` prints each passing check as `<name>: ok (<secs>s) <gate|deferred|final>[, heavy][, parallel]`, then `parallel: N (...)` or `parallel: off (...)`.
+- `parallel`: `calibrate_checks` runs every check once alone, then `together_runs` makes the second run of the light ones that passed inside `heavy_secs`, all at once in the same worktree. One that fails there runs alone again: a pass puts it in `disturbed`, a failure makes it `flaky` like any check whose two runs differ. Their time is the run alone, since the time beside others is inflated. `finalize` sets `parallel` to the number of proven light checks left in the adapter, at most `os.cpu_count()`, when nothing was disturbed and that number is over 1; with a disturbed check it removes a `parallel` the proposal carried. With fewer than two light checks there is no together run and the key is left as it came.
 
 ## Tests
 

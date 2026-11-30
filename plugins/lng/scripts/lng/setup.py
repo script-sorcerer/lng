@@ -1,13 +1,15 @@
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import ci, packs
+from . import ci, packs, runners
 from . import practice_measures
 from .adapter import DEFAULT_PATH, dumps, tracked_files, validate
 from .common import die, git, matches, save
@@ -414,7 +416,7 @@ def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
     if r.returncode:
         shutil.rmtree(base, ignore_errors=True)
         die(f"cannot make a throwaway worktree at HEAD: {r.stderr.strip()}")
-    results, hint = {}, runner_hint(root)
+    results, first, together, hint = {}, {}, None, runner_hint(root)
     try:
         failed = bootstrap_worktree(bootstrap, wt)
         if failed:
@@ -429,15 +431,36 @@ def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
             elif unset_env(check):
                 results[name] = {"kind": "env", "reason": "env not filled: " + ", ".join(unset_env(check))}
             else:
-                results[name] = judge(name, check, [measure(check, wt), measure(check, wt)], heavy_secs, hint)
+                first[name] = measure(check, wt)
+            if name in results:
+                print(f"calibrated {name}: {results[name]['kind']}", file=sys.stderr, flush=True)
+        names = [n for n, (rc, _, secs) in first.items() if rc == 0 and secs <= heavy_secs and runners.light(checks[n])]
+        second, together = ({}, None) if len(names) < 2 else together_runs(checks, names, wt)
+        for name, run in first.items():
+            results[name] = judge(name, checks[name], [run, second.get(name) or measure(checks[name], wt)],
+                                  heavy_secs, hint)
+            if name in second and results[name]["kind"] == "ok":
+                results[name].update(seconds=run[2], heavy=False)  # the time alone: beside others it is inflated
             print(f"calibrated {name}: {results[name]['kind']}", file=sys.stderr, flush=True)
     finally:
         git(root, "worktree", "remove", "--force", str(wt))
         shutil.rmtree(base, ignore_errors=True)
-    return results
+    return {n: results[n] for n in checks if n in results}, together
 
 
-def finalize(adapter, results, files=(), final_secs=None, hook_secs=None):
+def together_runs(checks, names, wt):
+    """The second run of the light checks, all at once in one worktree, as the gate would run them: the proof
+    that `parallel` is safe here. A check that fails there runs alone once more: a pass means the checks disturb
+    each other, a second failure is flaky and says nothing about the others."""
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        runs = dict(zip(names, pool.map(lambda n: measure(checks[n], wt), names)))
+    failed = [n for n in names if runs[n][0] != 0]
+    for name in failed:
+        runs[name] = measure(checks[name], wt)
+    return runs, {"names": names, "disturbed": [n for n in failed if runs[n][0] == 0]}
+
+
+def finalize(adapter, results, files=(), final_secs=None, hook_secs=None, together=None):
     final = json.loads(json.dumps(adapter))
     excluded = {}
     for name, res in results.items():
@@ -448,6 +471,11 @@ def finalize(adapter, results, files=(), final_secs=None, hook_secs=None):
             excluded[name] = dict(res, cmd=final["checks"].pop(name).get("cmd", ""))
     final["always"] = [n for n in final.get("always", []) if n in final["checks"]]
     place(final, {n: r["seconds"] for n, r in results.items() if r["kind"] == "ok"}, list(files), final_secs, hook_secs)
+    if together:
+        proven = [n for n in together["names"] if n in final["checks"] and runners.light(final["checks"][n])]
+        final.pop("parallel", None)
+        if not together["disturbed"] and min(len(proven), os.cpu_count() or 1) > 1:
+            final["parallel"] = min(len(proven), os.cpu_count() or 1)
     if excluded:
         final["excluded"] = excluded
     return final
@@ -478,22 +506,27 @@ def place(final, timed, files, final_secs, hook_secs):
             gate.remove(longest)
 
 
-def placed(check):
+def placed(check, parallel=False):
     where = "final" if check.get("final") else "deferred" if check.get("defer") else "gate"
-    return where + (", heavy" if check.get("heavy") else "")
+    return where + (", heavy" if check.get("heavy") else "") + (
+        ", parallel" if parallel and runners.light(check) else "")
 
 
-def report(results, final):
+def report(results, final, together=None):
     lines = []
     for name, res in results.items():
         kind = res["kind"]
         if kind == "ok":
-            lines.append(f"{name}: ok ({res['seconds']:.1f}s) {placed(final['checks'][name])}")
+            lines.append(f"{name}: ok ({res['seconds']:.1f}s) {placed(final['checks'][name], 'parallel' in final)}")
         elif kind == "kept":
             lines.append(f"{name}: kept, {res['reason']}")
         else:
             extra = f"; propose {res['propose_runner']}" if "propose_runner" in res else ""
             lines.append(f"{name}: excluded ({kind}): {res['reason']}{extra}")
+    if together and "parallel" in final:
+        lines.append(f"parallel: {final['parallel']} (the light checks passed while running together)")
+    elif together and together["disturbed"]:
+        lines.append(f"parallel: off ({', '.join(together['disturbed'])} passed alone and not while the others ran)")
     lines.append(f"final adapter: {len(final['checks'])} checks, {len(final.get('excluded', {}))} excluded")
     return lines
 
@@ -528,12 +561,12 @@ def cmd_detect(a):
 def cmd_calibrate(a):
     root = Path(a.root).resolve()
     adapter = read_adapter(a.adapter)
-    results = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs,
-                                boot_entries(adapter) if a.bootstrap else (), set(a.keep or []))
-    final = finalize(adapter, results, tracked_files(root), a.final_secs, a.hook_secs)
+    results, together = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs,
+                                          boot_entries(adapter) if a.bootstrap else (), set(a.keep or []))
+    final = finalize(adapter, results, tracked_files(root), a.final_secs, a.hook_secs, together)
     measured = practice_measures.calibrate(root, adapter.get("measures") or {}, set(a.skip or []))
     final = practice_measures.finalize(final, measured)
-    print("\n".join(report(results, final) + practice_measures.report(measured)))
+    print("\n".join(report(results, final, together) + practice_measures.report(measured)))
     errors = validate(final)
     if errors:
         print("final adapter is not valid:\n" + "\n".join(errors), file=sys.stderr)
