@@ -91,6 +91,7 @@ A worker cannot replace the gate or the adapter in its own worktree. `lng plan` 
   "version": 1,
   "language": "ru",
   "always": ["structure"],
+  "parallel": 3,
   "checks": {
     "structure": {"cmd": "python3 tools/check-structure.py", "timeout": 300},
     "host":  {"when": ["desktop/host/**", "Cargo.lock"], "cmd": "cargo test --locked -p adam-host",
@@ -110,6 +111,7 @@ A worker cannot replace the gate or the adapter in its own worktree. `lng plan` 
     "static": "python",
     "stubs": ["raise NotImplementedError"],
     "mutation": {"tool": "mutmut", "threshold": 0.8},
+    "budget": {"test": 2, "run": 120},
     "author_model": "opus"
   },
   "lanes": {
@@ -131,6 +133,9 @@ Rules:
 - `inputs` lists the masks of the files a `pure` check reads. Its pass is then kept per the content of those files, not per whole tree, so a merge that changed only other files (a server change under a client build) reuses it. Without `inputs` the key is the whole tree. A mask too narrow reuses a stale pass: list everything the command reads, the build scripts included.
 - A `defer` check is too long for the stop hook: the harness ends an agent whose hook stays silent for about ten minutes, and the gate dies with it. The hook runs the other checks and gives the verdict `deferred`; the orchestrator runs `lng recheck` in the background, which runs the deferred checks and gives the final verdict. A quick red still returns from the hook at once.
 - `covers` names other checks this one includes (a full suite covers the smoke suite). When both are selected, the covered ones are dropped.
+- A `final` check runs once per run, in `lng final`, on the whole diff of the run. The gate and `lng merge` do not run it, and drop it before `covers` is applied, so a final full suite that covers the smoke suite still leaves the smoke suite to every unit. It is for checks too long to repeat per unit (a full suite, a cook, long sweeps). A final check runs locally: `lng final` has no remote or manual step. `lng adapter check` warns when a path of a final check has no gate check, since units that change it would merge unchecked.
+- `parallel: N` lets the gate, `lng merge` and `lng final` run up to N selected checks at once. Only local checks that are not `heavy` and need no service run this way; the others run one at a time after them, as before. The first red kills the checks still running, so a cheap red still returns at once. Without the key, checks run one at a time. Calibration sets it only after the checks passed while running together.
+- A check that can split its own work (shards, worker processes) does that inside its command, and stays one check with one exit code. lng does not split a check: it cannot prove that the parts together are the whole.
 - `bootstrap` prepares a fresh worktree (for example `npm ci`, `uv sync`). Build caches are shared through the adapter's `env`.
 
 ## 6. Runners
@@ -155,9 +160,15 @@ A remote or manual check never turns a red local result green. All checks of a u
 3. Calibrate. Run every check on a clean HEAD twice:
    - fails on a clean HEAD → excluded, with the reason;
    - differs between the two runs → `flaky`, reported, not used as a gate until fixed;
-   - long → `heavy`;
    - cannot run here (missing toolchain) → `requires` with another runner proposed.
-4. Show the result once. After the person's yes, write `.claude/lng.json` and suggest a commit.
+   The measured times then place each check, so the person does not sort checks by hand:
+   - longer than `--heavy-secs` (60) → `heavy`;
+   - longer than `--final-secs` (300), while every path it watches is also watched by a faster check → `final`;
+   - the stop hook dies after about ten minutes of silence, so while the gate checks together take longer than `--hook-secs` (300), the longest of them gets `defer`;
+   - the second run of the checks that are local, not heavy and need no service is made with all of them at once. All pass → `parallel` is set. One fails → it runs alone once more: a pass means the checks disturb each other and `parallel` stays off; a second failure is `flaky`.
+4. Show the result once: each check with its time and its place (gate, deferred, final, parallel), and what was excluded. After the person's yes, write `.claude/lng.json` and suggest a commit.
+
+The person is asked before calibration only about commands that start services or reach the network. A slow check is not a question: calibration measures it and places it.
 
 Drift: on every run, `lng plan` warns when a `when` mask matches no file in the repo. That means the adapter is stale (for example after a stack migration), and setup should run again.
 
@@ -278,6 +289,19 @@ Known gaps, found by a red team and left open on purpose:
 - The hook timeout is 3600 s. A gate that waits for the heavy lock and runs long checks, red first and mutations can pass it; then there is no verdict, `collect` says `no-verdict` and nothing merges.
 - Test runs use a tree without `.git`. A suite that needs git sets `tests.git: true`, and a test can then tell the red-first graft from the head.
 
+### 9.9 Time budget for new tests
+
+Workers write many tests, and the gate runs them at every stop, so a slow new test taxes every later unit. `tests.budget` bounds them:
+- `test`: seconds one new test may take. It needs per-test times, which only the `junit` report carries; with another report the verdict records the budget as `skipped` with the reason, never as passed.
+- `run`: seconds the run of the unit's test files may take, measured around the command, so it includes the runner's start. It works with every report.
+
+Rules:
+- Only tests new against the base are judged, and only in a run where they pass. The red-first run times stubs and is not judged.
+- Timing is noisy on a loaded machine and a red costs one of three attempts. An overrun is measured once more in a fresh run, and the verdict is red only when both runs are over the budget.
+- With the split, the tests of `T` fail on stubs, so `T`'s gate does not judge them. The gate of `I` does, on `T`'s tests at `I`'s head. `I` cannot edit tests: an overrun goes back to `T` the way surviving mutants do, and `I` gets `waiting-tests`.
+- The contract carries the budget, and both agent prompts say how to stay inside it: no sleeps or real waiting, no network, small fixtures built in memory, no state shared between tests, so the tests can run in any order and at the same time.
+- A scenario that cannot be fast is not a unit test: it belongs in a check marked `final`.
+
 ## 10. Graph
 
 - `lng plan <file>` validates the graph:
@@ -292,7 +316,8 @@ Known gaps, found by a red team and left open on purpose:
 - Return paths:
   - correction: the gate returns the worker itself, up to three times. After a merge, `lng merge` re-runs the checks on the integration branch and undoes its own merge if they are red. `lng retry` prepares the return message for that one unit;
   - learning: `lng lesson` appends a constraint derived from the verdicts to `docs/agents/lng-lessons.md` in the project, and commits it. The splitter reads it, not the workers.
-- `lng final` runs the selected checks on the whole diff of the run. The person's one step at the end is approving the merge.
+- `lng final` runs the selected checks on the whole diff of the run, the `final` ones included. The person's one step at the end is approving the merge.
+- A red `lng final` names the failed check and prints its evidence. Merged units are not reopened: the fix is a new unit in the plan (`lng plan`, `lng next`), and `lng final` runs again. Passes of `pure` checks are kept, so the second run repeats only what the fix touched.
 
 ## 11. State
 
@@ -476,3 +501,7 @@ As built (ticket 19):
 | 20 | Measures with a ratchet: adapter `measures`, built-in counts, `when: final`; setup proposes lizard and jscpd when installed | 17 | a head worse than the base beyond tolerance is red; a missing tool is `skipped` |
 | 21 | Ledger and `lng practice propose`; graph skill steps for drafting an entry as a hold unit | 17, 18 | the same red reason in two units yields one proposal; a drafted entry that fails `verify` is refused |
 | 22 | Thin adapters for `adam-ai-client` and `adam-ai-server`; a live probe of the practice gate on `lng-probe` | 19, 20, 21 | both adapters hold only commands, lanes, measures and project entries; a live worker that adds a base violation gets it back and fixes it |
+| 23 | Final-stage checks: `final` on a check; the gate and `lng merge` drop it before `covers`; `lng final` runs it and names a failed check with its evidence; `adapter check` rejects a final check with a remote or manual runner and warns about paths with no gate check; graph skill: `lng final` in the background, a red final is fixed by a new unit | — | a final check does not run at the gate or at merge and runs at final; a final suite that covers the smoke suite leaves the smoke suite at the gate; after a red final a fix unit merges and final is green |
+| 24 | Time budget for new tests (9.9): `tests.budget`, per-test times from junit, the second run before red, `skipped` without times, the return to `T` in a split, the budget in the contract and both agent prompts | — | a new test over `test` is red and names the test; a slow test that existed at the base is not; an overrun in one run only is green; with the `unittest` report `test` is `skipped` and `run` is judged |
+| 25 | Setup in one pass: calibration places checks by measured time (`heavy`, `final`, `defer`), the report shows time and place, the skill asks only about services and the network; the Unreal example gets a final full suite | 23 | on a fixture repo: a long check with a faster one on its paths becomes final, one without stays at the gate, the longest gate checks are deferred until the rest fit the hook; thresholds are arguments |
+| 26 | Parallel checks: adapter `parallel`, concurrent run of local light checks without services in the gate, merge and final, kill of the siblings on the first red, results in adapter order with the failed check last; calibration proves it with a concurrent second run | 25 | two sleeping checks finish in about the time of one; a red check ends a longer sibling early; checks that fail only together leave `parallel` off; a check that fails twice is flaky |
