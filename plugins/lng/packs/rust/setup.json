@@ -20,8 +20,8 @@
   },
   "tests": {
     "patterns": ["**/tests/**", "**/*_test.rs", "**/tests.rs"],
-    "run": "cargo test --locked {files}",
-    "report": "exit",
+    "run": "cargo test --locked --no-fail-fast {files}",
+    "report": "libtest",
     "static": "rust"
   }
 }

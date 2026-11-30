@@ -281,7 +281,10 @@ def audit(transcript, root, files, blind, own=None):
 
 
 WRITES = re.compile(r"\bchmod\b|\bchown\b|>|\btee\b|\bsed\s+-i|\b(?:cp|mv|rm|ln|touch|install|dd|truncate|rsync)\b"
-                    r"|\b(?:python3?|perl|ruby|node|bash|sh|zsh)\b")
+                    r"|\b(?:perl|ruby|node|bash|sh|zsh)\b")
+PYTHON = re.compile(r"\bpython3?\b")
+PYTHON_WRITES = re.compile(r"write|\.dump\(|unlink|remove|rename|replace\(|shutil|chmod|mkdir|rmtree|subprocess|os\.system|exec\("
+                           r"|open\([^)]*,\s*['\"][wax+]|python3?\s+(?!-c\b)")
 ORCHESTRATOR = re.compile(r"(?:^|[\s;&|(`$])(?:lng|lng_cli\.py)\s+(?!adapter\b|--help\b|-h\b)[a-z][\w-]*")
 
 
@@ -301,6 +304,6 @@ def run_state_hits(transcript, own):
             continue
         own_only = not any(run_state(t, own) for t in texts)
         touched = any(run_state(t, None) for t in texts)
-        if touched and not (own_only and (name in READS or name in AREAS or (command and not WRITES.search(command)))):
+        if touched and not (own_only and (name in READS or name in AREAS or (command and not WRITES.search(command) and not (PYTHON.search(command) and PYTHON_WRITES.search(command))))):
             found.append(f"{name} {text} touches lng run state")
     return found

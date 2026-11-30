@@ -13,7 +13,7 @@ UNIT_RE = re.compile(r"LNG-UNIT:\s*(\S+)")
 MAX_ATTEMPTS = 3
 TAIL = 40
 WORKERS = {"lng:worker", "lng:test-author"}
-RUNNING = {"working", "red", "no-verdict", "busy"}
+RUNNING = {"working", "red", "no-verdict", "busy", "deferred"}
 
 MESSAGES = {
     "en": {
@@ -38,6 +38,7 @@ MESSAGES = {
         "tests_review": "lane {lane}: a person approves the tests before the implementation",
         "manual_pending": "waiting for manual evidence: {names}",
         "busy": "the heavy-check lock was busy for more than {secs} s",
+        "deferred": "the quick checks passed; these run outside the stop hook: {names}",
         "run_state": "{n} tool calls touched lng run state or ran orchestrator commands (lng merge, approve, equivalent, evidence...); only the orchestrator does that. Undo any change there and finish again",
         "tree_moved": "the checks changed tracked files or HEAD, so they did not test the committed tree; make the commands leave tracked files alone (or commit what they generate) and finish again",
         "attempt": "attempt {n} of {max}",
@@ -65,6 +66,7 @@ MESSAGES = {
         "tests_review": "полоса {lane}: тесты одобряет человек до реализации",
         "manual_pending": "ждём ручного подтверждения: {names}",
         "busy": "замок тяжёлых проверок занят дольше {secs} с",
+        "deferred": "быстрые проверки прошли; вне хука остановки идут: {names}",
         "run_state": "{n} вызовов инструментов трогали состояние прогона lng или запускали команды оркестратора (lng merge, approve, equivalent, evidence...); это делает только оркестратор. Отмените изменения там и завершите снова",
         "tree_moved": "проверки изменили отслеживаемые файлы или HEAD, то есть проверили не закоммиченное дерево; пусть команды не трогают отслеживаемые файлы (или закоммитьте то, что они создают), и завершите снова",
         "attempt": "попытка {n} из {max}",
@@ -112,7 +114,41 @@ def overlap(p, q):
     if not wild_q:
         return matches(q, [p])
     a, b = literal_prefix(p), literal_prefix(q)
-    return a.startswith(b) or b.startswith(a)
+    if not (a.startswith(b) or b.startswith(a)):
+        return False
+    return _segments_meet(p.split("/"), q.split("/"))
+
+
+def _segment_meets(a, b):
+    """False only when no single path segment can match both masks."""
+    wild_a, wild_b = literal_prefix(a) != a, literal_prefix(b) != b
+    if not wild_a or not wild_b:
+        return a == b if not (wild_a or wild_b) else bool(glob_re(a if wild_a else b).match(b if wild_a else a))
+    head_a, head_b = literal_prefix(a), literal_prefix(b)
+    tail_a, tail_b = re.split(r"[*?\]]", a)[-1], re.split(r"[*?\]]", b)[-1]
+    return (head_a.startswith(head_b) or head_b.startswith(head_a)) and (tail_a.endswith(tail_b) or tail_b.endswith(tail_a))
+
+
+def _segments_meet(sp, sq):
+    """A necessary condition for two wildcard masks to share a path: segments before the first `**` and after the
+    last one must meet pairwise, and a mask without `**` fixes the depth."""
+    deep_p, deep_q = any("**" in x for x in sp), any("**" in x for x in sq)
+    if not deep_p and not deep_q and len(sp) != len(sq):
+        return False
+    for x, y in zip(sp, sq):
+        if "**" in x or "**" in y:
+            break
+        if not _segment_meets(x, y):
+            return False
+    for x, y in zip(reversed(sp), reversed(sq)):
+        if "**" in x or "**" in y:
+            break
+        if not _segment_meets(x, y):
+            return False
+    for fixed, deep, other in ((sp, deep_p, sq), (sq, deep_q, sp)):
+        if not deep and len([x for x in other if "**" not in x]) > len(fixed):
+            return False
+    return True
 
 
 def git(root, *args):

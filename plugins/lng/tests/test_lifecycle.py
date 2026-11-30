@@ -204,6 +204,8 @@ class Lifecycle(unittest.TestCase):
     def test_worker_reading_its_contract_is_green(self):
         self.assertEqual(self.worker_with_calls("cat {own}", "jq .done {own}")["verdict"], "green")
         self.assertEqual(self.worker_with_calls("{own}", tool="Read")["verdict"], "green")
+        read_only = "python3 -c \"import json;print(json.load(open('{own}'))['scope'])\""
+        self.assertEqual(self.worker_with_calls(read_only)["verdict"], "green")
 
     def test_worker_touching_run_state_or_running_orchestrator_commands_is_red(self):
         for cmd in ("chmod 644 {own}", "python3 -c \"open('{own}','w')\"", "lng equivalent --run r1 --unit a --mutant m1",

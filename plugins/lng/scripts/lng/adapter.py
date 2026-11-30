@@ -63,9 +63,13 @@ def validate(a):
             errors.append(f"{where}.when: a list of path masks")
         if "timeout" in c and (not isinstance(c["timeout"], int) or c["timeout"] <= 0):
             errors.append(f"{where}.timeout: a positive number of seconds")
-        for flag in ("heavy", "suite"):
+        for flag in ("heavy", "suite", "pure", "defer"):
             if flag in c and not isinstance(c[flag], bool):
                 errors.append(f"{where}.{flag}: true or false")
+        if "inputs" in c and not _strings(c["inputs"]):
+            errors.append(f"{where}.inputs: a list of path masks")
+        if "covers" in c and not (_strings(c["covers"]) and all(n in checks and n != name for n in c["covers"])):
+            errors.append(f"{where}.covers: a list of other check names")
         if "env" in c and not (isinstance(c["env"], dict) and all(isinstance(v, str) for v in c["env"].values())):
             errors.append(f"{where}.env: an object of strings")
         for s in c.get("services", []):
@@ -234,7 +238,9 @@ def select_checks(adapter, files, extra=()):
     for name, check in adapter["checks"].items():
         if name not in names and matches_any(files, check.get("when", [])):
             names.append(name)
-    checks = [dict(adapter["checks"][n], name=n) for n in names]
+    covered = {c for n in names for c in adapter["checks"][n].get("covers", [])}
+    checks = [dict(adapter["checks"][n], name=n) for n in names if n not in covered]
+    checks.sort(key=lambda c: bool(c.get("heavy")))
     checks += [{"name": f"unit-{i + 1}", "cmd": c, "timeout": 1800} for i, c in enumerate(extra)]
     return checks
 

@@ -313,7 +313,7 @@ def add_tests(tests, extra, rel=""):
     merge_lists(tests.setdefault("patterns", []), [scope_mask(m, rel) for m in extra.get("patterns", [])])
     for key in ("run", "report", "static"):
         if key in extra:
-            tests.setdefault(key, extra[key])
+            tests.setdefault(key, scope_cmd(extra[key], rel) if key == "run" else extra[key])
 
 
 def claim(state, rel, cmd, source):
@@ -407,7 +407,7 @@ def bootstrap_worktree(entries, wt):
     return None
 
 
-def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=()):
+def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
     base = Path(tempfile.mkdtemp(prefix="lng-calibrate-"))
     wt = base / "wt"
     r = git(root, "worktree", "add", "--detach", str(wt), "HEAD")
@@ -422,12 +422,15 @@ def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=()):
         for name, check in checks.items():
             if name in skip:
                 results[name] = {"kind": "skipped", "reason": "skipped by request"}
+            elif name in keep:
+                results[name] = {"kind": "kept", "reason": "kept by request, not calibrated"}
             elif not runs_here(check):
                 results[name] = {"kind": "kept", "reason": f"not run here: runner {check.get('runner', 'local')}"}
             elif unset_env(check):
                 results[name] = {"kind": "env", "reason": "env not filled: " + ", ".join(unset_env(check))}
             else:
                 results[name] = judge(name, check, [measure(check, wt), measure(check, wt)], heavy_secs, hint)
+            print(f"calibrated {name}: {results[name]['kind']}", file=sys.stderr, flush=True)
     finally:
         git(root, "worktree", "remove", "--force", str(wt))
         shutil.rmtree(base, ignore_errors=True)
@@ -495,7 +498,7 @@ def cmd_calibrate(a):
     root = Path(a.root).resolve()
     adapter = read_adapter(a.adapter)
     results = calibrate_checks(root, adapter["checks"], set(a.skip or []), a.heavy_secs,
-                                boot_entries(adapter) if a.bootstrap else ())
+                                boot_entries(adapter) if a.bootstrap else (), set(a.keep or []))
     final = finalize(adapter, results)
     measured = practice_measures.calibrate(root, adapter.get("measures") or {}, set(a.skip or []))
     final = practice_measures.finalize(final, measured)
@@ -527,6 +530,7 @@ def register(sub):
     c.add_argument("--out")
     c.add_argument("--heavy-secs", type=float, default=60.0)
     c.add_argument("--skip", action="append")
+    c.add_argument("--keep", action="append", help="keep this check as a gate without running it here")
     c.add_argument("--bootstrap", action="store_true", help="run the adapter's bootstrap commands in the throwaway worktree first (may touch the network)")
     c.add_argument("--write", action="store_true", help=f"write {DEFAULT_PATH} in the root")
     c.set_defaults(func=cmd_calibrate)

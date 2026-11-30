@@ -145,8 +145,10 @@ def evaluate(ctx, cache=None):
         return red(problem)
     if cache and cache.get("head") != ctx["head"]:
         cache = None
+    selected = gate_checks(ctx)
+    later = [c["name"] for c in selected if c.get("defer")] if ctx.get("in_hook") else []
     try:
-        results, failure = runners.run_checks(ctx, gate_checks(ctx),
+        results, failure = runners.run_checks(ctx, [c for c in selected if c["name"] not in later],
                                               ctx["unit_dir"] / f"{unit['id']}.attempt-{ctx['attempt']}.log",
                                               services=services.ensure, cache=cache and cache["passed"])
     except runners.Busy as busy:
@@ -158,6 +160,9 @@ def evaluate(ctx, cache=None):
         return red({"reason": msg(ctx["lang"], "check_failed", name=failed["name"], cmd=failed["cmd"], rc=failed["rc"]),
                     "evidence": failure["evidence"],
                     "scope": msg(ctx["lang"], "check_failed_scope") + v["scope"]})
+    if later:
+        v.update(verdict="deferred", deferred=later, reason=msg(ctx["lang"], "deferred", names=", ".join(later)))
+        return v
     waiting = runners.pending(results)
     if waiting:
         v.update(verdict="manual-pending", reason=msg(ctx["lang"], "manual_pending", names=", ".join(waiting)))
@@ -250,6 +255,8 @@ def run_event(event, seen):
         trace(decision="skip", why="no adapter snapshot in the run", ref=ref, **seen)
         return None
     lang = adapter.get("language", "en")
+    if not seen.get("replayed"):
+        trace(decision="start", why="the gate began; a later line gives the verdict", unit=unit["id"], **seen)
     old = load(verdict_path(unit_dir, unit["id"]))
     if checked_just_now(old, event):
         trace(decision="skip", why="same head checked seconds ago", unit=unit["id"], **seen)
@@ -264,7 +271,7 @@ def run_event(event, seen):
         return None
     ctx = {"unit": unit, "adapter": adapter, "lang": lang, "attempt": attempt, "cwd": event.get("cwd") or os.getcwd(),
            "run_dir": run_dir, "unit_dir": unit_dir, "agent_type": event.get("agent_type"),
-           "transcript": event.get("agent_transcript_path"), "event": event}
+           "transcript": event.get("agent_transcript_path"), "event": event, "in_hook": not seen.get("replayed")}
     v = finish(ctx, base_v)
     trace(decision=v["verdict"], unit=unit["id"], attempt=attempt, reason=v.get("reason"), **seen)
     return {"decision": "block", "reason": return_text(v, lang)} if v["verdict"] == "red" else None
@@ -336,8 +343,11 @@ def resume(run_dir, unit_id):
     if unit is None or old is None or not old.get("worktree"):
         die(f"{unit_id}: no verdict with a checked worktree to resume")
     root = old["worktree"]
-    if git(root, "rev-parse", "HEAD").stdout.strip() != old.get("head"):
-        die(f"{unit_id}: the worktree {root} moved from {str(old.get('head'))[:12]}; tell the worker to finish again")
+    moved = git(root, "rev-parse", "HEAD").stdout.strip() != old.get("head")
+    if moved:
+        if git(root, "status", "--porcelain").stdout.strip():
+            die(f"{unit_id}: the worktree {root} moved from {str(old.get('head'))[:12]} and has uncommitted changes; "
+                "tell the worker to finish again")
     adapter = run_adapter(run_dir)
     attempts = unit_dir / f"{unit_id}.attempts"
     attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
@@ -345,8 +355,8 @@ def resume(run_dir, unit_id):
            "run_dir": run_dir, "unit_dir": unit_dir,
            "agent_type": "lng:test-author" if unit.get("kind") == "tests" else "lng:worker",
            "transcript": old.get("transcript"), "event": {}}
-    cache = {"head": old["head"], "passed": {r["name"]: r for r in old.get("checks", [])
-                                             if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
+    cache = None if moved else {"head": old["head"], "passed": {
+        r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
     base_v = {"run": unit["run"], "unit": unit_id, "attempt": attempt, "at": now(), "agent_id": old.get("agent_id")}
     v = finish(ctx, base_v, cache)
     trace(decision=v["verdict"], unit=unit_id, attempt=attempt, reason=v.get("reason"), resumed=True)

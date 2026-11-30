@@ -393,6 +393,10 @@ class RealWorldCiTest(unittest.TestCase):
         self.assertIn("app/.cargo/**", lanes["wide"])
         self.assertIn(".github/**", lanes["hold"])
 
+    def test_subfolder_tests_run_from_their_folder(self):
+        files = {"app/Cargo.toml": "[package]\n", "app/src/a.rs": "x\n"}
+        self.assertTrue(self.propose(files)["tests"]["run"].startswith("cd app && "))
+
     def write(self, adapter):
         path = Path(self.t.name) / "p.json"
         path.write_text(json.dumps(adapter))

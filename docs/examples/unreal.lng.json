@@ -9,7 +9,8 @@
               "UE_PROJECT": "<the stem of the .uproject file>"},
       "when": ["Source/**", "*.uproject", "Plugins/**/Source/**"],
       "timeout": 3600,
-      "heavy": true
+      "heavy": true,
+      "defer": true
     },
     "automation": {
       "cmd": "\"$UE_ROOT/Engine/Binaries/$UE_PLATFORM/UnrealEditor-Cmd\" \"$PWD/$UE_PROJECT.uproject\" -ExecCmds=\"Automation RunTests Project; Quit\" -unattended -nullrhi -nosplash -nopause -log",
@@ -18,6 +19,7 @@
       "when": ["Source/**", "*.uproject", "Plugins/**/Source/**"],
       "timeout": 3600,
       "heavy": true,
+      "defer": true,
       "suite": true
     },
     "package": {
@@ -26,7 +28,8 @@
               "UE_PROJECT": "<the stem of the .uproject file>"},
       "when": ["*.uproject", "Config/**", "Plugins/*/*.uplugin"],
       "timeout": 7200,
-      "heavy": true
+      "heavy": true,
+      "defer": true
     },
     "playtest": {
       "runner": "manual",

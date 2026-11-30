@@ -200,7 +200,8 @@ def run(root, files, cfg, pack, env=None):
         return {"results": {}, "complete": True, "rc": 0, "text": "", "ran": False}
     tmp = tempfile.mkdtemp(prefix="lng-report-")
     report = str(Path(tmp) / "report.xml")
-    cmd = cfg["run"].replace("{files}", file_args(files, cfg)).replace("{report}", shlex.quote(report))
+    arg = {"file_arg": cfg.get("file_arg") or (pack or {}).get("file_arg")}
+    cmd = cfg["run"].replace("{files}", file_args(files, arg)).replace("{report}", shlex.quote(report))
     check = {"cmd": cmd, "timeout": cfg.get("timeout", 900), "heavy": bool(cfg.get("heavy")),
              "env": {**ENV, **(cfg.get("env") or {}), **(env or {})}}
     try:

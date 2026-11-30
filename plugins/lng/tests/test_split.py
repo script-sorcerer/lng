@@ -134,13 +134,27 @@ class ResumeTest(Case):
         self.assertEqual((self.f.tmp / "guard-runs").read_text().count("run"), 1)
         self.assertTrue(self.f.verdict("a")["checks"][0].get("cached"))
 
-    def test_recheck_refuses_a_moved_worktree(self):
+    def test_recheck_checks_a_clean_worktree_that_moved(self):
+        self.f.plan([unit("a", ["src/**"])])
+        d = self.f.dispatch()["dispatch"][0]
+        wt = self.f.worker(json.loads(Path(d["prompt"].split()[1]).read_text())["base"])
+        self.f.commit(wt, "src/a.txt", "good\n")
+        self.f.gate(wt, d["prompt"])
+        head = self.f.commit(wt, "src/a.txt", "again\n")
+        r = self.f.lng("recheck", "--run", "r1", "--unit", "a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.f.verdict("a")["verdict"], "green")
+        if head:
+            self.assertEqual(self.f.verdict("a")["head"], head)
+
+    def test_recheck_refuses_a_moved_worktree_with_uncommitted_changes(self):
         self.f.plan([unit("a", ["src/**"])])
         d = self.f.dispatch()["dispatch"][0]
         wt = self.f.worker(json.loads(Path(d["prompt"].split()[1]).read_text())["base"])
         self.f.commit(wt, "src/a.txt", "good\n")
         self.f.gate(wt, d["prompt"])
         self.f.commit(wt, "src/a.txt", "again\n")
+        (Path(wt) / "src" / "a.txt").write_text("dirty\n")
         r = self.f.lng("recheck", "--run", "r1", "--unit", "a")
         self.assertEqual(r.returncode, 1)
         self.assertIn("moved", r.stderr)

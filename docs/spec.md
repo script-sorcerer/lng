@@ -123,9 +123,14 @@ A worker cannot replace the gate or the adapter in its own worktree. `lng plan` 
 
 Rules:
 - A check runs when any changed file matches its `when`, or when it is listed in `always`.
+- Selected checks run in the adapter's order, light ones before `heavy` ones, and stop at the first failure, so a cheap red returns to the worker without waiting for a build.
 - A `heavy` check takes a machine-wide lock. The wait is bounded; after that the verdict is `busy` and no attempt is spent.
 - `exclusive` files cannot be merged as text. Two units whose scopes can reach the same exclusive files never run in parallel, even without an overlapping mask.
 - A check may need a service. A service is started once, shared by all worktrees, and stopped only if lng started it.
+- A `pure` check depends on the committed tree only. Its pass is kept per tree for the run, so `lng merge` and `lng final` do not run it again on a tree the gate or an earlier merge already checked. A check that reads anything outside the tree (a service, the machine's state, an ignored file) is not pure.
+- `inputs` lists the masks of the files a `pure` check reads. Its pass is then kept per the content of those files, not per whole tree, so a merge that changed only other files (a server change under a client build) reuses it. Without `inputs` the key is the whole tree. A mask too narrow reuses a stale pass: list everything the command reads, the build scripts included.
+- A `defer` check is too long for the stop hook: the harness ends an agent whose hook stays silent for about ten minutes, and the gate dies with it. The hook runs the other checks and gives the verdict `deferred`; the orchestrator runs `lng recheck` in the background, which runs the deferred checks and gives the final verdict. A quick red still returns from the hook at once.
+- `covers` names other checks this one includes (a full suite covers the smoke suite). When both are selected, the covered ones are dropped.
 - `bootstrap` prepares a fresh worktree (for example `npm ci`, `uv sync`). Build caches are shared through the adapter's `env`.
 
 ## 6. Runners

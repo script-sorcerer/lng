@@ -225,6 +225,8 @@ def runs(ctx, cfg, pack, info):
             "suite at the head": whole, "suite at the base": whole_base}
     for where, res in table.items():
         if res and res["ran"] and not res["complete"]:
+            if where == "tests at the base" and tr.marked(res["text"], pack.get("load_errors")):
+                continue  # the new tests do not build against the old code: that is red first in a compiled language
             return problem(ctx, "incomplete", tr.output_tail(res), where=where, report=cfg.get("report", "junit"))
     return (base_loads(ctx, base) or upstream_check(ctx, above, expected, up)
             or suite_check(ctx, whole, whole_base) or judge(ctx, info, base, cross, head, split, fresh))

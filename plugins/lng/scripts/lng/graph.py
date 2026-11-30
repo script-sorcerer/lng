@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 from . import adapter as adapters
 from . import integrity, practice, runners, services
 from . import practice_measures
-from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, msg, now, out, overlap,
+from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, matches, msg, now, out, overlap,
                      run_dir, save)
 
 KINDS = ("impl", "tests")
@@ -339,7 +340,9 @@ def cmd_collect(a):
     rd, plan, state = plan_and_state(a.run, a.unit)
     st = state["units"][a.unit]
     v = load(rd / "units" / f"{a.unit}.verdict.json")
-    if not v:
+    if not v and gate_running(a.unit):
+        line = f"{a.unit}: the gate is still checking; collect again after the worker's task notification."
+    elif not v:
         st["status"] = "no-verdict"
         line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
                 "Tell the worker once: finish: commit and stop, the gate will check.")
@@ -361,6 +364,8 @@ def cmd_collect(a):
                                   "Rewrite the unit in the plan (scope, split), lng plan, then lng retry"),
             "red": lambda: red_line(a, rd, v, st),
             "busy": lambda: f"{a.unit}: the heavy-check lock was busy: {v['reason']}. Later tell the worker: finish again, the gate re-checks",
+            "deferred": lambda: (f"{a.unit}: the quick checks passed; {', '.join(v.get('deferred', []))} are too long for the "
+                                 f"stop hook. Run in the background, then collect again: lng recheck --run {a.run} --unit {a.unit}"),
             "blocked": lambda: f"{a.unit}: the worker stopped with a question: {v['reason']}. Answer with SendMessage or ask the person",
         }
         line = lines.get(v["verdict"], lambda: f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")()
@@ -371,6 +376,25 @@ def cmd_collect(a):
     save(rd / "state.json", state)
     print(line)
     return 0
+
+
+def gate_running(unit, within=900):
+    """The last gate.log line about this unit is a start younger than the hook can live."""
+    from .common import HOME
+    path = HOME / "gate.log"
+    for line in reversed(path.read_text(errors="replace").splitlines() if path.exists() else []):
+        try:
+            x = json.loads(line)
+        except ValueError:
+            continue
+        if x.get("unit") == unit:
+            if x.get("decision") != "start":
+                return False
+            try:
+                return time.time() - time.mktime(time.strptime(x["at"][:19], "%Y-%m-%dT%H:%M:%S")) < within
+            except (KeyError, ValueError):
+                return False
+    return False
 
 
 def red_line(a, rd, v, st):
@@ -423,6 +447,41 @@ def tests_problem(plan, state, unit, v):
     return None
 
 
+def input_key(integ, head, masks, memo):
+    """What a pure check reads: the whole tree, or only the files its `inputs` masks name."""
+    masks = tuple(masks or ())
+    if masks not in memo:
+        if not masks:
+            memo[masks] = out(integ, "rev-parse", f"{head}^{{tree}}")
+        else:
+            lines = [x for x in out(integ, "ls-tree", "-r", head).splitlines() if matches(x.split("\t", 1)[-1], masks)]
+            memo[masks] = hashlib.sha1("\n".join(lines).encode()).hexdigest()
+    return memo[masks]
+
+
+def tree_passes(rd, integ, head, adapter):
+    """Passes of `pure` checks recorded for what they read at this commit."""
+    seen, memo, hits = load(rd / "tree-passes.json") or {}, {}, {}
+    for name, check in adapter["checks"].items():
+        if check.get("pure") and name in seen:
+            hit = seen[name].get(input_key(integ, head, check.get("inputs"), memo))
+            if hit:
+                hits[name] = hit
+    return hits
+
+
+def record_tree_passes(rd, integ, head, adapter, results):
+    seen, memo, added = load(rd / "tree-passes.json") or {}, {}, False
+    for r in results or []:
+        check = adapter["checks"].get(r["name"]) or {}
+        if r.get("status") == "pass" and r.get("runner", "local") == "local" and check.get("pure"):
+            key = input_key(integ, head, check.get("inputs"), memo)
+            seen.setdefault(r["name"], {})[key] = {k: r[k] for k in ("name", "cmd", "runner", "rc", "status", "secs") if k in r}
+            added = True
+    if added:
+        save(rd / "tree-passes.json", seen)
+
+
 def integration_checks(plan, rd, adapter, unit, files, head, log):
     integ = plan["integration_worktree"]
     ctx = {"root": integ, "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
@@ -434,7 +493,10 @@ def integration_checks(plan, rd, adapter, unit, files, head, log):
         return [{"name": "bootstrap", "cmd": "bootstrap", "rc": "bootstrap", "status": "fail"}], {
             "name": "bootstrap", "evidence": problem}
     try:
-        return runners.run_checks(ctx, checks, log, services=services.ensure)
+        results, failure = runners.run_checks(ctx, checks, log, services=services.ensure,
+                                              cache=tree_passes(rd, integ, head, adapter) or None)
+        record_tree_passes(rd, integ, head, adapter, results)
+        return results, failure
     finally:
         git(integ, "reset", "-q", "--hard", "HEAD")
         git(integ, "clean", "-fdq")
@@ -485,6 +547,7 @@ def cmd_merge(a):
     merged_at = out(integ, "rev-parse", "HEAD")
     adapter = load(rd / "adapter.json")
     files = changed_files(integ, before, merged_at)
+    record_tree_passes(rd, integ, v["head"], adapter, v.get("checks"))
 
     def undo():
         if out(integ, "rev-parse", "HEAD") == merged_at:
