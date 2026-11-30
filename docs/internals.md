@@ -42,7 +42,7 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - A missing runner module is `fail` ("not implemented").
 - `runners.Busy` is raised when the heavy lock is not free in `LNG_LOCK_WAIT` seconds; the gate writes `busy` and spends no attempt.
 - Merge and final re-run only `local` checks on the integration branch; remote and manual results apply to the exact commit the gate checked.
-- `adapter.select_checks(adapter, files, extra, final=False)` drops checks marked `final` before `covers` is applied. Only `graph.integration_checks` with no unit (`lng final`) passes `final=True`. `adapter.unguarded` lists the paths that only final checks watch; `adapter check` prints them as warnings.
+- `adapter.select_checks(adapter, files, extra, final=False)` drops checks marked `final` before `covers` is applied. Only `graph.integration_checks` with no unit (`lng final`) passes `final=True`. `adapter.unguarded(adapter, files)` lists the paths that only final checks watch; `adapter check` prints them as warnings. With the tracked files it counts the files a final mask matches and no gate mask does; without them (no git) two overlapping masks count as guarded. `validate` rejects a check outside `lng final` that `covers` a final one: the final check would be dropped in the only stage that runs it. `cmd_final` tells a failed bootstrap (`rc: bootstrap`) from a failed check: only the second asks for a fix unit.
 
 ### `runner_manual.py`
 

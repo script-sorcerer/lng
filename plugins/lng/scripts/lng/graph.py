@@ -645,11 +645,15 @@ def cmd_final(a):
             report["evidence"] = measure_red["reason"]
     save(rd / "final.json", report)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
-    if failure:
+    if failure and results[-1]["rc"] == "bootstrap":
+        print(f"final: the worktree could not be prepared, so no check ran:\n{failure['evidence']}\n"
+              f"That is the environment, not a unit: repair it and run lng final --run {a.run} again.")
+    elif failure:
         failed = results[-1]
         print(f"final: {failed['name']} failed: {failed['cmd']} (exit {failed['rc']})\n{failure['evidence']}\n"
               f"Merged units are not reopened: add a unit that fixes it to the plan, with an edge from each merged "
-              f"unit whose files it edits, then lng plan, lng next, and lng final --run {a.run} again.")
+              f"implementation unit whose files it edits (never from a tests unit: that edge freezes its tests for "
+              f"the fix), then lng plan, lng next, and lng final --run {a.run} again.")
     if measured:
         print(f"\nmeasures, run base {state['start'][:12]} against head {head[:12]}:")
         print("\n".join(practice_measures.table(measured)))
