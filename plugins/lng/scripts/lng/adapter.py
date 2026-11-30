@@ -63,9 +63,11 @@ def validate(a):
             errors.append(f"{where}.when: a list of path masks")
         if "timeout" in c and (not isinstance(c["timeout"], int) or c["timeout"] <= 0):
             errors.append(f"{where}.timeout: a positive number of seconds")
-        for flag in ("heavy", "suite", "pure", "defer"):
+        for flag in ("heavy", "suite", "pure", "defer", "final"):
             if flag in c and not isinstance(c[flag], bool):
                 errors.append(f"{where}.{flag}: true or false")
+        if c.get("final") is True and runner != "local":
+            errors.append(f"{where}.final: a final check runs locally in lng final, not through {runner}")
         if "inputs" in c and not _strings(c["inputs"]):
             errors.append(f"{where}.inputs: a list of path masks")
         if "covers" in c and not (_strings(c["covers"]) and all(n in checks and n != name for n in c["covers"])):
@@ -233,11 +235,15 @@ def _template(where, value):
     return [f"{where}: unknown placeholder {', '.join(bad)} (use ref, sha, run, unit, job, remote)"] if bad else []
 
 
-def select_checks(adapter, files, extra=()):
+def select_checks(adapter, files, extra=(), final=False):
+    """The checks for these changed files. `final` checks are selected only for `lng final`, and are dropped
+    before `covers` is applied, so a final suite does not take the suite it covers away from the gate."""
     names = list(adapter.get("always", []))
     for name, check in adapter["checks"].items():
         if name not in names and matches_any(files, check.get("when", [])):
             names.append(name)
+    if not final:
+        names = [n for n in names if not adapter["checks"][n].get("final")]
     covered = {c for n in names for c in adapter["checks"][n].get("covers", [])}
     checks = [dict(adapter["checks"][n], name=n) for n in names if n not in covered]
     checks.sort(key=lambda c: bool(c.get("heavy")))
@@ -286,6 +292,26 @@ def drift(adapter, tracked):
     return stale
 
 
+def unguarded(adapter):
+    """Paths that only `final` checks watch: units that change them reach the integration branch unchecked."""
+    from .common import overlap
+    checks = adapter["checks"]
+    gate = [c for c in checks.values() if not c.get("final")]
+    gate_always = [n for n in adapter.get("always", []) if not checks[n].get("final")]
+    if gate_always:
+        return []
+    gate_masks = [m for c in gate for m in c.get("when", [])]
+    lines = []
+    for name, check in checks.items():
+        if not check.get("final"):
+            continue
+        if name in adapter.get("always", []):
+            lines.append(f"checks.{name}: final and always, and no gate check is in always")
+        lines += [f"checks.{name}.when: {mask} has no gate check, only this final one"
+                  for mask in check.get("when", []) if not any(overlap(mask, g) for g in gate_masks)]
+    return lines
+
+
 def tracked_files(root):
     return [f for f in out(root, "ls-files").splitlines() if f]
 
@@ -307,6 +333,8 @@ def cmd_check(a):
     stale = drift(data, tracked_files(root)) if (root / ".git").exists() else []
     for line in stale:
         print("drift: " + line)
+    for line in unguarded(data):
+        print("warning: " + line)
     project = sum(e["layer"] == "project" for e in entries)
     print(f"adapter ok: {len(data['checks'])} checks, practice {len(entries) - project} base and {project} project entries")
     return 0

@@ -42,6 +42,7 @@ A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdi
 - A missing runner module is `fail` ("not implemented").
 - `runners.Busy` is raised when the heavy lock is not free in `LNG_LOCK_WAIT` seconds; the gate writes `busy` and spends no attempt.
 - Merge and final re-run only `local` checks on the integration branch; remote and manual results apply to the exact commit the gate checked.
+- `adapter.select_checks(adapter, files, extra, final=False)` drops checks marked `final` before `covers` is applied. Only `graph.integration_checks` with no unit (`lng final`) passes `final=True`. `adapter.unguarded` lists the paths that only final checks watch; `adapter check` prints them as warnings.
 
 ### `runner_manual.py`
 

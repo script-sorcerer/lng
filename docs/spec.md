@@ -317,7 +317,7 @@ Rules:
   - correction: the gate returns the worker itself, up to three times. After a merge, `lng merge` re-runs the checks on the integration branch and undoes its own merge if they are red. `lng retry` prepares the return message for that one unit;
   - learning: `lng lesson` appends a constraint derived from the verdicts to `docs/agents/lng-lessons.md` in the project, and commits it. The splitter reads it, not the workers.
 - `lng final` runs the selected checks on the whole diff of the run, the `final` ones included. The person's one step at the end is approving the merge.
-- A red `lng final` names the failed check and prints its evidence. Merged units are not reopened: the fix is a new unit in the plan (`lng plan`, `lng next`), and `lng final` runs again. Passes of `pure` checks are kept, so the second run repeats only what the fix touched.
+- A red `lng final` names the failed check and prints its evidence. Merged units are not reopened: the fix is a new unit in the plan, with an edge from each merged unit whose files it edits (`lng plan`, `lng next`), and `lng final` runs again. Passes of `pure` checks are kept, so the second run repeats only what the fix touched.
 
 ## 11. State
 

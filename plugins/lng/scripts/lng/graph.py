@@ -486,7 +486,8 @@ def integration_checks(plan, rd, adapter, unit, files, head, log):
     integ = plan["integration_worktree"]
     ctx = {"root": integ, "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
     checks = [c for c in adapters.select_checks(adapter, files, (unit or {}).get("checks", []) if unit else
-                                                [c for u in plan["units"] for c in u.get("checks", [])])
+                                                [c for u in plan["units"] for c in u.get("checks", [])],
+                                                final=unit is None)
               if c.get("runner", "local") == "local"]
     problem = services.bootstrap(ctx)
     if problem:
@@ -644,6 +645,11 @@ def cmd_final(a):
             report["evidence"] = measure_red["reason"]
     save(rd / "final.json", report)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
+    if failure:
+        failed = results[-1]
+        print(f"final: {failed['name']} failed: {failed['cmd']} (exit {failed['rc']})\n{failure['evidence']}\n"
+              f"Merged units are not reopened: add a unit that fixes it to the plan, with an edge from each merged "
+              f"unit whose files it edits, then lng plan, lng next, and lng final --run {a.run} again.")
     if measured:
         print(f"\nmeasures, run base {state['start'][:12]} against head {head[:12]}:")
         print("\n".join(practice_measures.table(measured)))
