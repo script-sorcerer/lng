@@ -36,9 +36,12 @@ WRAPPER_VALUED = {"env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-strin
                   "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from",
                            "-D", "--chdir", "-r", "--role", "-t", "--type", "-U", "--other-user", "-T",
                            "--command-timeout", "-a", "--auth-type", "-c", "--login-class", "-R", "--chroot"},
-                  "exec": {"-a"}}
+                  "exec": {"-a"},
+                  "xargs": {"-C", "-E", "-I", "-J", "-L", "-n", "--max-args", "-P", "--max-procs", "-R", "-S", "-s",
+                            "--max-chars", "-a", "--arg-file", "-d", "--delimiter", "--process-slot-var"}}
 WRAPPER_DIRS = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}
 SPLIT_STRING = ("-S", "--split-string")
+REDIRECTIONS = {">", ">>", ">|", "&>", "&>>", ">&", "<", "<<", "<<<", "<>", "<&"}
 TRANSCRIPTS = "/.claude/projects/"
 GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--attr-source"}
 GIT_JOINED = ("--git-dir=", "--work-tree=", "--namespace=", "--attr-source=", "--config-env=", "--exec-path=")
@@ -206,19 +209,6 @@ def git_globals(words, cwd, root):
     return ["git"] + words[i:], list(dict.fromkeys(dirs)), "--icase-pathspecs" in words[1:i]
 
 
-def xargs_command(words):
-    """The command xargs runs: its options dropped, and the value of a `-C` with its option."""
-    kept, skip = [], False
-    for w in words[1:]:
-        if skip:
-            skip = False
-        elif w.startswith("-"):
-            skip = w == "-C"
-        else:
-            kept.append(w)
-    return kept
-
-
 def split_words(text):
     try:
         return shlex.split(text)
@@ -249,8 +239,6 @@ def unwrap(words, cwd):
     """The command a wrapper runs, without the wrapper's options, assignments and option values, and the cwd it
     runs in (`env -C`, `sudo -D`); the value of `env -S` is split and takes the option's place."""
     name = os.path.basename(words[0])
-    if name == "xargs":
-        return xargs_command(words), cwd
     valued, dirs = WRAPPER_VALUED.get(name, set()), WRAPPER_DIRS.get(name, ())
     i = 1
     while i < len(words):
@@ -303,8 +291,24 @@ def program(words, cwd, root=None):
     return words, dirs, icase
 
 
+def without_redirections(words):
+    """The words of a command without its redirections: each operator, a digits-only word right before it (the
+    descriptor) and the word after it (the target)."""
+    kept, target = [], False
+    for w in words:
+        if target:
+            target = False
+        elif w in REDIRECTIONS:
+            kept, target = (kept[:-1] if len(kept) > 1 and kept[-1].isdigit() else kept), True
+        else:
+            kept.append(w)
+    return kept
+
+
 def git_positionals(words):
-    """The positional words of a git subcommand that reads revisions, before `--`; option values are not."""
+    """The positional words of a git subcommand that reads revisions, before `--`; option values and
+    redirections are not."""
+    words = without_redirections(words)
     if words[0].startswith("git-") and words[0][4:] in GIT_REV_READERS:
         args = words[1:]
     elif words[0] == "git" and len(words) > 1 and words[1] in GIT_REV_READERS:
@@ -372,7 +376,8 @@ def grep_revision(word, dirs):
 
 def searched(words, dirs=()):
     """The areas a command searches, as `(path, pattern)` pairs, `("**", None)` for the whole tree, or None. With
-    `dirs`, the directories its paths are read against, the revisions of a `git grep` are not paths."""
+    `dirs`, the directories its paths are read against, the revisions of a `git grep` are not paths, and when it
+    holds `--` only the words after it are."""
     name, args = os.path.basename(words[0]), words[1:]
     flags = [a for a in args if a.startswith("-")]
     recursive = name != "grep" and name not in ("egrep", "fgrep") or any(
@@ -383,7 +388,7 @@ def searched(words, dirs=()):
             or re.match(r"^(-U\d*|--unified(=\d+)?)$", f) for f in flags)
         quiet = any(f.split("=", 1)[0] in NO_PATCH for f in flags) and not any(
             f in ("-p", "--patch", "--patch-with-stat") for f in flags)
-        if not patch or quiet:
+        if not patch or quiet and name != "git-archive":
             return None
         if "--" in args:
             return [(x, None) for x in args[args.index("--") + 1:] if not excluded(x)] or ("**", None)
@@ -420,7 +425,7 @@ def searched(words, dirs=()):
         a in ("-e", "--regexp", "-f", "--file") for a in args)
     paths = paths[1:] if needs_pattern else paths
     if name == "git-grep" and dirs:
-        paths = [(p, after) for p, after in paths if after or not grep_revision(p, dirs)]
+        paths = [(p, after) for p, after in paths if after or not literal and not grep_revision(p, dirs)]
         paths = [] if all(excluded(p) for p, _ in paths) else paths
     return [(p, pattern) for p in [p for p, _ in paths] or ["."]]
 
@@ -441,7 +446,7 @@ def bash_hit(scope, command, cwd, allowed=()):
         if words[0] == "cd" and len(words) > 1:
             cwd = absolute(words[1], cwd)
             continue
-        if icase and scope.hidden and words[0].startswith("git-") and searched(words) is not None:
+        if icase and scope.hidden and words[0].startswith("git-") and searched(without_redirections(words)) is not None:
             return scope.hidden[0]
         found = (words[0].startswith("git") and rev_path_hit(scope, words)) or next(
             (f for here in dirs for f in [words_hit(scope, words, here, allowed, dirs)] if f), None)
@@ -464,7 +469,7 @@ def words_hit(scope, words, here, allowed=(), dirs=()):
     """The first blind path one command reaches when its relative paths are read against `here`; a word that is
     exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against."""
     words = words[:1] + [w for w in words[1:] if absolute(w, here) not in allowed]
-    areas = searched(words, dirs or [here])
+    areas = searched(without_redirections(words), dirs or [here])
     for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
         if magic(where):
             found = pathspec_hit(scope, where, here)

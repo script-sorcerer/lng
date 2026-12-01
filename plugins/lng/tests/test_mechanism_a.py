@@ -396,6 +396,25 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_redirections_xargs_options_words_before_dashes_and_archive_formats(self):
+        w = str(self.root)
+        for cmd in ("rg BLINDWORD 2>/dev/null", "rg BLINDWORD > out.txt 2>&1", "grep -r BLINDWORD 2>/dev/null",
+                    "git grep BLINDWORD 2>/dev/null", "git grep BLINDWORD HEAD~1 2>/dev/null",
+                    "git grep BLINDWORD HEAD~1 &>/dev/null", "find . -name '*.py' 2>/dev/null", "cat < src/impl/core.py",
+                    "grep foo < src/impl/core.py", "git grep BLINDWORD tests --", "git grep -- BLINDWORD",
+                    "git grep BLINDWORD HEAD~1 -- ':!tests' 2>&1", "xargs git log -p", "xargs -n 1 git log -p",
+                    "xargs -I {} git show {}", f"xargs -C {w} git diff HEAD~1", "xargs -0 -P4 git diff HEAD~1",
+                    "git archive --format=tar HEAD", "git archive --format=zip -o x.zip HEAD"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("rg foo tests 2>/dev/null", "git grep foo tests 2>/dev/null", "git grep foo HEAD~1 -- tests 2>&1",
+                    "git diff HEAD~1 -- tests > out.txt", "git log --oneline 2>/dev/null", "python3 -m unittest 2>&1",
+                    "git grep foo tests -- tests", "git grep foo HEAD~1 -- tests", "git grep -- foo tests",
+                    "xargs -n 1 git show --stat HEAD", "xargs -I {} git log --oneline {}",
+                    "git archive --format=tar HEAD:tests", "rg foo tests >/dev/null 2>&1"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
         self.assertIn("can be audited", self.hit("Agent", prompt="summarise the code"))
