@@ -160,6 +160,29 @@ class ScratchTest(GateCase):
         v, out = self.gate(wt, d)
         self.assertEqual(v["verdict"], "green", (v, out))
 
+    def suite_runs(self, flag):
+        adapter = py_adapter()
+        adapter["checks"]["suite"] = {"cmd": "python3 -m unittest discover -s tests -t .", "timeout": 60,
+                                      "when": ["src/**", "tests/**"], **({"suite": True} if flag else {})}
+        self.f.set_adapter(adapter)
+        counter = ("import os\nimport unittest\n\n\nclass Count(unittest.TestCase):\n    def test_count(self):\n"
+                   "        with open(os.path.join(os.environ['LNG_HOME'], 'suite.runs'), 'a') as f:\n"
+                   "            f.write('x')\n")
+        self.f.commit(self.f.integ, "tests/test_count.py", counter)
+        d = self.start([unit("a", ["src/**", "tests/**"], tests="required")])["a"]
+        wt = self.worktree(d)
+        self.f.commit(wt, "src/calc.py", CALC.replace("def sign(x):\n    return 1 if x > 0 else 0\n", SIGN_NEG))
+        self.f.commit(wt, "tests/test_sign.py", test_module("Sign", "    def test_negative(self):\n"
+                                                                    "        self.assertEqual(sign(-2), -1)\n"))
+        v, out = self.gate(wt, d)
+        self.assertEqual(v["verdict"], "green", (v, out))
+        return len((self.f.home / "suite.runs").read_text())
+
+    def test_a_suite_check_spares_the_suite_comparison(self):
+        self.assertEqual(self.suite_runs(flag=False), 3)
+        self.setUp()
+        self.assertEqual(self.suite_runs(flag=True), 1)
+
     def test_a_suite_that_needs_git_gets_a_hint(self):
         d = self.start([unit("a", ["src/**", "tests/**"], tests="required")])["a"]
         wt = self.worktree(d)

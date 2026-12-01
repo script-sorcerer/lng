@@ -211,11 +211,18 @@ def upstream(ctx, cfg, pack, info):
     return found, expected
 
 
+def suite_covered(ctx):
+    """A check marked `suite` runs the whole suite in this gate and must pass. A test that passed at the base and
+    fails at the head fails that check, so the suite is not run twice more here to compare."""
+    selected = adapters.select_checks(ctx["adapter"], ctx.get("files") or [], ctx["unit"].get("checks", []))
+    return any(c.get("suite") for c in selected)
+
+
 def suite_files(ctx, cfg, pack, info, skip):
     unit = ctx["unit"]
     if unit.get("kind") == "tests":
         return []
-    if cfg.get("compare_suite") is False:
+    if cfg.get("compare_suite") is False or suite_covered(ctx):
         return []
     tests = [f for f in sorted(info["at_head"]) if matches(f, cfg["patterns"]) and f not in skip]
     return runnable(tests, pack)
@@ -253,7 +260,7 @@ def runs(ctx, cfg, pack, info):
                 continue  # the new tests do not build against the old code: that is red first in a compiled language
             return problem(ctx, "incomplete", tr.output_tail(res), where=where, report=cfg.get("report", "junit"))
     return (base_loads(ctx, base) or upstream_check(ctx, above, expected, up)
-            or suite_check(ctx, whole, whole_base) or judge(ctx, info, base, cross, head, split, fresh)
+            or judge(ctx, info, base, cross, head, split, fresh) or suite_check(ctx, whole, whole_base)
             or budget(ctx, cfg, pack, info, head, base, above, expected, up))
 
 
