@@ -121,10 +121,14 @@ class GateTest(Case):
 
     def test_failing_check_blocks_then_exhausts_on_third_attempt(self):
         self.f.commit(self.wt, "src/a.txt", "bad\n")
-        for attempt in (1, 2):
-            out = json.loads(self.f.gate(self.wt, self.prompt).stdout)
-            self.assertIn(f"attempt {attempt} of 3", out["reason"])
-            self.assertIn("check src failed", out["reason"])
+        out = json.loads(self.f.gate(self.wt, self.prompt).stdout)
+        self.assertIn("attempt 1 of 3", out["reason"])
+        self.assertIn("check src failed", out["reason"])
+        self.assertEqual(self.f.gate(self.wt, self.prompt).stdout.strip(), "")
+        self.assertEqual(self.f.lng("advise", "--run", "r1", "--unit", "a", "--skip", "no advisor here").returncode, 0)
+        relay = self.f.lng("collect", "--run", "r1", "--unit", "a").stdout
+        self.assertIn("attempt 2 of 3", relay)
+        self.assertIn("check src failed", relay)
         third = self.f.gate(self.wt, self.prompt)
         self.assertEqual(third.stdout.strip(), "")
         self.assertEqual(self.f.verdict("a")["verdict"], "exhausted")

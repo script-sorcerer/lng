@@ -57,6 +57,8 @@ Excluded, and not gates: `excluded (fails)` on a clean HEAD with the reason, `ex
 
 ## 5. Show the result once
 
+Run `lng advisor status --root <root>` and put its line in the same message.
+
 One message, a short table: each check with its command, its time and its place; the excluded ones with their reasons and what would fix them; the lanes; the bootstrap commands. Say what a `final` check means for the person: it runs once before the merge question, not per unit. When `parallel` is off, name the checks that disturb each other and what they share if the commands show it: fixing that is what turns it on at the next setup. Then one question: write it?
 
 ## 6. Write

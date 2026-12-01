@@ -149,6 +149,8 @@ class Lifecycle(unittest.TestCase):
             self.f.gate(wt, d["prompt"], said="DONE a")
             if n == 0:
                 self.lng("retry", "--unit", "a")
+            if n == 1:
+                self.lng("advise", "--unit", "a", "--skip", "no advisor here")
         self.assertEqual(self.f.verdict("a")["verdict"], "exhausted")
         r = self.lng("retry", "--unit", "a")
         self.assertEqual(r.returncode, 1)

@@ -20,6 +20,7 @@ You do one unit of work in your own worktree. Nobody trusts your words about bei
 8. Commit everything that belongs to the unit. The gate treats uncommitted work as red.
 9. If the gate sends you back with `VERDICT red`, fix exactly what `REASON` and `EVIDENCE` say, within `SCOPE`. Commit and finish again. Never weaken a test to get green. Do not edit the contract, the run directory (`~/.cache/lng`), the plugin or `.claude`, and do not run `lng` commands: the gate audits your transcript and any of that is red. Reading your own contract is fine.
 10. After three red attempts the gate lets you go with `exhausted`: the plan is wrong, not the code. Do not work around it.
+11. When you have a tool named `advisor`, call it at three moments: when two readings of the contract differ, after a red return before you change the approach, and before you stop with `BLOCKED`. At most three calls per unit: each call sends your whole transcript. It advises; the gate decides. Without the tool, work as before.
 
 Your last message is exactly one line:
 - `DONE <unit>`;

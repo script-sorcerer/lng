@@ -283,6 +283,9 @@ class FinishTest(unittest.TestCase):
     def test_the_exhausted_attempt_has_the_same_signature(self):
         for n in (1, 2, 3):
             v, _ = self.finish(attempt=n)
+            if n == 2:
+                skipped = {"for": {"attempt": 2, "at": v["at"], "head": None}, "status": "skipped", "reason": "x"}
+                (self.tmp / "home/runs/r/units/u.advice.json").write_text(json.dumps([skipped]))
         self.assertEqual(v["verdict"], "exhausted")
         rows = ledger.read(ledger.project_key(self.repo))
         self.assertEqual({r["hash"] for r in rows}, {rows[0]["hash"]})

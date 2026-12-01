@@ -2,7 +2,7 @@ import argparse
 import importlib
 import sys
 
-CORE = ("gate", "graph", "adapter")
+CORE = ("gate", "graph", "adapter", "advice")
 OPTIONAL = ("integrity", "services", "setup", "runner_manual", "runner_ssh", "runner_ci", "mutation", "practice")
 
 

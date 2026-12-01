@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from . import adapter as adapters
+from . import advice
 from . import integrity, practice, runners, services
 from . import practice_measures
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, matches, msg, now, out, overlap,
@@ -370,7 +371,8 @@ def cmd_collect(a):
             "busy": lambda: f"{a.unit}: the heavy-check lock was busy: {v['reason']}. Later tell the worker: finish again, the gate re-checks",
             "deferred": lambda: (f"{a.unit}: the quick checks passed; {', '.join(v.get('deferred', []))} are too long for the "
                                  f"stop hook. Run in the background, then collect again: lng recheck --run {a.run} --unit {a.unit}"),
-            "blocked": lambda: f"{a.unit}: the worker stopped with a question: {v['reason']}. Answer with SendMessage or ask the person",
+            "blocked": lambda: advice.blocked_line(a.run, a.unit, st.get("agent") or v.get("agent_id") or "<agent id>", v,
+                                                   load(rd / "adapter.json"), rd / "units"),
         }
         line = lines.get(v["verdict"], lambda: f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")()
         from .practice_gate import not_checked
@@ -404,10 +406,12 @@ def gate_running(unit, within=900):
 def red_line(a, rd, v, st):
     """The hook's block does not resume a background worker, so the orchestrator relays the return text."""
     from .gate import return_text, run_adapter
-    lang = (run_adapter(rd) or {}).get("language", "en")
+    adapter = run_adapter(rd) or {}
+    if advice.withheld(adapter, rd / "units", v):
+        return advice.withheld_line(a.run, a.unit, v)
     agent = st.get("agent") or v.get("agent_id") or "<agent id>"
-    return (f"{a.unit}: red. Send the text between the lines to the same worker ({agent}) with SendMessage, "
-            f"then lng started --run {a.run} --unit {a.unit} --agent {agent}\n---\n{return_text(v, lang)}\n---")
+    entry = advice.entry_for(rd / "units", v) if advice.enabled(adapter) else None
+    return advice.relay_red(a.run, a.unit, agent, return_text(v, adapter.get("language", "en")), entry)
 
 
 SETTLED = {"merged", "handed-off", "integration-red", "conflict"}
@@ -642,7 +646,8 @@ def cmd_final(a):
     measured, measure_red = practice_measures.final(integ, state["start"], head, adapter, rd, plan["run"])
     report = {"at": now(), "head": head, "open": open_units, "lane": adapters.lane(adapter, files),
               "checks": results, "verdict": "green" if failure is None and not open_units and not measure_red else "red",
-              "evidence": failure and failure["evidence"], "checklists": checklists(rd, present)}
+              "evidence": failure and failure["evidence"], "checklists": checklists(rd, present),
+              "advice": advice.summary(rd, plan)}
     if measured:
         report["measures"] = measured
         if measure_red and not failure:
@@ -665,6 +670,8 @@ def cmd_final(a):
         print("\n".join(practice_measures.table(measured)))
         if measure_red:
             print(measure_red["reason"])
+    if report["advice"]:
+        print("\n" + "\n".join(advice.summary_line(row) for row in report["advice"]))
     if report["checklists"]:
         print(f"\nchecklists for the {len(present)} changed files, for the person's review:")
     for c in report["checklists"]:

@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import adapter as adapters
+from . import advice
 from . import integrity, practice_gate, runners, services
 from . import practice_measures
 from . import integrity_blind as blind
@@ -17,7 +18,7 @@ from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, lo
 DEDUPE_SECS = float(os.environ.get("LNG_DEDUPE_SECS", "15"))
 
 
-def transcript_unit(path):
+def transcript_unit(path, pattern=UNIT_RE):
     if not path or not Path(path).exists():
         return None
     with open(path, errors="ignore") as f:
@@ -32,7 +33,7 @@ def transcript_unit(path):
             texts = [content] if isinstance(content, str) else [
                 b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
             for text in texts:
-                found = UNIT_RE.search(text)
+                found = pattern.search(text)
                 if found:
                     return found.group(1)
     return None
@@ -263,7 +264,8 @@ def run_event(event, seen):
     old = load(verdict_path(unit_dir, unit["id"]))
     if checked_just_now(old, event):
         trace(decision="skip", why="same head checked seconds ago", unit=unit["id"], **seen)
-        return {"decision": "block", "reason": return_text(old, lang)} if old["verdict"] == "red" else None
+        held = advice.holds_return(adapter, old)
+        return {"decision": "block", "reason": return_text(old, lang)} if old["verdict"] == "red" and not held else None
     attempts = unit_dir / f"{unit['id']}.attempts"
     attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
     base_v = {"run": unit["run"], "unit": unit["id"], "attempt": attempt, "at": now(), "agent_id": event.get("agent_id")}
@@ -276,8 +278,10 @@ def run_event(event, seen):
            "run_dir": run_dir, "unit_dir": unit_dir, "agent_type": event.get("agent_type"),
            "transcript": event.get("agent_transcript_path"), "event": event, "in_hook": not seen.get("replayed")}
     v = finish(ctx, base_v)
-    trace(decision=v["verdict"], unit=unit["id"], attempt=attempt, reason=v.get("reason"), **seen)
-    return {"decision": "block", "reason": return_text(v, lang)} if v["verdict"] == "red" else None
+    trace(decision=v["verdict"], unit=unit["id"], attempt=v["attempt"], reason=v.get("reason"), **seen)
+    if v["verdict"] != "red" or advice.holds_return(adapter, v):
+        return None
+    return {"decision": "block", "reason": return_text(v, lang)}
 
 
 def last_stop(agent_id):
@@ -328,8 +332,10 @@ def finish(ctx, base_v, cache=None):
     if ctx.get("transcript"):
         v["transcript"] = ctx["transcript"]
     if v["verdict"] == "red":
-        (unit_dir / f"{unit['id']}.attempts").write_text(str(ctx["attempt"]))
-        if ctx["attempt"] >= MAX_ATTEMPTS:
+        if advice.withheld(ctx.get("adapter"), unit_dir, load(verdict_path(unit_dir, unit["id"]))):
+            v["attempt"] = MAX_ATTEMPTS - 1
+        (unit_dir / f"{unit['id']}.attempts").write_text(str(v["attempt"]))
+        if v["attempt"] >= MAX_ATTEMPTS:
             v["verdict"] = "exhausted"
             v["reason"] += msg(lang, "exhausted", n=MAX_ATTEMPTS)
     save(verdict_path(unit_dir, unit["id"]), v)
@@ -362,15 +368,18 @@ def resume(run_dir, unit_id):
         r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
     base_v = {"run": unit["run"], "unit": unit_id, "attempt": attempt, "at": now(), "agent_id": old.get("agent_id")}
     v = finish(ctx, base_v, cache)
-    trace(decision=v["verdict"], unit=unit_id, attempt=attempt, reason=v.get("reason"), resumed=True)
+    trace(decision=v["verdict"], unit=unit_id, attempt=v["attempt"], reason=v.get("reason"), resumed=True)
     return v
 
 
 def cmd_recheck(a):
     from .common import run_dir
-    v = resume(run_dir(a.run), a.unit)
+    rd = run_dir(a.run)
+    v = resume(rd, a.unit)
     print(f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")
-    if v.get("return"):
+    if advice.withheld(run_adapter(rd), rd / "units", v):
+        print(advice.withheld_line(a.run, a.unit, v))
+    elif v.get("return"):
         print(f"The worker did not get this return; send it with SendMessage, then lng started:\n{v['return']}")
     return 0
 

@@ -6,7 +6,7 @@ The core (`gate.py`, `graph.py`, `adapter.py`, `runners.py`, `common.py`, `cli.p
 
 - `plugins/lng/bin/lng` → `python3 -I scripts/lng_cli.py` → `lng.cli.main`.
 - `cli.py` imports the core modules and, if present, `integrity`, `services`, `setup`, `runner_manual`, `runner_ssh`, `runner_ci`, `mutation`, `practice`. Each module may define `register(sub)` to add subcommands to the argparse subparsers.
-- The hook: `hooks/hooks.json`, `SubagentStop` on `^lng:(worker|test-author)$`, runs `lng gate`.
+- The hooks: `hooks/hooks.json`, `SubagentStop` on `^lng:(worker|test-author)$` runs `lng gate`; on `^lng:advisor$` it runs `lng advised` (`advice.py`).
 
 ## Gate context `ctx`
 
@@ -34,6 +34,29 @@ structure → lane → `practice_gate.check(ctx)` → `practice_measures.check(c
 Adapter checks with `suite: true` are skipped for tests units (`kind: tests`).
 
 A "problem" is `{"reason", "evidence", "scope"?, "verdict"?}`. Its default verdict is `red`, which counts an attempt and blocks the worker with the return text. A problem may set another verdict (for example `waiting-tests`); then the worker is not blocked.
+
+## Advisor — `advice.py`
+
+Spec 10.1. `cli.py` loads it as a core module; it registers `lng advise`, `lng advised` and `lng advisor status`.
+
+Seams:
+- `advice.enabled(adapter)`: false only for `advisor: false` (`adapter.validate` accepts only a boolean there).
+- `gate.run_event` asks `advice.holds_return(adapter, v)` before it answers a red with `decision: block`, on the `checked_just_now` path too: a red on attempt `MAX_ATTEMPTS - 1` with the advisor on never blocks.
+- `gate.finish` asks `advice.withheld(adapter, unit_dir, old)` about the verdict still on disk before it counts a red: when that verdict is such a red without a matching entry, the new red keeps `attempt` and the `.attempts` counter at `MAX_ATTEMPTS - 1` and is never `exhausted`. The new red's log file keeps the attempt number the gate started with. Other verdicts are untouched.
+- `gate.cmd_recheck` and `graph.red_line` print `advice.withheld_line` instead of the return text while the verdict is withheld. Otherwise `red_line` hands the return text and the matching entry to `advice.relay_red`: `given` adds an `ADVICE` part inside the `---` block (a text starting `ASK THE PERSON` goes after the block, for the person), `skipped` and `rejected` add one line after the block, so a rejected reason that names a blind path never reaches a test author.
+- `graph.cmd_collect` gives a `blocked` verdict to `advice.blocked_line`: the old line when the advisor is off or the question is `read blind paths` (that needs `lng retry`, not advice); otherwise the `lng advise` steps, the answer between `---` lines, the question for the person, or the old line plus why no advice came.
+- `graph.cmd_final` writes `advice.summary(rd, plan)` as `final.json` `advice` and prints `advice.summary_line` per entry.
+- `gate.transcript_unit(path, pattern)` finds the `LNG-ADVISE:` line as it finds `LNG-UNIT:`.
+
+Files in `units/`:
+- `<id>.advice-request.json` (written by `lng advise`, replaced on every call): `run, unit, kind, for, contract, verdict_file` plus `reason, worktree, base, head, scope, logs` for an implementation unit, or only `blind` for a tests unit (the advisor takes the rest from the contract and the verdict; the prompt lists the scope masks that meet no blind mask as the only `git diff` paths, or says not to diff). `for` is `{attempt, at, head, verdict}` of the verdict at that moment. `worktree` falls back to the integration worktree for a `blocked` verdict, which has none; `logs` are every `<id>.attempt-*.log`.
+- `<id>.advice.json`: a list of entries, appended and never deleted (`write_contract` leaves it, so it survives `lng retry`): `{for, status, model, at, agent_id}` plus `text` for `given` (cut at 6000 characters) or `reason` for `rejected` and `skipped`. `model` is the comma-joined model ids of the advisor's assistant entries (ids starting with `<` are synthetic and skipped), `unknown` when none, `null` for `skipped`.
+
+Matching: an entry answers a verdict when `attempt`, `at` and `head` are equal (`head` is absent on `blocked`). The latest matching entry counts; any status releases the return.
+
+`lng advised` (`cmd_advised` → `record`): reads the event like `lng gate` (without the background-task check: a skipped advisor stop has no replay), accepts only `agent_type: lng:advisor` and a request path that resolves to `<LNG_HOME>/runs/<run>/units/<id>.advice-request.json` whose `run` and `unit` agree with the path. A verdict that no longer matches `for` leaves no entry (`advice-stale`). Then: a model id without `fable` → `rejected`; for a tests unit with `blind`, `integrity_blind.audit` on the advisor's transcript with the verdict's worktree (or the integration worktree), the tree at the contract's base and the verdict's head, the unit's masks, and `own` = `<run dir>/units/<id>.` spelled as the request prints it → any hit, or an unreadable transcript, is `rejected`; an empty last message is `rejected`; else `given`. Trace lines use the decisions `advice-given|rejected|stale|skip|error` and the key `advice_for`, never `unit`, so `graph.gate_running` and `gate.last_stop` (which filters `WORKERS`) never take them for a gate. Any exception is traced; the hook always exits 0 and prints nothing.
+
+`lng advisor status --root R` (`status_line`): `advisor: false` in `R/.claude/lng.json`, then a truthy `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, then `advisorModel` from `R/.claude/settings.local.json`, `R/.claude/settings.json`, `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude`); unreadable files are skipped. Exit 0 always.
 
 ## Runners — `runners.py`, `runner_<kind>.py`
 
