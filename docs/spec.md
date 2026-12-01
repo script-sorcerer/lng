@@ -183,7 +183,7 @@ Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
 
 1. Find the contract through the line `LNG-UNIT: <path>` in the worker's first message. No line, or a different agent type → skip, and record the skip in `gate.log`.
 2. The worker still has background tasks → skip (interim stop).
-3. The worker's last word starts with `BLOCKED` → verdict `blocked`, let it stop. The last word is the later of the transcript's last non-empty assistant text block and last non-empty `message` of a `SubagentHandback` tool call (the desktop app delivers the final report that way); the stop event's `last_assistant_message` counts only when the transcript gives neither. The answer comes through the advisor (section 10.1).
+3. The worker's last word starts with `BLOCKED` → verdict `blocked`, let it stop. The last word is the stop event's `last_assistant_message` when it is non-empty and, stripped, equals none of the words the transcript holds (assistant text blocks and `SubagentHandback` messages alike); otherwise it is the later of the transcript's last non-empty assistant text block and last non-empty `message` of a `SubagentHandback` tool call (the desktop app delivers the final report that way). The payload can win because the transcript file may be behind the stop when the hook runs. The answer comes through the advisor (section 10.1).
 4. Structure checks, no model:
    - the work is in the worker's own worktree, not the integration checkout;
    - HEAD contains the contract's base;

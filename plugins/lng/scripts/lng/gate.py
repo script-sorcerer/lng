@@ -70,11 +70,15 @@ def said_in_order(path):
 
 
 def last_word(event):
-    """The agent's last word: the later of its transcript's last text block and last hand-back message; the
-    payload's `last_assistant_message` only when the transcript gives neither."""
+    """The agent's last word: the payload's `last_assistant_message` when the transcript holds no word equal to it
+    (the transcript may be behind the stop); otherwise the later of the transcript's last text block and last
+    hand-back message."""
     said = said_in_order(event.get("agent_transcript_path"))
     payload = event.get("last_assistant_message")
-    return (said[-1][1] if said else payload if isinstance(payload, str) else "").strip()
+    payload = payload.strip() if isinstance(payload, str) else ""
+    if payload and payload not in {text.strip() for _, text in said}:
+        return payload
+    return said[-1][1].strip() if said else payload
 
 
 def own_background(event):

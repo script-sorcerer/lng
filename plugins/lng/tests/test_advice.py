@@ -464,35 +464,44 @@ class HandbackTest(AdvisorCase):
         self.f.gate(self.wt, self.prompt, said=payload, transcript=self.f.transcript(self.prompt, entries))
         return self.f.verdict("a")["verdict"]
 
-    def test_an_earlier_stops_handback_blocked_is_not_the_last_word(self):
-        for payload in ("", "DONE a", "BLOCKED a: which db?", "BLOCKED a: not in the transcript"):
+    def test_a_payload_the_transcript_holds_leaves_the_later_word(self):
+        for payload in ("", "DONE a", "BLOCKED a: which db?"):
             with self.subTest(payload=payload):
                 self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_BLOCKED), payload), "red")
-
-    def test_a_later_text_blocked_beats_an_earlier_stops_handback_done(self):
-        for payload in ("", "BLOCKED a: cannot", "DONE a", "DONE a: not in the transcript"):
+        for payload in ("", "BLOCKED a: cannot", "DONE a"):
             with self.subTest(payload=payload):
                 self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_DONE), payload), "blocked")
+        older_text = [said("claude-sonnet-5-5", "BLOCKED a: old"), told("go on"), said("claude-sonnet-5-5", "DONE a")]
+        self.assertEqual(self.gate_with(older_text, " BLOCKED a: old "), "red")
+
+    def test_a_payload_the_transcript_lacks_wins(self):
+        self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_BLOCKED), "BLOCKED a: new"), "blocked")
+        self.assertEqual(self.gate_with([handed("claude-sonnet-5-5", "DONE a")], "BLOCKED a: new"), "blocked")
 
     def test_a_handback_after_a_text_in_one_stop_wins(self):
         entries = [said("claude-sonnet-5-5", "DONE a"), handed("claude-sonnet-5-5", "BLOCKED a: which file?")]
         self.assertEqual(self.gate_with(entries, "DONE a"), "blocked")
 
-    def test_the_payload_counts_only_when_the_transcript_has_no_word(self):
+    def test_the_payload_counts_when_the_transcript_gives_no_word(self):
         self.assertEqual(self.gate_with([told("Use sqlite.")], "BLOCKED a: which db?"), "blocked")
-        self.assertEqual(gate.last_word({"agent_transcript_path": str(self.f.tmp / "missing.jsonl"),
-                                         "last_assistant_message": " DONE a "}), "DONE a")
-        self.assertEqual(gate.last_word({"last_assistant_message": "DONE a"}), "DONE a")
+        unreadable = self.f.tmp / "unreadable.jsonl"
+        unreadable.mkdir()
+        for event in ({"agent_transcript_path": str(self.f.tmp / "missing.jsonl"), "last_assistant_message": " DONE a "},
+                      {"agent_transcript_path": str(unreadable), "last_assistant_message": "DONE a"},
+                      {"last_assistant_message": "DONE a"}):
+            with self.subTest(event=event):
+                self.assertEqual(gate.last_word(event), "DONE a")
 
-    def test_the_advisors_last_word_across_stops(self):
+    def test_the_advisors_last_word(self):
         self.reds(2)
         params = self.advise()
         cases = [(self.stale(FABLE, STALE_BLOCKED), "", "DONE a"),
                  (self.stale(FABLE, STALE_BLOCKED), "BLOCKED a: which db?", "DONE a"),
-                 (self.stale(FABLE, STALE_DONE), "", "BLOCKED a: cannot"),
                  (self.stale(FABLE, STALE_DONE), "DONE a", "BLOCKED a: cannot"),
+                 (self.stale(FABLE, STALE_DONE), "BLOCKED a: cannot", "BLOCKED a: cannot"),
                  ([said(FABLE, "a draft"), handed(FABLE, "Restore src/a.txt.")], "a draft", "Restore src/a.txt."),
-                 ([handed(FABLE, "old advice"), answered(), told("look again")], "new advice", "old advice"),
+                 ([handed(FABLE, "old advice"), answered(), told("look again")], "new advice", "new advice"),
+                 ([said(FABLE, "old text"), told("look again")], "new advice", "new advice"),
                  ([told("look again")], "new advice", "new advice")]
         for entries, payload, text in cases:
             with self.subTest(entries=entries, payload=payload):
