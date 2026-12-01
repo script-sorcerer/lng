@@ -336,6 +336,27 @@ def tracked_files(root):
     return [f for f in out(root, "ls-files").splitlines() if f]
 
 
+GIT_CALL = re.compile(r"""["']git["']|\bgit\s+(?:init|commit|rev-parse|log|add|show|diff|status|worktree)\b""")
+
+
+def git_tests(adapter, root, files):
+    """Test files that call git. The gate runs the tests in a tree without .git unless `tests.git` is true."""
+    cfg = adapter.get("tests") or {}
+    if not isinstance(cfg, dict) or cfg.get("git") or not cfg.get("patterns"):
+        return []
+    hits = []
+    for f in (f for f in files if matches(f, cfg["patterns"])):
+        try:
+            if GIT_CALL.search((Path(root) / f).read_text(errors="ignore")):
+                hits.append(f)
+        except OSError:
+            continue
+    if not hits:
+        return []
+    return [f"{len(hits)} test files call git ({', '.join(hits[:3])}): the gate runs tests in a tree without .git; "
+            "if they need the repository, set tests.git: true"]
+
+
 def cmd_check(a):
     data = load(a.path)
     if data is None:
@@ -354,6 +375,8 @@ def cmd_check(a):
     for line in drift(data, files) if files is not None else []:
         print("drift: " + line)
     for line in unguarded(data, files):
+        print("warning: " + line)
+    for line in git_tests(data, root, files or []):
         print("warning: " + line)
     project = sum(e["layer"] == "project" for e in entries)
     print(f"adapter ok: {len(data['checks'])} checks, practice {len(entries) - project} base and {project} project entries")

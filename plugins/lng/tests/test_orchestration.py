@@ -58,5 +58,22 @@ class AdvisorStatusTest(Case):
         self.assertIn("agents/advisor.md", out)
 
 
+class AdapterCheckTest(Case):
+    def test_tests_that_call_git_are_named_until_tests_git_is_set(self):
+        from fixture import sh
+        adapter = {**self.f.adapter, "tests": {"patterns": ["tests/**"], "run": "python3 -m unittest -v {files}",
+                                               "report": "unittest"}}
+        (self.f.repo / "tests").mkdir()
+        (self.f.repo / "tests/test_tool.py").write_text("import subprocess\nsubprocess.run(['git', 'init'])\n")
+        sh(self.f.repo, "git", "add", "-A")
+        sh(self.f.repo, "git", "commit", "-qm", "tests")
+        path = self.f.repo / ".claude/lng.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(adapter))
+        self.assertIn("tests/test_tool.py", self.f.lng("adapter", "check", str(path)).stdout)
+        path.write_text(json.dumps({**adapter, "tests": {**adapter["tests"], "git": True}}))
+        self.assertNotIn("call git", self.f.lng("adapter", "check", str(path)).stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
