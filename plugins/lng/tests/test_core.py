@@ -224,8 +224,10 @@ class GateTest(Case):
     def test_integration_failure_reverts_merge(self):
         self.f.commit(self.wt, "src/a.txt", "good\n")
         self.f.gate(self.wt, self.prompt)
-        before = sh(self.f.integ, "git", "rev-parse", "HEAD")
         (self.f.integ / ".fail-here").write_text("")
+        sh(self.f.integ, "git", "add", "-f", ".fail-here")
+        sh(self.f.integ, "git", "commit", "-qm", "the integration branch moved on")
+        before = sh(self.f.integ, "git", "rev-parse", "HEAD")
         m = self.f.lng("merge", "--run", "r1", "--unit", "a")
         self.assertEqual(m.returncode, 5, m.stdout + m.stderr)
         self.assertEqual(sh(self.f.integ, "git", "rev-parse", "HEAD"), before)

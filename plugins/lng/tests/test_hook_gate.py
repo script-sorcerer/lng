@@ -174,5 +174,30 @@ class ScratchTest(GateCase):
         self.assertIn("tests.git", out["reason"])
 
 
+
+class HeavyLockTest(unittest.TestCase):
+    def test_a_wait_for_the_heavy_lock_names_its_holder(self):
+        import contextlib
+        import fcntl
+        import io
+        import sys
+        import tempfile
+        from fixture import PLUGIN
+        sys.path.insert(0, str(PLUGIN / "scripts"))
+        from lng import runners
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/heavy.lock"
+            held = open(path, "a+")
+            runners.acquire(held, wait=0, holder={"check": "suite", "root": "/repo/one"})
+            waiter, err = open(path, "a+"), io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(runners.Busy):
+                runners.acquire(waiter, wait=0)
+            self.assertIn('"check": "suite"', err.getvalue())
+            self.assertIn("/repo/one", err.getvalue())
+            held.close()
+            runners.acquire(waiter, wait=0)
+            fcntl.flock(waiter, fcntl.LOCK_UN)
+            waiter.close()
+
 if __name__ == "__main__":
     unittest.main()

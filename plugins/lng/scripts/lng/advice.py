@@ -441,8 +441,21 @@ def status_line(root, env=None):
             "settings; a session's /advisor is not visible to this check." + off)
 
 
+def agent_line(plugin=None):
+    """Whether the plugin this CLI runs from ships the advisor agent. The session's own list of agent types is not
+    visible here: a session started before the plugin had it does not list `lng:advisor`."""
+    plugin = Path(plugin or Path(__file__).resolve().parents[2])
+    path = plugin / "agents" / "advisor.md"
+    if not path.exists():
+        return (f"agent lng:advisor: this lng ({plugin}) has no agents/advisor.md. Put \"advisor\": false in the plan "
+                "so the run does not wait for advice.")
+    return (f"agent lng:advisor: {path}. If the session's Agent tool does not list lng:advisor, the session loaded an "
+            "older plugin: run /reload-plugins, or put \"advisor\": false in the plan.")
+
+
 def cmd_advisor_status(a):
     print(status_line(a.root))
+    print(agent_line())
     return 0
 
 

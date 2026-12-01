@@ -17,7 +17,7 @@ PRACTICE_CAP = 24
 AFTER_LINES = 40
 
 
-def validate(plan, adapter=None):
+def validate(plan, adapter=None, merged=()):
     errors = []
     units = plan.get("units") or []
     ids = [u.get("id") for u in units]
@@ -76,7 +76,7 @@ def validate(plan, adapter=None):
     by_id = {u["id"]: u for u in units}
     for n, a in enumerate(ids):
         for b in ids[n + 1:]:
-            if b in reach[a] or a in reach[b]:
+            if b in reach[a] or a in reach[b] or a in merged or b in merged:
                 continue
             shared = [(p, q) for p in by_id[a]["scope"] for q in by_id[b]["scope"] if overlap(p, q)]
             if shared:
@@ -142,11 +142,15 @@ def cmd_plan(a):
     integ = Path(plan.get("integration_worktree") or ".").resolve()
     adapter_path = Path(a.adapter or plan.get("adapter") or integ / adapters.DEFAULT_PATH)
     adapter = adapters.load_adapter(adapter_path)
-    errors = validate(plan, adapter)
+    old = load(run_dir(plan["run"]) / "state.json") if ID_RE.match(plan.get("run") or "") else None
+    merged = {i for i, st in ((old or {}).get("units") or {}).items() if st.get("status") == "merged"}
+    errors = validate(plan, adapter, merged)
     if errors:
         print("\n".join(errors))
         return 1
     rd = run_dir(plan["run"])
+    if plan.get("advisor") is False:
+        adapter = {**adapter, "advisor": False}
     if out(integ, "rev-parse", "--show-toplevel") != str(integ):
         die(f"{integ} is not the root of a worktree")
     rules, problems = practice.check_project(integ / practice.PROJECT_DIR, adapter)
@@ -306,6 +310,8 @@ def cmd_next(a):
     hits = plan.get("exclusive", {})
     holders = {i: set(hits.get(i, [])) for i in ids if active(units[i]["status"])}
     ready, held = [], []
+    unstarted = [u for u in plan["units"] if units[u["id"]]["status"] == "working" and not units[u["id"]].get("agent")
+                 and (rd / "units" / f"{u['id']}.json").exists()]
     for u in plan["units"]:
         if units[u["id"]]["status"] != "pending":
             continue
@@ -320,7 +326,12 @@ def cmd_next(a):
         ready.append(u)
         holders[u["id"]] = set(hits.get(u["id"], []))
     picked = ready[:max(0, a.max - len(busy))]
-    result = []
+    if a.peek:
+        print(json.dumps({"ready": [u["id"] for u in ready], "would_start": [u["id"] for u in picked],
+                          "unstarted": [u["id"] for u in unstarted], "exclusive_wait": held, "busy": busy},
+                         ensure_ascii=False, indent=2))
+        return 0
+    result = [dispatch(u, rd / "units" / f"{u['id']}.json", adapter) for u in unstarted]
     for u in picked:
         try:
             base = base_for(plan, state, u, tip)
@@ -741,7 +752,9 @@ def cmd_status(a):
         st = state["units"][u["id"]]
         attempts = rd / "units" / f"{u['id']}.attempts"
         tries = attempts.read_text() if attempts.exists() else "0"
-        print(f"{u['id']:<20} {st['status']:<16} red {tries}  agent {st.get('agent', '-')}  {u['title']}")
+        contract = rd / "units" / f"{u['id']}.json"
+        where = f"  contract {contract}" if st["status"] in RUNNING and contract.exists() else ""
+        print(f"{u['id']:<20} {st['status']:<16} red {tries}  agent {st.get('agent', '-')}  {u['title']}{where}")
     return 0
 
 
@@ -755,6 +768,7 @@ def register(sub):
         s.add_argument("--run", required=True)
         if name == "next":
             s.add_argument("--max", type=int, default=4)
+            s.add_argument("--peek", action="store_true", help="list the ready units; dispatch and mark nothing")
         s.set_defaults(func=fn)
     s = sub.add_parser("wait", help="wait until the unit's gate ends, then print what collect prints")
     s.add_argument("--run", required=True)
