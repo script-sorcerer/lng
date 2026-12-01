@@ -280,6 +280,24 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(bash(cmd))
 
+    def test_git_global_options_never_make_a_command_greener(self):
+        w = str(self.root)
+        for cmd in ('git -C "$WT" diff -- src/impl', 'git -C "$WT" diff HEAD~1 -- "src/impl/*.py"',
+                    "W=x; git -C $W diff HEAD~1 HEAD", 'git -C "$(pwd)" log -p -- src/impl',
+                    "git -C tests show HEAD:src/impl/", "git -p show", f"git -C {w} -p show",
+                    f"cd /tmp && git --git-dir={w}/.git --work-tree={w} diff HEAD -- src/impl", "/usr/bin/git show",
+                    f"git -C {w} diff HEAD~1..HEAD", f"git --no-pager -C {w} log -p --all",
+                    f"git --config-env=a.b=C --attr-source=HEAD -C {w} show HEAD~1",
+                    f"xargs -C {w} git diff HEAD~1"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in (f"git -C {w} status", f"git -C {w} diff -- tests/", f"git -C {w} log --oneline",
+                    f"git -C {w} diff -C -- tests/", f"git -C {w} log -C --oneline", f"git -C {w} commit -C HEAD",
+                    f"git -C {w} show HEAD:tests/x", f"git -C {w} show --stat", f"git -C {w} log -p -- tests/",
+                    f"git -C {w}/tests log -p -- ."):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
         self.assertIn("can be audited", self.hit("Agent", prompt="summarise the code"))

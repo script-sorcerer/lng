@@ -11,6 +11,7 @@ sys.path.insert(0, str(CLI.parent))
 from lng import adapter as adapters  # noqa: E402
 from lng import advice  # noqa: E402
 from lng import integrity_blind as blind  # noqa: E402
+from lng import practice_ledger as ledger  # noqa: E402
 from lng.common import MAX_ATTEMPTS  # noqa: E402
 
 UNIT_A = unit("a", ["src/**"])
@@ -105,6 +106,13 @@ class SecondRedTest(AdvisorCase):
         self.assertIn("lng advise --run r1 --unit a", out)
         self.assertNotIn("VERDICT red", out)
         self.assertNotIn("SendMessage", out)
+
+    def test_review_withholds_the_return(self):
+        self.reds(2)
+        r = self.lng("review")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("a: red on attempt 2 of 3; the return waits for the advisor.", r.stdout)
+        self.assertNotIn("check src failed", r.stdout)
 
     def test_recheck_withholds_the_return(self):
         self.reds(2)
@@ -255,7 +263,7 @@ class SecondRedTest(AdvisorCase):
         self.advise()
         out = self.collect()
         self.assertIn("An advisor was already started for this verdict", out)
-        self.assertIn('lng advise --run r1 --unit a --skip "<what ~/.cache/lng/gate.log says>"', out)
+        self.assertIn('lng advise --run r1 --unit a --skip "<what the advice- lines of ~/.cache/lng/gate.log say>"', out)
         self.assertEqual(self.lng("advise", "--skip", "the hook left no entry").returncode, 0)
         self.assertIn("VERDICT red", self.collect())
 
@@ -423,6 +431,63 @@ class RunWideTest(AdvisorCase):
         self.assertIn("advice: a attempt 2 red: skipped, model - (no credits)", r.stdout)
 
 
+class HandbackTest(AdvisorCase):
+    """A desktop session hands the final report back through a tool call; that message is the last word."""
+
+    def handed_back(self, text_before, message):
+        return self.f.transcript(self.prompt, [said("claude-sonnet-5-5", text_before),
+                                               used("claude-sonnet-5-5", "SubagentHandback", message=message)])
+
+    def test_blocked_only_in_the_handback_is_blocked(self):
+        self.f.gate(self.wt, self.prompt, said="", transcript=self.handed_back("DONE a", "BLOCKED a: which file?"))
+        self.assertEqual(self.f.verdict("a")["verdict"], "blocked")
+
+    def test_a_text_blocked_before_a_handback_done_is_not_blocked(self):
+        self.f.gate(self.wt, self.prompt, said="", transcript=self.handed_back("BLOCKED a: which file?", "DONE a"))
+        self.assertEqual(self.f.verdict("a")["verdict"], "red")
+
+    def test_the_advice_is_the_handback_message(self):
+        self.reds(2)
+        self.advised(self.advise(), said(FABLE, "a note to myself"),
+                     used(FABLE, "SubagentHandback", message="Restore src/a.txt to good."), last="")
+        [entry] = self.entries()
+        self.assertEqual((entry["status"], entry["text"]), ("given", "Restore src/a.txt to good."))
+
+    def test_ask_the_person_in_a_handback(self):
+        self.blocked()
+        self.advised(self.advise(), used(FABLE, "SubagentHandback", message="ASK THE PERSON: which config?"), last="")
+        self.assertIn("goes to the person:\nASK THE PERSON: which config?", self.collect())
+
+
+class HookFailureTest(AdvisorCase):
+    def test_an_unwritable_gate_log_still_records_one_entry(self):
+        self.reds(2)
+        params = self.advise()
+        log = self.f.home / "gate.log"
+        log.unlink()
+        log.mkdir()
+        r = self.advised(params)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual([e["status"] for e in self.entries()], ["given"])
+
+    def test_a_corrupt_entries_file_is_left_alone(self):
+        self.reds(2)
+        params = self.advise()
+        path = self.f.home / "runs/r1/units/a.advice.json"
+        path.write_text("{bad")
+        r = self.advised(params)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(path.read_text(), "{bad")
+        self.assertEqual(self.gate_log()[-1]["decision"], "advice-error")
+
+
+class LedgerTest(AdvisorCase):
+    def test_the_ledger_sees_the_held_attempt(self):
+        self.reds(3)
+        rows = ledger.read(ledger.project_key(self.f.repo), self.f.home / "ledger.sqlite")
+        self.assertEqual(sorted({r["attempt"] for r in rows if r["unit"] == "a"}), [1, SECOND])
+
+
 class DebtTest(AdvisorCase):
     """The debt of an unanswered red at attempt MAX_ATTEMPTS - 1 outlives the verdicts written over it."""
 
@@ -519,6 +584,14 @@ class GitGlobalOptionsTest(GateCase):
                 files = {"src/calc.py", "tests/test_calc.py"}
                 self.assertTrue(blind.audit(str(transcript), self.f.integ, files, ["src/calc.py"]), command)
 
+    def test_an_unreadable_advisor_transcript_is_rejected(self):
+        self.red_tests_unit()
+        params = json.loads(self.f.lng("advise", "--run", "r1", "--unit", "t").stdout)
+        req = json.loads(Path(params["prompt"].splitlines()[0].split(": ", 1)[1]).read_text())
+        units = self.f.home / "runs/r1/units"
+        status, _, _, reason = advice.judge(units, req, str(units / "missing.jsonl"), "advice")
+        self.assertEqual((status, reason), ("rejected", "the advisor's transcript could not be audited"))
+
     def test_an_advisor_reaching_blind_paths_through_git_c_is_rejected(self):
         v = self.red_tests_unit()
         params = json.loads(self.f.lng("advise", "--run", "r1", "--unit", "t").stdout)
@@ -599,6 +672,7 @@ class TestsUnitTest(GateCase):
         self.assertEqual(entry["status"], "rejected")
         self.assertEqual(entry["reason"], "read 1 blind paths")
         self.assertNotIn("text", entry)
+        self.assertNotIn("calc.py", (self.f.home / "gate.log").read_text().splitlines()[-1])
         self.assertNotIn("calc.py", json.dumps([x for x in self.f.lng("final", "--run", "r1").stdout.splitlines()
                                                 if x.startswith("advice:")]))
         self.assertNotIn("sign(0)", self.f.lng("collect", "--run", "r1", "--unit", "t").stdout)

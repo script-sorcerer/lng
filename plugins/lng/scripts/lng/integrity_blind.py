@@ -27,8 +27,14 @@ NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--sho
 COMMIT_MESSAGE = re.compile(r"""(\bgit\s+commit\b[^|;&]*?\s-[a-zA-Z]*m\s*)("[^"$`\\]*"|'[^']*')""")
 WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec"}
 TRANSCRIPTS = "/.claude/projects/"
-GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
-GIT_FLAGS = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--bare"}
+GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--attr-source"}
+GIT_JOINED = ("--git-dir=", "--work-tree=", "--namespace=", "--attr-source=", "--config-env=", "--exec-path=")
+GIT_FLAGS = {"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs",
+             "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--no-lazy-fetch", "--no-advice",
+             "--bare", "--exec-path"}
+GIT_DIRS = ("-C", "--work-tree")
+UNRESOLVED = re.compile(r"[$`()]")
+REV_PATH = re.compile(r"^[^-:/][^:]*:(.+)$")
 
 
 def tool_calls(path):
@@ -156,30 +162,61 @@ def commands(text, home, cwd):
 
 
 def git_globals(words, cwd):
-    """`git` without its global options, and the directory its `-C` options lead to."""
-    i = 1
+    """`git` without its global options, and the directories its paths may be read against: the one `-C` and
+    `--work-tree` lead to, plus the command's own cwd while a value cannot be resolved here (`$W`, `$(pwd)`)."""
+    i, here, unresolved = 1, cwd, False
     while i < len(words):
         w = words[i]
+        name, value = (w.split("=", 1) if w.startswith(GIT_JOINED) else (w, None))
         if w in GIT_VALUED and i + 1 < len(words):
-            cwd = absolute(words[i + 1], cwd) if w == "-C" else cwd
-            i += 2
-        elif w in GIT_FLAGS or any(w.startswith(f + "=") for f in GIT_VALUED if f.startswith("--")):
+            value, i = words[i + 1], i + 2
+        elif value is not None or w in GIT_FLAGS:
             i += 1
         else:
             break
-    return [words[0]] + words[i:], cwd
+        if name in GIT_DIRS and value is not None:
+            unresolved |= bool(UNRESOLVED.search(value))
+            here = absolute(value, here)
+    return ["git"] + words[i:], [here] + ([cwd] if unresolved and here != cwd else [])
+
+
+def xargs_command(words):
+    """The command xargs runs: its options dropped, and the value of a `-C` with its option."""
+    kept, skip = [], False
+    for w in words[1:]:
+        if skip:
+            skip = False
+        elif w.startswith("-"):
+            skip = w == "-C"
+        else:
+            kept.append(w)
+    return kept
 
 
 def program(words, cwd):
-    """The command's words with env assignments, wrappers and git's global options dropped, and its directory."""
+    """The command's words with env assignments, wrappers and git's global options dropped, and the directories
+    its relative paths are read against."""
     words = [w for w in words if not re.match(r"^\w+=", w)]
     while words and os.path.basename(words[0]) in WRAPPERS:
-        words = [w for w in words[1:] if not w.startswith("-")] if words[0] == "xargs" else words[1:]
-    if words and words[0] == "git":
-        words, cwd = git_globals(words, cwd)
+        words = xargs_command(words) if words[0] == "xargs" else words[1:]
+    dirs = [cwd]
+    if words and os.path.basename(words[0]) == "git":
+        words, dirs = git_globals(words, cwd)
     if len(words) > 1 and words[0] == "git" and (words[1] == "grep" or words[1] in GIT_CONTENT):
-        return [f"git-{words[1]}"] + words[2:], cwd
-    return words, cwd
+        return [f"git-{words[1]}"] + words[2:], dirs
+    return words, dirs
+
+
+def rev_path_hit(scope, words):
+    """`<rev>:<path>` names a path from the repository top, wherever the command runs."""
+    for w in words[1:]:
+        m = REV_PATH.match(w)
+        if m:
+            where = absolute(m.group(1), scope.root)
+            found = scope.read(m.group(1), scope.root) or scope.area(area_masks(where), where)
+            if found:
+                return found
+    return None
 
 
 def searched(words):
@@ -232,26 +269,35 @@ def bash_hit(scope, command, cwd):
         if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", command):
             return h
     for words in commands(command, home, cwd):
-        words, here = program(words, cwd)
+        words, dirs = program(words, cwd)
         if not words:
             continue
         if words[0] == "cd" and len(words) > 1:
             cwd = absolute(words[1], cwd)
             continue
-        areas = searched(words)
-        for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
-            found = scope.area(["**"], here) if where == "**" else scope.area(
-                area_masks(absolute(where, here), pattern), absolute(where, here))
+        found = (words[0].startswith("git") and rev_path_hit(scope, words)) or next(
+            (f for here in dirs for f in [words_hit(scope, words, here)] if f), None)
+        if found:
+            return found
+    return None
+
+
+def words_hit(scope, words, here):
+    """The first blind path one command reaches when its relative paths are read against `here`."""
+    areas = searched(words)
+    for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
+        found = scope.area(["**"], here) if where == "**" else scope.area(
+            area_masks(absolute(where, here), pattern), absolute(where, here))
+        if found:
+            return found
+    for w in words[1:]:
+        for part in [w] + PARTS.split(w):
+            if not part or part.startswith("-") or part in (".", "/"):
+                continue
+            found = scope.read(part, here) or (WILD.search(part) and scope.area(
+                braces(resolve(absolute(part, here))), absolute(part, here)))
             if found:
                 return found
-        for w in words[1:]:
-            for part in [w] + PARTS.split(w):
-                if not part or part.startswith("-") or part in (".", "/"):
-                    continue
-                found = scope.read(part, here) or (WILD.search(part) and scope.area(
-                    braces(resolve(absolute(part, here))), absolute(part, here)))
-                if found:
-                    return found
     return None
 
 

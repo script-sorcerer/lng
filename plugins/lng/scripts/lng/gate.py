@@ -59,6 +59,31 @@ def last_said(path):
     return said
 
 
+def handback(path):
+    """The `message` of the agent's last `SubagentHandback` tool call: how a desktop session delivers a final report."""
+    if not path or not Path(path).exists():
+        return None
+    found = None
+    with open(path, errors="ignore") as f:
+        for line in f:
+            try:
+                m = json.loads(line).get("message") or {}
+            except (ValueError, AttributeError):
+                continue
+            content = m.get("content") if isinstance(m, dict) and m.get("role") == "assistant" else None
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
+                    message = (b.get("input") or {}).get("message") if isinstance(b.get("input"), dict) else None
+                    found = message if isinstance(message, str) else found
+    return found
+
+
+def last_word(event):
+    """The agent's last word: its last hand-back message, else the payload's last message, else its last text."""
+    path = event.get("agent_transcript_path")
+    return str(handback(path) or event.get("last_assistant_message") or last_said(path) or "").strip()
+
+
 def own_background(event):
     """Running background work that may be the stopping agent's own. The payload lists the whole session's
     tasks: the stopping agent itself and its sibling subagents are there as "running", so subagents never count."""
@@ -269,7 +294,7 @@ def run_event(event, seen):
     attempts = unit_dir / f"{unit['id']}.attempts"
     attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
     base_v = {"run": unit["run"], "unit": unit["id"], "attempt": attempt, "at": now(), "agent_id": event.get("agent_id")}
-    said = str(event.get("last_assistant_message") or last_said(event.get("agent_transcript_path")) or "").strip()
+    said = last_word(event)
     if said.startswith("BLOCKED"):
         save(verdict_path(unit_dir, unit["id"]), {**base_v, "verdict": "blocked", "reason": said.splitlines()[0][:2000]})
         trace(decision="blocked", unit=unit["id"], **seen)
@@ -329,6 +354,7 @@ def finish(ctx, base_v, cache=None):
         return v
     if v["verdict"] == "red":
         advice.count_red(ctx.get("adapter"), unit_dir, unit["id"], v)
+        ctx["attempt"] = v["attempt"]
     practice_ledger.record(ctx, v)
     v["agent_id"] = base_v.get("agent_id")
     if ctx.get("transcript"):

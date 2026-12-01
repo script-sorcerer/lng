@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -64,7 +65,9 @@ def answers(entry, v):
 
 def entries(unit_dir, uid):
     found = load(entries_path(unit_dir, uid), [])
-    return found if isinstance(found, list) else []
+    if not isinstance(found, list):
+        raise ValueError(f"{entries_path(unit_dir, uid)} is not a list of entries")
+    return found
 
 
 def entry_for(unit_dir, v):
@@ -75,7 +78,11 @@ def entry_for(unit_dir, v):
 
 
 def append(unit_dir, uid, entry):
-    save(entries_path(unit_dir, uid), entries(unit_dir, uid) + [entry])
+    """Add an entry under a lock, so two advisors that stop at once both land. A corrupt file raises and stays."""
+    path = entries_path(unit_dir, uid)
+    with open(path.with_name(path.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save(path, entries(unit_dir, uid) + [entry])
 
 
 def second_red(v):
@@ -122,7 +129,9 @@ def next_step(run, uid, v, unit_dir):
         return f"{advise_steps(run, uid)}."
     return ("An advisor was already started for this verdict: wait for its task notification. If it has finished "
             "and this line is still printed, the hook left no entry: "
-            f"{advise_command(run, uid)} --skip \"<what ~/.cache/lng/gate.log says>\"")
+            f"{advise_command(run, uid)} --skip \"<what the advice- lines of ~/.cache/lng/gate.log say>\". "
+            f"If no advisor was ever started for it (for example after a context compaction), run "
+            f"{advise_command(run, uid)} again")
 
 
 def withheld_line(run, uid, v, unit_dir):
@@ -293,8 +302,7 @@ def blind_hits(unit_dir, req, transcript):
     verdict = load(Path(unit_dir) / f"{req['unit']}.verdict.json") or {}
     root = verdict.get("worktree") or plan.get("integration_worktree")
     files = tree_files(root, contract["base"]) | (tree_files(root, verdict["head"]) if verdict.get("head") else set())
-    hits = blind.audit(transcript, root, files, masks, own_prefix(run_dir(req["run"]) / "units", req["unit"]))
-    return ["unreadable transcript"] if hits is None else hits
+    return blind.audit(transcript, root, files, masks, own_prefix(run_dir(req["run"]) / "units", req["unit"]))
 
 
 def judge(unit_dir, req, transcript, said):
@@ -305,6 +313,8 @@ def judge(unit_dir, req, transcript, said):
     if other:
         return "rejected", model, None, f"the advisor ran on {', '.join(other)}, not Fable"
     hits = blind_hits(unit_dir, req, transcript)
+    if hits is None:
+        return "rejected", model, None, "the advisor's transcript could not be audited"
     if hits:
         return "rejected", model, None, f"read {len(hits)} blind paths"
     if not said:
@@ -312,55 +322,60 @@ def judge(unit_dir, req, transcript, said):
     return "given", model, said[:TEXT_LIMIT], None
 
 
-def cmd_advised(_):
-    """The advisor's stop hook: it records an entry or a trace line, never a decision, and always exits 0."""
+def safe_trace(**fields):
+    """A trace line that never fails the hook."""
     try:
-        event = json.load(sys.stdin)
-    except ValueError:
-        trace(decision="advice-skip", why="stdin is not JSON")
-        return 0
+        trace(**fields)
+    except Exception:  # noqa: BLE001 - gate.log may be unwritable; the hook still exits 0
+        pass
+
+
+def cmd_advised(_):
+    """The advisor's stop hook: it records at most one entry and trace lines, never a decision, and always exits 0."""
     known = {}
     try:
+        event = json.load(sys.stdin)
         record(event if isinstance(event, dict) else {}, known)
     except Exception as e:  # noqa: BLE001 - the hook must let the advisor stop whatever went wrong
         why = f"{type(e).__name__}: {e}"
-        try:
-            if known.get("current"):
+        if known.get("current") and not known.get("written"):
+            try:
                 append(known["unit_dir"], known["uid"], {
                     "for": known["for"], "status": "rejected", "model": None, "reason": f"the hook failed: {why}",
                     "at": now(), "agent_id": known.get("agent_id")})
-        finally:
-            trace(decision="advice-error", why=why, advice_for=known.get("uid"))
+            except Exception as again:  # noqa: BLE001 - a corrupt entries file stays as it is
+                why = f"{why}; no entry written: {type(again).__name__}: {again}"
+        safe_trace(decision="advice-error", why=why, advice_for=known.get("uid"))
     return 0
 
 
 def record(event, known):
     """Write the entry for the advisor's stop; `known` tells the caller how far it got."""
-    from .gate import last_said, transcript_unit
+    from .gate import last_word, transcript_unit
     seen = {"agent_type": event.get("agent_type"), "agent_id": event.get("agent_id"),
             "advisor_transcript": event.get("agent_transcript_path")}
     if event.get("agent_type") != ADVISOR:
-        trace(decision="advice-skip", why="not the lng advisor", **seen)
+        safe_trace(decision="advice-skip", why="not the lng advisor", **seen)
         return
     transcript = event.get("agent_transcript_path")
     ref = transcript_unit(transcript, REQUEST_RE)
     uid, unit_dir, req, why = request_of(ref) if ref else (None, None, None, "no LNG-ADVISE line")
     known["uid"] = uid
     if req is None:
-        trace(decision="advice-skip", why=why, request=ref, advice_for=uid, **seen)
+        safe_trace(decision="advice-skip", why=why, request=ref, advice_for=uid, **seen)
         return
     v = load(Path(unit_dir) / f"{uid}.verdict.json")
     if not answers(req, v):
-        trace(decision="advice-stale", why="the unit's verdict changed after the request", advice_for=uid,
+        safe_trace(decision="advice-stale", why="the unit's verdict changed after the request", advice_for=uid,
               request=ref, **seen)
         return
     known.update(current=True, unit_dir=unit_dir, agent_id=event.get("agent_id"), **{"for": req["for"]})
-    said = str(event.get("last_assistant_message") or last_said(transcript) or "").strip()
-    status, model, text, reason = judge(unit_dir, req, transcript, said)
+    status, model, text, reason = judge(unit_dir, req, transcript, last_word(event))
     entry = {"for": req["for"], "status": status, "model": model, "at": now(), "agent_id": event.get("agent_id")}
     entry.update({"text": text} if text is not None else {"reason": reason})
     append(unit_dir, uid, entry)
-    trace(decision=f"advice-{status}", advice_for=uid, run=req.get("run"), reason=reason, model=model, **seen)
+    known["written"] = True
+    safe_trace(decision=f"advice-{status}", advice_for=uid, run=req.get("run"), reason=reason, model=model, **seen)
 
 
 def summary(rd, plan):

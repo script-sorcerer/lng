@@ -229,7 +229,9 @@ def cmd_review(a):
         print(tr.git(root, "diff", "--no-color", f"{since}..{v['head']}", "--", *files).stdout.rstrip() or "-")
     why, trace_h, red_h, eq_h = msg(lang, "sections")
     tests = v.get("tests") or {}
-    print(f"{why}\n- {v.get('why') or v.get('reason', '')}")
+    from . import advice
+    held = advice.withheld(adapter, rd / "units", v)
+    print(f"{why}\n- {advice.verdict_line(adapter, rd / 'units', a.run, a.unit, v) if held else v.get('why') or v.get('reason', '')}")
     print(trace_h)
     for criterion, ids in (tests.get("trace") or {}).items():
         print(f"- {criterion}: {', '.join(ids)}")
