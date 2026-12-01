@@ -72,10 +72,13 @@ QUOTED_DOLLAR = "\x00"
 ASSIGNMENT = re.compile(r"^([A-Za-z_]\w*)(\+?)=(.*)$", re.S)
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 DECLARERS = {"export", "local", "readonly", "declare", "typeset"}
-UNSETTERS = {"unset", "read", "for", "select", "printf", "let", "getopts", "mapfile", "readarray"}
-OPENERS = {"if", "while", "until", "for", "select", "case"}
+OPENERS = {"if", "while", "until", "for", "select", "case", "{"}
 CLOSERS = {"fi", "done", "esac", "}"}
 UNCERTAIN = {"&&", "||", "|", "&", "|&"}
+ASSIGNED = re.compile(r"(?<![\w$])([A-Za-z_]\w*)\+?=")
+BARE = re.compile(r"(?<![\w$])(?<!\$\{)([A-Za-z_]\w*)(?!\w|\+?=)")
+OPERATED = re.compile(r"\$\{([A-Za-z_]\w*)(?![\w}])")
+ENVIRONMENT_EDITORS = {"env", "sudo"}
 REV_PATH = re.compile(r"^[^-:/][^:]*:(.+)$")
 GIT_GLOB = re.compile(r"[*?[\\]")
 
@@ -805,61 +808,63 @@ def substituted(word, env):
     return "".join(out).replace(QUOTED_DOLLAR, "$")
 
 
-def literal_value(value, env, home):
-    """The value an assignment gives when it is literal once the known variables are resolved (`~` at its start is
-    `home`), else None: one that still expands, holds a wildcard, a quote, a backslash or whitespace, or is empty."""
-    if QUOTED_DOLLAR in value:
-        return None
-    value = substituted(value, env)
+def single_assignments(text):
+    """The names a shell text may resolve: each is assigned exactly once in the whole text (`NAME=` or `NAME+=`
+    anywhere, nested strings, bodies and prefix assignments included) and appears nowhere else but in `$NAME` or
+    `${NAME}`, so no builtin (`read`, `for`, `unset`, `printf -v`, `let`, `(( ))`, …) and no `${NAME:=x}` can
+    give it another value."""
+    counts = {}
+    for m in ASSIGNED.finditer(text):
+        counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    others = set(BARE.findall(text)) | set(OPERATED.findall(text))
+    return {n for n, c in counts.items() if c == 1 and n not in others}
+
+
+def literal_value(value, home):
+    """The value an assignment gives when it is literal (`~` at its start is `home`), else None: one that holds
+    `$`, a backtick, a wildcard, a brace, a quote, a backslash or whitespace, or is empty."""
     if value == "~" or value.startswith("~/"):
         value = home + value[1:]
-    if not value or EXPANSION.search(value) or WILD.search(value) or re.search(r"[\s'\"\\~]", value):
+    if not value or re.search(r"[$`*?\[{}\s'\"\\~]", value) or QUOTED_DOLLAR in value:
         return None
     return value
 
 
-def assign(env, word, home, certain, exported=False):
-    """Records one `NAME=value` word in `env` (name to `(value, exported)`): a literal value from a certain
-    assignment is known, anything else makes the name unknown."""
+def assign(env, word, home, known, exported=False):
+    """Records one `NAME=value` word in `env` (name to `(value, exported)`): a name in `known` with a literal
+    value is known, anything else makes the name unknown."""
     m = ASSIGNMENT.match(word)
-    value = literal_value(m.group(3), env, home) if certain and not m.group(2) else None
+    value = literal_value(m.group(3), home) if m.group(1) in known and not m.group(2) else None
     if value is None:
         env.pop(m.group(1), None)
     else:
-        env[m.group(1)] = (value, exported or env.get(m.group(1), ("", False))[1])
+        env[m.group(1)] = (value, exported)
 
 
-def variables(raw, env, blocks, certain, home, function=False):
-    """The words of one command with the known variables resolved, and the leading assignments it passes to the
-    programs it starts. `env` (name to `(value, exported)`) and `blocks` (the open `if`, loop, `case` and `{`
-    blocks, `function` for a function body) change as the command assigns, unsets or opens and closes blocks; an
-    assignment inside a block other than `{` or one that `certain` does not hold (after `&&`, `||` or `&`, or in a
-    pipeline) makes the name unknown. `function` says the command follows `NAME()`, so a `{` it opens is a function
-    body."""
+def variables(raw, env, blocks, known, home):
+    """The words of one command with the known variables resolved, and the names the programs it starts see.
+    `known` holds the names whose single assignment may be recorded here (`single_assignments`, empty where the
+    assignment does not surely run); `blocks` holds the open `if`, loop, `case` and `{` blocks, and an assignment
+    inside one is never recorded."""
     k = 0
     while k < len(raw) and (raw[k] in KEYWORDS or raw[k] in OPENERS or raw[k] == "function"):
         if raw[k] == "function":
-            blocks.append("function")
             k += 2
-            if raw[k:k + 1] == ["{"]:
-                k += 1
             continue
         if raw[k] in OPENERS:
             blocks.append(raw[k])
-        elif raw[k] == "{":
-            blocks.append("function" if function and k == 0 else "{")
         if raw[k] in ("for", "select"):
             break
         k += 1
     if raw and raw[0] in CLOSERS and blocks:
         blocks.pop()
-    certain = certain and all(b == "{" for b in blocks)
+    known = known if not blocks else set()
     body = raw[k:]
     if body and all(ASSIGNMENT.match(w) for w in body):
         words = raw[:k]
         for w in body:
             words.append(substituted(w, env))
-            assign(env, w, home, certain)
+            assign(env, w, home, known)
         return words, {n: v for n, v in env.items() if v[1]}
     words = [substituted(w, env) for w in raw]
     name = body[0] if body else ""
@@ -867,28 +872,16 @@ def variables(raw, env, blocks, certain, home, function=False):
         flags = "".join(w[1:] for w in body[1:] if w[:1] in "-+")
         for w in body[1:]:
             if ASSIGNMENT.match(w):
-                assign(env, w, home, certain and name != "local", name == "export" or "x" in flags)
-            elif re.match(r"^[A-Za-z_]\w*$", w):
-                if name == "export" and w in env:
-                    env[w] = (env[w][0], True)
-                elif name != "export":
-                    env.pop(w, None)
-    elif name in UNSETTERS:
-        for w in body[1:]:
-            m = re.match(r"^[A-Za-z_]\w*", w)
-            if m:
-                env.pop(m.group(), None)
+                assign(env, w, home, known if name != "local" else set(), name == "export" or "x" in flags)
     elif name in ("eval", "source", "."):
         env.clear()
     lead = next((j for j, w in enumerate(body) if not ASSIGNMENT.match(w)), len(body))
     passed = {n: v for n, v in env.items() if v[1]}
     for w in body[:lead]:
-        m = ASSIGNMENT.match(w)
-        value = None if m.group(2) else literal_value(m.group(3), env, home)
-        if value is None:
-            passed.pop(m.group(1), None)
-        else:
-            passed[m.group(1)] = (value, True)
+        assign(passed, w, home, known, True)
+    shell = next((j for j, w in enumerate(body) if os.path.basename(w) in SHELLS), 0)
+    if any(os.path.basename(w) in ENVIRONMENT_EDITORS for w in body[lead:shell]):
+        passed = {}
     return words, passed
 
 
@@ -899,14 +892,16 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False, env=None):
     of its operator, except in the substitution that gives a `git commit` its message (`message`), where it is
     prose. `cd` (or `pushd`) to a target that expands leads to each directory `changed_directories` names; `cd -`,
     `popd` and `pushd` without a directory lead to every directory the command line has been in so far. A variable
-    the command line assigns a literal value (`variables`) is resolved in the words of the commands after it; `env`
-    holds those the caller passes in (name to `(value, exported)`): a substitution sees every one, a shell it starts
-    only the exported ones and its leading assignments."""
+    that the whole text assigns exactly once (`single_assignments`), in a plain statement at its top level that
+    surely runs, to a literal value is resolved in the words of the commands after it; `env` holds those the caller
+    passes in (name to `(value, exported)`): a substitution sees every one, a shell it starts only the exported ones
+    and its leading assignments, and none when `env` or `sudo` starts it."""
     home = os.path.expanduser("~")
     cwds = [cwd] if isinstance(cwd, str) else list(cwd)
     history = list(cwds)
     env, groups, blocks = dict(env or {}), [], []
     command = re.sub(r"\$\{?PWD\}?", cwds[0], re.sub(r"\$\{?HOME\}?", home, command))
+    single = single_assignments(command) if depth == 0 else set()
     command, live = shell_scan(COMMIT_MESSAGE.sub(r"\1''", command))
     parts = list(segments(command, home, cwds[0]))
     for k, (raw, before) in enumerate(parts):
@@ -916,8 +911,8 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False, env=None):
             elif c == ")" and groups:
                 env, blocks = groups.pop()
         after = parts[k + 1][1] if k + 1 < len(parts) else []
-        certain = not (UNCERTAIN & set(before) or {"|", "&", "|&"} & set(after))
-        raw, passed = variables(raw, env, blocks, certain, home, "()" in before)
+        certain = not (groups or UNCERTAIN & set(before) or {"|", "&", "|&"} & set(after))
+        raw, passed = variables(raw, env, blocks, single if certain else set(), home)
         for w in raw:
             if all(absolute(w, c) in allowed for c in cwds):
                 continue
@@ -935,8 +930,9 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False, env=None):
             scope, [t for t, said in subs if said], cwds, allowed, depth, True, env)
         if found:
             return found
-        targets = [(p, op == "<<") for op, t in redirections if not (message and op == "<<") for p in t.split() or [t]
-                   if not all(absolute(p, c) in allowed for c in cwds)]
+        fed = bool(words) and os.path.basename(words[0]) in SHELLS
+        targets = [(p, op == "<<" and not fed) for op, t in redirections if not (message and op == "<<")
+                   for p in t.split() or [t] if not all(absolute(p, c) in allowed for c in cwds)]
         if not words:
             found = next((f for here in dirs for t, body in targets for f in [read_hit(scope, t, here, body)] if f),
                          None)
@@ -1011,7 +1007,7 @@ def names_a_place(word):
 
 def read_hit(scope, word, here, text=False):
     """The blind path one word reaches when it is read as a path from `here`, or as a shell glob. A word of `text`
-    (a heredoc body, or a quoted word that holds whitespace) is never a shell glob: a part or brace mask of it with a
+    (the body of a heredoc not fed to a shell) is never a shell glob: a part or brace mask of it with a
     wildcard is read only when it names a place (`names_a_place`)."""
     if excluded(word):
         return None
@@ -1035,7 +1031,7 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
     """The first blind path one command reaches when its relative paths are read against `here`; a word that is
     exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against,
     `modes` the git pathspec modes in force, and `targets` the targets of its redirections as `(word, body)`, `body`
-    for a word of a heredoc body, read as words; a word that holds whitespace and each body word are text. A
+    for a word of a heredoc body not fed to a shell, which is text; every other word is read as a path or glob. A
     searched path that expands is read as its literal head directory from `here` (`tests/$f` searches `tests`),
     else as its literal tail (`$W/src`) or, without one, the default path (`$(echo src)`), read from `here` and from
     the scope's root; a copier's path that expands with neither head nor tail is skipped. Each path is brace-expanded
@@ -1068,8 +1064,7 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
                     git) else scope.area(area_masks(absolute(where, base), pattern), absolute(where, base))
                 if found:
                     return found
-    read = [(w, bool(re.search(r"\s", w))) for w in words[1:]] + [
-        (t, body or bool(re.search(r"\s", t))) for t, body in targets]
+    read = [(w, False) for w in words[1:]] + list(targets)
     return next((f for w, text in read for f in [read_hit(scope, w, here, text)] if f), None)
 
 

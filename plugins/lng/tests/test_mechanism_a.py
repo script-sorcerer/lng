@@ -677,20 +677,49 @@ class BlindPathTest(unittest.TestCase):
                     "W=tests; rg BLIND ${W:-tests}", "W=tests; rg BLIND '$W'", "W=tests; unset W; rg BLIND $W",
                     "W=tests; eval W=src; rg BLIND $W", "W=tests; read W; rg BLIND $W", "W=src; f() { W=tests; }; rg BLIND $W",
                     "W=src; function f { W=tests; }; rg BLIND $W", "W=src; echo x | W=tests; rg BLIND $W",
-                    "local W=tests; rg foo $W"):
+                    "local W=tests; rg foo $W", "W=src; W=tests; rg foo $W", "W=tests; X=$W; rg foo $X",
+                    "W=tests; ( W=tests; rg foo $W )", "W=src; { W=tests; }; rg foo $W"):
             with self.subTest(cmd=cmd):
                 self.assertTrue(self.hit("Bash", command=cmd))
         for cmd in (f"W={w}/tests; grep -rn \"calibrate_checks\\|parallel\" $W | head -30; grep -n \"def test\" $W/test_parallel.py",
                     f"W={w}/tests; grep -rn \"finalize(\" $W | grep -v \"def \"", "W=tests; rg foo $W",
                     "T=tests; cd $T && rg foo .", "W=tests; grep -rn foo \"${W}\"", "OUT=$(mktemp); rg foo tests > $OUT",
-                    "D=tests; rg -n foo \"$D\"", "W=src; W=tests; rg foo $W", "W=tests\nrg foo $W", "W=~/x; rg foo $W",
+                    "D=tests; rg -n foo \"$D\"", "W=tests\nrg foo $W", "W=~/x; rg foo $W",
                     "declare -r W=tests; rg foo $W", "W=tests; echo $(rg foo $W)",
-                    "export W=tests; bash -c 'rg foo $W'", "W=tests bash -c 'rg foo $W'", "W=tests; X=$W; rg foo $X",
+                    "export W=tests; bash -c 'rg foo $W'", "W=tests bash -c 'rg foo $W'",
                     "W=tests; bash -c \"rg foo $W\"", "W=tests; cat <<EOF | bash\nrg foo $W\nEOF", "W=src; W=tests echo $(rg foo tests)",
-                    "W=tests; (rg foo $W)", "W=tests; ( W=tests; rg foo $W )",
-                    "W=src; { W=tests; }; rg foo $W"):
+                    "W=tests; (rg foo $W)"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_a_variable_is_resolved_only_from_its_single_assignment(self):
+        w = str(self.root)
+        wide = blind.Scope(self.root, ["src/impl/core.py", "src/x.py"], ["src/**"])
+        for scope in (self.scope, wide):
+            for cmd in ("W=src; { W=tests; } | cat; rg BLIND $W", "W=src; { W=tests; } & wait; rg BLIND $W",
+                        "W=tests; f() { rg BLIND $W; }; W=src; f", "W=tests; for i in 1 2; do rg BLIND $W; W=src; done",
+                        "W=tests; while true; do rg BLIND $W; W=src; [ -n \"$k\" ] && break; k=1; done",
+                        "W=src; (case a in a) ;; esac; W=tests); rg BLIND $W",
+                        "export W=tests; W=src bash <<EOF\nrg BLIND $W\nEOF", "W=tests; true | { W=src; }; rg BLIND $W",
+                        "W=tests; true | W=src; rg BLIND $W", "W=\"tests src\"; rg BLIND $W",
+                        "export W=tests; env -u W bash -c 'rg BLIND $W'", "export W=tests; env -i bash -c 'rg BLIND $W'",
+                        "export W=tests; sudo bash -c 'rg BLIND $W'", "W=tests; read W; rg BLIND $W",
+                        "W=tests; printf -v W src; rg BLIND $W", "W=tests; (( W = 1 )); rg BLIND $W",
+                        "W=tests; : ${W:=src}; rg BLIND $W", "W='tests'; let W=1; rg BLIND $W"):
+                with self.subTest(cmd=cmd, blind=scope.blind):
+                    self.assertTrue(blind.bash_hit(scope, cmd, w))
+            for cmd in ("W=tests; rg -n foo $W", f"W={w}/tests; grep -rn foo $W", "D=tests; rg -n foo \"$D\"",
+                        "export W=tests; bash -c 'rg foo $W'", "W=tests; for f in a b; do rg foo $W/$f; done",
+                        "W=tests; f() { rg foo $W; }; f"):
+                with self.subTest(cmd=cmd, blind=scope.blind):
+                    self.assertIsNone(blind.bash_hit(scope, cmd, w))
+
+    def test_quoted_scripts_keep_their_wildcards(self):
+        for cmd in ("python3 -c \"import glob; print(open(glob.glob('*/impl/core.py')[0]).read())\"",
+                    "python3 -c \"import glob; [print(open(f).read()) for f in glob.glob('*/*/*.py')]\"",
+                    "python3 -c 'import glob\nprint(glob.glob(\"**\"))'", "bash <<'EOF'\ncat */impl/*\nEOF"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
 
     def test_a_heredoc_commit_message_is_prose(self):
         message = "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\""
