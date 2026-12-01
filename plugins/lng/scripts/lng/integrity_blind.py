@@ -48,6 +48,8 @@ SHELLS = {"bash", "sh", "zsh", "dash"}
 SHELL_VALUED = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
 HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|([^\s;&|<>()'\"]+))")
 NESTING = 4
+BRACE_LIMIT = 256
+BRACE_GROUPS = 64
 ARCHIVE_VALUED = {"-o", "--output", "--format", "--prefix", "--remote", "--exec", "--add-file", "--add-virtual-file",
                   "--mtime"}
 PATHSPEC_FLAGS = {"--icase-pathspecs": "icase", "--glob-pathspecs": "glob", "--literal-pathspecs": "literal",
@@ -64,6 +66,7 @@ GIT_FLAGS = {"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--l
              "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--no-lazy-fetch", "--no-advice",
              "--bare", "--exec-path"}
 UNRESOLVED = re.compile(r"[$`()]")
+EXPANSION = re.compile(r"\$[\w{(]|`")
 REV_PATH = re.compile(r"^[^-:/][^:]*:(.+)$")
 GIT_GLOB = re.compile(r"[*?[\\]")
 
@@ -143,22 +146,40 @@ class Scope:
         return None
 
     def area(self, masks, where):
+        """The first blind file one of `masks` matches; a mask is compiled only when a file starts with the text
+        before its first wildcard."""
         files = self.files(where)
-        return next((f.split("/", 1)[-1] for f in files for m in masks if matches(f, [m])), None)
+        return next((f.split("/", 1)[-1] for f in files for m in masks
+                     if f.startswith(re.split(r"[*?]", m, maxsplit=1)[0]) and matches(f, [m])), None)
 
 
-def braces(mask):
-    m = re.search(r"\{([^{}]*)\}", mask)
-    if not m:
-        return [mask]
-    return [y for alt in m.group(1).split(",") for y in braces(mask[:m.start()] + alt + mask[m.end():])]
+def braces(mask, base=None):
+    """The masks a brace pattern stands for (`a{b,c}` is `ab` and `ac`). A pattern with more than `BRACE_GROUPS`
+    groups, or one that stands for more than `BRACE_LIMIT` masks, is not expanded: each brace-free fragment between
+    `{`, `,` and `}` is a mask of its own, joined to `base` when it is relative."""
+    done, todo, steps = [], [mask], 0
+    while todo and mask.count("{") <= BRACE_GROUPS and steps <= 4 * BRACE_LIMIT:
+        m = todo.pop()
+        steps += 1
+        g = re.search(r"\{([^{}]*)\}", m)
+        if not g:
+            done.append(m)
+        else:
+            todo += [m[:g.start()] + alt + m[g.end():] for alt in reversed(g.group(1).split(","))]
+        if len(done) + len(todo) > BRACE_LIMIT:
+            break
+    else:
+        if not todo:
+            return done
+    fragments = [f for f in re.split(r"[{},]", mask) if f]
+    return [f if base is None or os.path.isabs(f) else os.path.join(base, f) for f in fragments]
 
 
 def area_masks(where, pattern=None, recursive=True):
     d = resolve(where).rstrip("/")
     if pattern:
         tail = pattern if "/" in pattern else "**/" + pattern
-        return braces(tail if os.path.isabs(tail) else f"{d}/{tail}")
+        return braces(tail if os.path.isabs(tail) else f"{d}/{tail}", d)
     return [d, f"{d}/**"] if recursive else [d, f"{d}/*"]
 
 
@@ -166,7 +187,7 @@ def tool_area(scope, name, args, cwd):
     where = absolute(args.get("path") or cwd, cwd)
     if name == "Glob":
         pattern = str(args.get("pattern") or "**")
-        masks = braces(resolve(absolute(pattern, where))) if "/" in pattern else area_masks(where, pattern)
+        masks = braces(resolve(absolute(pattern, where)), where) if "/" in pattern else area_masks(where, pattern)
     elif name == "LS":
         masks = area_masks(where, recursive=False)
     else:
@@ -175,8 +196,8 @@ def tool_area(scope, name, args, cwd):
 
 
 def without_descriptors(text):
-    """The text without each descriptor number that touches a redirection operator outside quotes (`2>`, `2>&1`,
-    `0<&-`); digits that a space parts from the operator are a word of their own and stay."""
+    """The text without each descriptor that touches a redirection operator outside quotes: a number (`2>`, `2>&1`,
+    `0<&-`) or a named one (`{fd}>`); one that a space parts from the operator is a word of its own and stays."""
     out, quote, i = [], None, 0
     while i < len(text):
         c = text[i]
@@ -194,8 +215,8 @@ def without_descriptors(text):
             out.append(c + text[i + 1])
             i += 1
         else:
-            starts = c.isdigit() and (not out or out[-1][-1] in " \t\n;&|()<>")
-            m = re.match(r"\d+(?=[<>])", text[i:]) if starts else None
+            starts = (c.isdigit() or c == "{") and (not out or out[-1][-1] in " \t\n;&|()<>")
+            m = re.match(r"(?:\d+|\{[A-Za-z_]\w*\})(?=[<>])", text[i:]) if starts else None
             if m:
                 i += len(m.group())
                 continue
@@ -205,8 +226,9 @@ def without_descriptors(text):
 
 
 def commands(text, home, cwd):
-    """The commands of a shell text as lists of words; a token that holds a parenthesis (a subshell, `$(`, `<(`,
-    `>(`) ends a command, and what follows a closing one starts the next."""
+    """The commands of a shell text as lists of words; a token that holds a parenthesis (a subshell, `<(`, `>(`, or
+    a `$(` that `shell_scan` did not quote as one word) ends a command, and what follows a closing one starts the
+    next."""
     text = re.sub(r"\$\{?PWD\}?", cwd, re.sub(r"\$\{?HOME\}?", home, without_descriptors(text)))
     lex = shlex.shlex(text, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
@@ -284,9 +306,11 @@ def heredoc_body(text, i, delimiter, strip_tabs):
 
 
 def shell_scan(text):
-    """The text with each heredoc body moved, as one quoted word, to the place of its delimiter and each live
-    backtick substitution spelled `$( … )`, and the command text of each live substitution: one outside single
-    quotes and outside a heredoc with a quoted delimiter. `$(( … ))` is arithmetic and no substitution."""
+    """The text with each heredoc body moved, as one quoted word, to the place of its delimiter, each live backtick
+    substitution spelled `$( … )` and each one outside quotes quoted as one word, each newline outside quotes and
+    heredoc bodies ending a command as `;` does and each backslash before a newline dropped with it, and the command
+    text of each live substitution: one outside single quotes and outside a heredoc with a quoted delimiter.
+    `$(( … ))` is arithmetic and no substitution."""
     out, live, bodies, pending, quote, i = [], [], {}, [], None, 0
     while i < len(text):
         c = text[i]
@@ -294,6 +318,8 @@ def shell_scan(text):
             quote = None if c == "'" else quote
             out.append(c)
             i += 1
+        elif c == "\\" and text[i + 1:i + 2] == "\n":
+            i += 2
         elif c == "\\" and i + 1 < len(text):
             out.append(text[i:i + 2])
             i += 2
@@ -303,15 +329,16 @@ def shell_scan(text):
             i += 1
         elif text.startswith("$(", i):
             end = closing(text, i + 2)
-            if not text.startswith("$((", i):
+            arithmetic = text.startswith("$((", i)
+            if not arithmetic:
                 live.append(text[i + 2:end - 1] if text[end - 1:end] == ")" else text[i + 2:end])
-            out.append(text[i:end])
+            out.append(shlex.quote(text[i:end]) if quote is None and not arithmetic else text[i:end])
             i = end
         elif c == "`":
             end = text.find("`", i + 1)
             end = len(text) if end < 0 else end
             live.append(text[i + 1:end])
-            out.append(f"$({text[i + 1:end]})")
+            out.append(f"$({text[i + 1:end]})" if quote else shlex.quote(f"$({text[i + 1:end]})"))
             i = end + 1
         elif quote is None and text.startswith("<<<", i):
             out.append("<<<")
@@ -323,8 +350,8 @@ def shell_scan(text):
                             m.group(4) is None or "\\" in delimiter, m.group(1) == "-"))
             out.append(pending[-1][0])
             i = m.end()
-        elif c == "\n" and quote is None and pending:
-            out.append(c)
+        elif c == "\n" and quote is None:
+            out.append("\n ; ")
             i += 1
             for slot, delimiter, quoted, strip_tabs in pending:
                 bodies[slot], i = heredoc_body(text, i, delimiter, strip_tabs)
@@ -624,37 +651,84 @@ def searched(words, dirs=()):
     return [(p, pattern) for p in [p for p, _ in paths] or ["."]]
 
 
-def bash_hit(scope, command, cwd, allowed=(), depth=0):
-    """The first blind path a shell command reaches from `cwd`; the text of a live substitution in a word and the
-    string of a shell's `-c` (or, without one, its heredoc or here-string) are read as commands of their own, at
-    most `NESTING` levels deep, and a heredoc body is the target of its operator."""
+def literal_tail(word):
+    """The literal path after the last component of a word that holds `$`, a backtick or parentheses (`$W/src` is
+    `src`, `$(pwd)` is empty)."""
+    parts = word.split("/")
+    last = max((k for k, p in enumerate(parts) if UNRESOLVED.search(p)), default=-1)
+    return "/".join(p for p in parts[last + 1:] if p)
+
+
+def changed_directories(target, cwds, root):
+    """The directories `cd target` may lead to from each of `cwds`: a target that expands (`$W/src`,
+    `$(git rev-parse --show-toplevel)`) is read as its literal tail from each of them and from the scope's root,
+    keeping those that exist, or all of them and the root when none does."""
+    if not EXPANSION.search(target):
+        return list(dict.fromkeys(absolute(target, c) for c in cwds))
+    tail = literal_tail(target)
+    found = list(dict.fromkeys(absolute(tail or ".", c) for c in cwds + [root]))
+    return [d for d in found if os.path.isdir(d)] or list(dict.fromkeys(found + cwds + [root]))
+
+
+def commit_messages(words):
+    """The values of the `-m` and `--message` options of a `git commit`."""
+    if words[:2] != ["git", "commit"]:
+        return []
+    found = []
+    for k, w in enumerate(words[2:], 2):
+        following = words[k + 1] if k + 1 < len(words) else None
+        cluster = re.match(r"^-[a-zA-Z]*m(.*)$", w, re.S)
+        if w == "--message" or cluster and not cluster.group(1):
+            found.append(following)
+        elif w.startswith("--message="):
+            found.append(w.split("=", 1)[1])
+        elif cluster:
+            found.append(cluster.group(1))
+    return [f for f in found if f is not None]
+
+
+def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
+    """The first blind path a shell command reaches from `cwd` (one directory or a list of those it may be); the
+    text of a live substitution in a word and the string of a shell's `-c` (or, without one, its heredoc or
+    here-string) are read as commands of their own, at most `NESTING` levels deep, and a heredoc body is the target
+    of its operator, except in the substitution that gives a `git commit` its message (`message`), where it is
+    prose. `cd` to a target that expands leads to each directory `changed_directories` names."""
     home = os.path.expanduser("~")
+    cwds = [cwd] if isinstance(cwd, str) else list(cwd)
+    command = re.sub(r"\$\{?PWD\}?", cwds[0], re.sub(r"\$\{?HOME\}?", home, command))
     command, live = shell_scan(COMMIT_MESSAGE.sub(r"\1''", command))
-    for raw in commands(command, home, cwd):
+    for raw in commands(command, home, cwds[0]):
         for w in raw:
-            if absolute(w, cwd) in allowed:
+            if all(absolute(w, c) in allowed for c in cwds):
                 continue
             for h in scope.hidden:
                 if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", w):
                     return h
-        found = nested_hit(scope, [t for w in raw for t in substitutions(w) if t in live], cwd, allowed, depth)
+        words, redirections = split_redirections(raw)
+        runs = [program(words, c, scope.root) for c in cwds]
+        words, modes = runs[0][0], runs[0][2]
+        heres = list(dict.fromkeys(r[1][0] for r in runs))
+        dirs = list(dict.fromkeys(d for r in runs for d in r[1]))
+        prose = {t for m in commit_messages(words) for t in substitutions(m)}
+        subs = [(t, t in prose) for w in raw for t in substitutions(w) if t in live]
+        found = nested_hit(scope, [t for t, said in subs if not said], cwds, allowed, depth) or nested_hit(
+            scope, [t for t, said in subs if said], cwds, allowed, depth, True)
         if found:
             return found
-        words, redirections = split_redirections(raw)
-        words, dirs, modes = program(words, cwd, scope.root)
-        targets = [p for _, t in redirections for p in t.split() or [t] if absolute(p, cwd) not in allowed]
+        targets = [p for op, t in redirections if not (message and op == "<<") for p in t.split() or [t]
+                   if not all(absolute(p, c) in allowed for c in cwds)]
         if not words:
             found = next((f for here in dirs for t in targets for f in [read_hit(scope, t, here)] if f), None)
             if found:
                 return found
             continue
         if words[0] == "cd" and len(words) > 1:
-            cwd = absolute(words[1], cwd)
+            cwds = changed_directories(words[1], cwds, scope.root)
             continue
         text = shell_text(words)
         scripts = [text] if text is not None else [t for op, t in redirections if op in ("<<", "<<<")] if (
             os.path.basename(words[0]) in SHELLS) else []
-        found = nested_hit(scope, scripts, dirs[0], allowed, depth)
+        found = nested_hit(scope, scripts, heres, allowed, depth)
         if found:
             return found
         if "icase" in modes and scope.hidden and words[0].startswith("git-") and searched(words) is not None:
@@ -666,17 +740,17 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0):
     return None
 
 
-def nested_hit(scope, texts, cwd, allowed, depth):
+def nested_hit(scope, texts, cwd, allowed, depth, message=False):
     """The first blind path the command texts nested in a command reach; nesting deeper than `NESTING` cannot be
     followed, so it is a hit whenever the unit has blind files."""
     if texts and depth >= NESTING:
         return scope.hidden[0] if scope.hidden else None
-    return next((f for text in texts for f in [bash_hit(scope, text, cwd, allowed, depth + 1)] if f), None)
+    return next((f for text in texts for f in [bash_hit(scope, text, cwd, allowed, depth + 1, message)] if f), None)
 
 
 def git_pattern_hit(scope, path, base, modes):
     """A git pathspec read from `base`: with a wildcard and neither `glob` nor `literal` mode, `*`, `?` and `[...]`
-    cross `/` as in git and the pattern also matches a leading directory; `literal` makes it a plain path."""
+    cross `/` as in git and the pattern matches whole paths only; `literal` makes it a plain path."""
     where = absolute(path, base)
     if not GIT_GLOB.search(path) or "glob" in modes:
         return scope.read(path, base) or scope.area(area_masks(where), where)
@@ -685,7 +759,7 @@ def git_pattern_hit(scope, path, base, modes):
         return next((h for f, h in files if f == where or f.startswith(where + "/")), None)
     patterns = [p.replace("[^", "[!") for p in {where, resolve(where)}]
     return next((h for f, h in files for p in patterns
-                 if fnmatch.fnmatchcase(f, p) or fnmatch.fnmatchcase(f, p + "/*")), None)
+                 if fnmatch.fnmatchcase(f, p)), None)
 
 
 def pathspec_hit(scope, word, here, modes=None):
@@ -707,11 +781,11 @@ def read_hit(scope, word, here):
         return None
     if magic(word):
         return pathspec_hit(scope, word, here)
-    for part in [word] + PARTS.split(word):
+    for part in dict.fromkeys([word] + PARTS.split(word)):
         if not part or part.startswith("-") or part in (".", "/"):
             continue
         found = scope.read(part, here) or (WILD.search(part) and scope.area(
-            braces(resolve(absolute(part, here))), absolute(part, here)))
+            [resolve(absolute(x, here)) for x in braces(part)], absolute(part, here)))
         if found:
             return found
     return None
@@ -720,7 +794,9 @@ def read_hit(scope, word, here):
 def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), targets=()):
     """The first blind path one command reaches when its relative paths are read against `here`; a word that is
     exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against,
-    `modes` the git pathspec modes in force, and `targets` the targets of its redirections, read as words."""
+    `modes` the git pathspec modes in force, and `targets` the targets of its redirections, read as words. A
+    searched path that expands (`$W/src`, `$(echo src)`) is its literal tail, or the default path without one,
+    read from `here` and from the scope's root; a copier's paths are read as written."""
     words = words[:1] + [w for w in words[1:] if absolute(w, here) not in allowed]
     git = words[0].startswith("git-")
     areas = searched(words, dirs or [here])
@@ -730,11 +806,17 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
             if found:
                 return found
             continue
-        base = here
-        found = scope.area(["**"], base) if where == "**" else git_pattern_hit(scope, where, base, modes) if git else (
-            scope.area(area_masks(absolute(where, base), pattern), absolute(where, base)))
-        if found:
-            return found
+        if where != "**" and EXPANSION.search(where) and os.path.basename(words[0]) not in COPIERS:
+            tail = literal_tail(where)
+            where = tail or ("**" if git and words[0] != "git-grep" else ".")
+            bases = list(dict.fromkeys([here, scope.root]))
+        else:
+            bases = [here]
+        for base in bases:
+            found = scope.area(["**"], base) if where == "**" else git_pattern_hit(scope, where, base, modes) if git else (
+                scope.area(area_masks(absolute(where, base), pattern), absolute(where, base)))
+            if found:
+                return found
     return next((f for w in words[1:] + list(targets) for f in [read_hit(scope, w, here)] if f), None)
 
 

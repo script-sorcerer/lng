@@ -2,6 +2,7 @@ import json
 import random
 import shlex
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -428,6 +429,9 @@ class BlindPathTest(unittest.TestCase):
                  "<<-EOF", "$((", "))"]
         rng = random.Random(28)
         generated = [" ".join(rng.choice(parts) for _ in range(rng.randint(1, 12))) for _ in range(400)]
+        parts += ["{a,b}", "{a,{b,c}}", "{}", "{", "}", '[{"id":1,"ok":true},{"id":2}]', '{"k":[1,2],"v":{"x":"y"}}',
+                  "{fd}>", "$W/src", "\\\n"]
+        generated += [" ".join(rng.choice(parts) for _ in range(rng.randint(1, 12))) for _ in range(400)]
         for cmd in fixed + generated:
             with self.subTest(cmd=cmd):
                 blind.bash_hit(self.scope, cmd, str(self.root))
@@ -500,6 +504,92 @@ class BlindPathTest(unittest.TestCase):
                     "git archive --format tar HEAD tests", "git archive HEAD -- tests"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_brace_expansion_is_bounded(self):
+        data = json.dumps([{"id": i, "name": f"n{i}", "tags": ["a", "b"]} for i in range(200)], separators=(",", ":"))
+        for cmd in (f"echo '{data}' > tests/data.json", f"cat > tests/data.json <<'EOF'\n{data}\nEOF",
+                    f"python3 - <<'EOF'\nimport json\njson.dump({data}, open('tests/data.json', 'w'))\nEOF"):
+            with self.subTest(cmd=cmd[:40]):
+                start = time.monotonic()
+                self.assertIsNone(self.hit("Bash", command=cmd))
+                self.assertLess(time.monotonic() - start, 1)
+        big = json.dumps([{"id": i, "v": {"x": [i, i + 1]}} for i in range(6000)], separators=(",", ":"))
+        for cmd in ("echo " + "{}" * 1200, "bash -c " + shlex.quote(f"echo '{big}' > tests/data.json"),
+                    "python3 -c 'x=[" + "{}," * 1200 + "]'", "cat src/" + "{a,b}" * 40 + "/x.py"):
+            with self.subTest(cmd=cmd[:40]):
+                start = time.monotonic()
+                blind.bash_hit(self.scope, cmd, str(self.root))
+                self.assertLess(time.monotonic() - start, 10)
+        for cmd in ("cat src/{impl,x}/core.py", "cat src/impl/{core,x}.py", "cat src/{x,{y,impl}}/core.py"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        self.assertTrue(self.hit("Glob", pattern="src/{a,impl}/*.py"))
+
+    def test_newlines_end_commands(self):
+        for cmd in ("echo hi\ngit log -p", "cd src\ngrep -rn BLIND .", "cat > tests/t.py <<'EOF'\nx = 1\nEOF\ngit log -p",
+                    "cat <<A <<'B'\na\nA\nb\nB\ngit log -p", "cat <<-EOF > tests/t.txt\n\tfoo\n\tEOF\ngit log -p",
+                    "# run the log\ngit log -p", "echo hi # note\ngit log -p", "echo hi &&\ngit log -p",
+                    "cd tests\ncd ../src && grep -rn BLIND ."):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("python3 -m unittest \\\n  tests.test_x 2>&1 | tail -30", "cd tests\npython3 -m unittest",
+                    "cd tests\nrg foo .", 'git commit -m "test: cover the parser\n\nAdds cases for empty input."',
+                    "for f in tests/*.py; do\n  echo $f\ndone", "rg foo \\\n  tests", "echo 'a\ngit log -p'",
+                    'echo "a\ngit log -p"'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_unresolved_directories_and_paths(self):
+        for cmd in ('cd "$(git rev-parse --show-toplevel)" && rg BLIND', "cd $(git rev-parse --show-toplevel) && git grep BLIND",
+                    "rg BLIND $(echo src)", "cd $W && rg BLIND", "rg BLIND $W/src/impl", "cd $W/src && grep -rn BLIND .",
+                    "cd $(git rev-parse --show-toplevel)/src && grep -rn BLIND .", "cd `pwd` && rg BLIND",
+                    "cd $W/src\ncd impl && rg BLIND .", "echo $(cd $PWD/src && grep -rn BLIND .)",
+                    "git diff HEAD~1 -- $W/src/impl", "cd tests && rg BLIND ${ROOT}/src"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("cd $W/tests && rg foo .", "rg foo $W/tests", 'rg foo "$TESTS/unit"', "W=/abs/path; git -C $W status",
+                    'cd "$(git rev-parse --show-toplevel)" && python3 -m unittest',
+                    'cd "$(git rev-parse --show-toplevel)" && git diff HEAD~1 -- tests', "fd '\\.py$' tests",
+                    "rg -e 'x$' tests", "find tests \\( -name '*.py' \\)", "cd $W/tests\ncd ../tests && rg foo .",
+                    f"cd $W && cd {self.root}/tests && rg foo .", 'cp tests/a.py "$TMPDIR"', 'tar -czf "$OUT" tests',
+                    'rsync -a tests/ "$DEST"'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_a_heredoc_commit_message_is_prose(self):
+        message = "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\""
+        for text in ("test: cover the parser in src/impl", "test: cover src/impl/", "test: cover src/impl/*.py",
+                     "test: cover the helpers in src/impl/util", "test: cover src/impl/util/",
+                     "test(lng-28): tests for unit impl-core\n\nCovers tests/test_x.py and tests/test_y.py (new).",
+                     "test: search helpers\n\nThe tests mimic find, tree, grep -r and git log -p output (see `rg -n`).\n"
+                     "Runs: python3 -m unittest 2>&1 | tail -30",
+                     "test: document $(git rev-parse HEAD) and `date` in the fixture",
+                     "test: add (more) cases for <parse>", "test: cover parse :) and the (old case"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.hit("Bash", command=message.format(text)))
+        self.assertIsNone(self.hit("Bash", command="git add tests && " + message.format("test: cover src/impl")
+                                   + " && git log --oneline -1"))
+        for cmd in (message.format("test: cover src/impl/core.py"),
+                    "git commit --message=\"$(cat <<'EOF'\ntest: cover src/impl/core.py\nEOF\n)\"",
+                    "git commit -m \"$(cat <<EOF\n$(git log -p)\nEOF\n)\"", 'git commit -m "$(git log -p)"',
+                    "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\" && git log -p"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+
+    def test_git_wildcards_match_no_leading_directory(self):
+        for cmd in ("git grep BLIND -- 's*'", "git grep BLIND -- '*impl*'", "git grep BLIND -- 'src/i*'"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("git grep BLIND -- 'sr?'", "git grep BLIND -- 's?c'", "git grep BLIND -- 'src/im?'",
+                    "git grep BLIND -- 'sr[c]'", "git diff HEAD~1 -- 'src/imp[l]'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_named_descriptors(self):
+        for cmd in ("rg BLIND {fd}>/dev/null", "rg BLIND {err}>&-", "git grep BLIND {out}>/dev/null"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        self.assertIsNone(self.hit("Bash", command="rg foo tests {fd}>/dev/null"))
 
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
