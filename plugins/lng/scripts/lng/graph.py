@@ -246,6 +246,7 @@ def write_contract(rd, plan, unit, base, keep_attempts=False):
     if not keep_attempts:
         (rd / "units" / f"{unit['id']}.attempts").unlink(missing_ok=True)
         (rd / "units" / f"{unit['id']}.budget-returned.json").unlink(missing_ok=True)
+        advice.owed_path(rd / "units", unit["id"]).unlink(missing_ok=True)
     (rd / "units" / f"{unit['id']}.verdict.json").unlink(missing_ok=True)
     return path
 
@@ -408,7 +409,7 @@ def red_line(a, rd, v, st):
     from .gate import return_text, run_adapter
     adapter = run_adapter(rd) or {}
     if advice.withheld(adapter, rd / "units", v):
-        return advice.withheld_line(a.run, a.unit, v)
+        return advice.withheld_line(a.run, a.unit, v, rd / "units")
     agent = st.get("agent") or v.get("agent_id") or "<agent id>"
     entry = advice.entry_for(rd / "units", v) if advice.enabled(adapter) else None
     return advice.relay_red(a.run, a.unit, agent, return_text(v, adapter.get("language", "en")), entry)
@@ -602,6 +603,8 @@ def cmd_retry(a):
     adapter = load(rd / "adapter.json") or {}
     lang = adapter.get("language", "en")
     v = load(rd / "units" / f"{a.unit}.verdict.json") or {}
+    if advice.withheld(adapter, rd / "units", v):
+        die(advice.withheld_line(a.run, a.unit, v, rd / "units") + " lng retry waits until then.")
     reason, evidence = v.get("reason", ""), v.get("evidence", "")
     if st["status"] == "integration-red":
         reason, evidence = st["integration"]["reason"], st["integration"]["evidence"]
@@ -646,8 +649,10 @@ def cmd_final(a):
     measured, measure_red = practice_measures.final(integ, state["start"], head, adapter, rd, plan["run"])
     report = {"at": now(), "head": head, "open": open_units, "lane": adapters.lane(adapter, files),
               "checks": results, "verdict": "green" if failure is None and not open_units and not measure_red else "red",
-              "evidence": failure and failure["evidence"], "checklists": checklists(rd, present),
-              "advice": advice.summary(rd, plan)}
+              "evidence": failure and failure["evidence"], "checklists": checklists(rd, present)}
+    rows = advice.summary(rd, plan)
+    if rows or advice.enabled(adapter):
+        report["advice"] = rows
     if measured:
         report["measures"] = measured
         if measure_red and not failure:
@@ -670,8 +675,8 @@ def cmd_final(a):
         print("\n".join(practice_measures.table(measured)))
         if measure_red:
             print(measure_red["reason"])
-    if report["advice"]:
-        print("\n" + "\n".join(advice.summary_line(row) for row in report["advice"]))
+    if rows:
+        print("\n" + "\n".join(advice.summary_line(row) for row in rows))
     if report["checklists"]:
         print(f"\nchecklists for the {len(present)} changed files, for the person's review:")
     for c in report["checklists"]:

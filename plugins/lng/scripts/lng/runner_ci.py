@@ -5,7 +5,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import gate
+from . import advice, gate
 from .common import ID_RE, die, git, load, now, run_dir, save, tail
 
 WAITING = ("pending", "running", "queued", "waiting", "in_progress")
@@ -148,7 +148,7 @@ def cmd_allow(a):
         except SystemExit:
             print(f"{unit_id}: could not resume, run lng recheck after fixing the worktree")
             continue
-        print(f"{unit_id}: {v['verdict']}: {v.get('reason', '')}")
+        print(advice.verdict_line(load(rd / "adapter.json"), rd / "units", a.run, unit_id, v))
     print(f"run {a.run}: CI pushes allowed")
     return 0
 

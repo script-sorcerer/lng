@@ -27,6 +27,8 @@ NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--sho
 COMMIT_MESSAGE = re.compile(r"""(\bgit\s+commit\b[^|;&]*?\s-[a-zA-Z]*m\s*)("[^"$`\\]*"|'[^']*')""")
 WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec"}
 TRANSCRIPTS = "/.claude/projects/"
+GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+GIT_FLAGS = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--bare"}
 
 
 def tool_calls(path):
@@ -153,13 +155,31 @@ def commands(text, home, cwd):
             current.append(w)
 
 
-def program(words):
+def git_globals(words, cwd):
+    """`git` without its global options, and the directory its `-C` options lead to."""
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w in GIT_VALUED and i + 1 < len(words):
+            cwd = absolute(words[i + 1], cwd) if w == "-C" else cwd
+            i += 2
+        elif w in GIT_FLAGS or any(w.startswith(f + "=") for f in GIT_VALUED if f.startswith("--")):
+            i += 1
+        else:
+            break
+    return [words[0]] + words[i:], cwd
+
+
+def program(words, cwd):
+    """The command's words with env assignments, wrappers and git's global options dropped, and its directory."""
     words = [w for w in words if not re.match(r"^\w+=", w)]
     while words and os.path.basename(words[0]) in WRAPPERS:
         words = [w for w in words[1:] if not w.startswith("-")] if words[0] == "xargs" else words[1:]
+    if words and words[0] == "git":
+        words, cwd = git_globals(words, cwd)
     if len(words) > 1 and words[0] == "git" and (words[1] == "grep" or words[1] in GIT_CONTENT):
-        return [f"git-{words[1]}"] + words[2:]
-    return words
+        return [f"git-{words[1]}"] + words[2:], cwd
+    return words, cwd
 
 
 def searched(words):
@@ -212,7 +232,7 @@ def bash_hit(scope, command, cwd):
         if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", command):
             return h
     for words in commands(command, home, cwd):
-        words = program(words)
+        words, here = program(words, cwd)
         if not words:
             continue
         if words[0] == "cd" and len(words) > 1:
@@ -220,16 +240,16 @@ def bash_hit(scope, command, cwd):
             continue
         areas = searched(words)
         for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
-            found = scope.area(["**"], cwd) if where == "**" else scope.area(
-                area_masks(absolute(where, cwd), pattern), absolute(where, cwd))
+            found = scope.area(["**"], here) if where == "**" else scope.area(
+                area_masks(absolute(where, here), pattern), absolute(where, here))
             if found:
                 return found
         for w in words[1:]:
             for part in [w] + PARTS.split(w):
                 if not part or part.startswith("-") or part in (".", "/"):
                     continue
-                found = scope.read(part, cwd) or (WILD.search(part) and scope.area(
-                    braces(resolve(absolute(part, cwd))), absolute(part, cwd)))
+                found = scope.read(part, here) or (WILD.search(part) and scope.area(
+                    braces(resolve(absolute(part, here))), absolute(part, here)))
                 if found:
                     return found
     return None

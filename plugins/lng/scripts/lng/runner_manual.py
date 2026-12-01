@@ -2,7 +2,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import gate
+from . import advice, gate
 from .common import ID_RE, die, load, now, run_dir, save
 
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -77,7 +77,7 @@ def cmd_evidence(a):
             c["status"] = "stale"
     save(rd / "units" / f"{a.unit}.verdict.json", v)
     nv = gate.resume(rd, a.unit)
-    print(f"{a.unit}: {nv['verdict']}: {nv.get('reason', '')}")
+    print(advice.verdict_line(adapter, rd / "units", a.run, a.unit, nv))
     return 0
 
 

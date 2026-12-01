@@ -327,13 +327,13 @@ def finish(ctx, base_v, cache=None):
              **({"transcript": ctx["transcript"]} if ctx.get("transcript") else {})}
         save(verdict_path(unit_dir, unit["id"]), v)
         return v
+    if v["verdict"] == "red":
+        advice.count_red(ctx.get("adapter"), unit_dir, unit["id"], v)
     practice_ledger.record(ctx, v)
     v["agent_id"] = base_v.get("agent_id")
     if ctx.get("transcript"):
         v["transcript"] = ctx["transcript"]
     if v["verdict"] == "red":
-        if advice.withheld(ctx.get("adapter"), unit_dir, load(verdict_path(unit_dir, unit["id"]))):
-            v["attempt"] = MAX_ATTEMPTS - 1
         (unit_dir / f"{unit['id']}.attempts").write_text(str(v["attempt"]))
         if v["attempt"] >= MAX_ATTEMPTS:
             v["verdict"] = "exhausted"
@@ -376,10 +376,9 @@ def cmd_recheck(a):
     from .common import run_dir
     rd = run_dir(a.run)
     v = resume(rd, a.unit)
-    print(f"{a.unit}: {v['verdict']}: {v.get('reason', '')}")
-    if advice.withheld(run_adapter(rd), rd / "units", v):
-        print(advice.withheld_line(a.run, a.unit, v))
-    elif v.get("return"):
+    adapter = run_adapter(rd)
+    print(advice.verdict_line(adapter, rd / "units", a.run, a.unit, v))
+    if v.get("return") and not advice.withheld(adapter, rd / "units", v):
         print(f"The worker did not get this return; send it with SendMessage, then lng started:\n{v['return']}")
     return 0
 

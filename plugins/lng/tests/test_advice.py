@@ -10,6 +10,7 @@ from test_integrity import GateCase, test_module
 sys.path.insert(0, str(CLI.parent))
 from lng import adapter as adapters  # noqa: E402
 from lng import advice  # noqa: E402
+from lng import integrity_blind as blind  # noqa: E402
 from lng.common import MAX_ATTEMPTS  # noqa: E402
 
 UNIT_A = unit("a", ["src/**"])
@@ -71,9 +72,15 @@ class AdvisorCase(Case):
     def gate_log(self):
         return [json.loads(x) for x in (self.f.home / "gate.log").read_text().splitlines()]
 
-    def set_verdict(self, **changes):
-        path = self.f.home / "runs/r1/units/a.verdict.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+    def request_file(self, params):
+        return Path(params["prompt"].splitlines()[0].split(": ", 1)[1])
+
+    def blocked(self):
+        self.f.gate(self.wt, self.prompt, said="BLOCKED a: which file holds the config?")
+        self.assertEqual(self.f.verdict("a")["verdict"], "blocked")
+
+    def owed(self):
+        return json.loads((self.f.home / "runs/r1/units/a.advice-owed.json").read_text())
 
 
 class SecondRedTest(AdvisorCase):
@@ -105,7 +112,35 @@ class SecondRedTest(AdvisorCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("lng advise --run r1 --unit a", r.stdout)
         self.assertNotIn("VERDICT red", r.stdout)
+        self.assertNotIn("check src failed", r.stdout)
         self.assertEqual(self.f.verdict("a")["attempt"], SECOND)
+
+    def test_recheck_that_replays_the_last_stop_withholds_the_return(self):
+        self.reds(2)
+        self.assertEqual(self.lng("started", "--agent", "a1").returncode, 0)
+        (self.f.home / "runs/r1/units/a.verdict.json").unlink()
+        r = self.lng("recheck")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lng advise --run r1 --unit a", r.stdout)
+        self.assertNotIn("check src failed", r.stdout)
+        self.assertEqual((self.f.verdict("a")["verdict"], self.f.verdict("a")["attempt"]), ("red", SECOND))
+
+    def test_retry_refuses_a_withheld_red_and_deletes_nothing(self):
+        self.reds(2)
+        r = self.lng("retry")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("lng advise --run r1 --unit a", r.stderr)
+        self.assertNotIn("REASON", r.stdout)
+        self.assertEqual(self.f.verdict("a")["attempt"], SECOND)
+
+    def test_verdict_line_hides_the_reason_of_a_withheld_red(self):
+        self.reds(2)
+        units = self.f.home / "runs/r1/units"
+        line = advice.verdict_line(self.f.adapter, units, "r1", "a", self.f.verdict("a"))
+        self.assertTrue(line.startswith("a: red"))
+        self.assertNotIn("check src failed", line)
+        self.lng("advise", "--skip", "no credits")
+        self.assertIn("check src failed", advice.verdict_line(self.f.adapter, units, "r1", "a", self.f.verdict("a")))
 
     def test_an_entry_for_another_attempt_at_or_head_does_not_release(self):
         self.reds(2)
@@ -139,8 +174,10 @@ class SecondRedTest(AdvisorCase):
         self.reds(2)
         params = self.advise()
         self.assertEqual((params["subagent_type"], params["model"]), ("lng:advisor", "fable"))
-        request = Path(params["prompt"].splitlines()[0].split(": ", 1)[1])
-        self.assertEqual(request, self.f.home / "runs/r1/units/a.advice-request.json")
+        request = self.request_file(params)
+        self.assertEqual(request.parent, self.f.home / "runs/r1/units")
+        self.assertRegex(request.name, r"^a\.advice-request-[0-9a-f]{16}\.json$")
+        self.assertNotEqual(self.request_file(self.advise()), request)
         req = json.loads(request.read_text())
         self.assertEqual(req["for"], advice.verdict_key(self.f.verdict("a")))
         self.assertEqual(req["worktree"], str(self.wt.resolve()))
@@ -183,22 +220,70 @@ class SecondRedTest(AdvisorCase):
         [entry] = self.entries()
         self.assertEqual((entry["status"], entry["model"]), ("given", "unknown"))
 
-    def test_a_stale_request_leaves_no_entry(self):
+    def test_an_advisor_started_for_an_older_head_leaves_no_entry(self):
         self.reds(2)
-        params = self.advise()
-        self.set_verdict(at="2000-01-01T00:00:00+0000")
-        self.assertEqual(self.advised(params).returncode, 0)
+        old = self.advise()
+        self.f.commit(self.wt, "src/c.txt", "c\n")
+        self.red()
+        self.assertEqual((self.f.verdict("a")["verdict"], self.f.verdict("a")["attempt"]), ("red", SECOND))
+        self.assertEqual(self.advised(old).returncode, 0)
         self.assertEqual(self.entries(), [])
         self.assertEqual(self.gate_log()[-1]["decision"], "advice-stale")
+        self.assertIn("lng advise --run r1 --unit a", self.collect())
+        self.advised(self.advise())
+        self.assertIn("ADVICE", self.collect())
+
+    def test_ask_the_person_on_a_red_goes_after_the_block(self):
+        self.reds(2)
+        self.advised(self.advise(), last="ASK THE PERSON: may the unit change lib/?")
+        out = self.collect()
+        head, block, tail = out.split("\n---\n")
+        self.assertIn("VERDICT red", block)
+        self.assertNotIn("ASK THE PERSON", block)
+        self.assertIn("only the person can decide: ASK THE PERSON: may the unit change lib/?", tail)
+
+    def test_a_line_of_dashes_in_the_advice_does_not_end_the_block(self):
+        self.reds(2)
+        self.advised(self.advise(), last="first\n---\nsecond")
+        parts = self.collect().split("\n---\n")
+        self.assertEqual(len(parts), 3)
+        self.assertIn("first\n- - -\nsecond", parts[1])
+
+    def test_an_advisor_already_started_is_awaited_then_skip_releases(self):
+        self.reds(2)
+        self.assertNotIn("already started", self.collect())
+        self.advise()
+        out = self.collect()
+        self.assertIn("An advisor was already started for this verdict", out)
+        self.assertIn('lng advise --run r1 --unit a --skip "<what ~/.cache/lng/gate.log says>"', out)
+        self.assertEqual(self.lng("advise", "--skip", "the hook left no entry").returncode, 0)
+        self.assertIn("VERDICT red", self.collect())
+
+    def test_a_hook_that_fails_on_a_current_request_rejects(self):
+        self.reds(2)
+        params = self.advise()
+        contract = self.f.home / "runs/r1/units/a.json"
+        contract.chmod(0o644)
+        contract.write_text("{broken")
+        self.assertEqual(self.advised(params).returncode, 0)
+        [entry] = self.entries()
+        self.assertEqual(entry["status"], "rejected")
+        self.assertIn("the hook failed", entry["reason"])
+        self.assertEqual((self.gate_log()[-1]["decision"], self.gate_log()[-1]["advice_for"]), ("advice-error", "a"))
 
     def test_a_request_outside_the_run_state_is_ignored(self):
         self.reds(2)
         params = self.advise()
-        stray = self.f.tmp / "a.advice-request.json"
-        stray.write_text((self.f.home / "runs/r1/units/a.advice-request.json").read_text())
-        r = self.advised({"prompt": f"LNG-ADVISE: {stray}"})
-        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        request = self.request_file(params)
+        stray = self.f.tmp / request.name
+        stray.write_text(request.read_text())
+        old_name = request.with_name("a.advice-request.json")
+        old_name.write_text(request.read_text())
+        for path in (old_name, stray):
+            r = self.advised({"prompt": f"LNG-ADVISE: {path}"})
+            self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.assertEqual(self.entries(), [])
+        self.assertEqual(self.gate_log()[-1]["advice_for"], "a")
         self.assertEqual(self.advised(params, agent_type="lng:worker").stdout, "")
         self.assertEqual(self.entries(), [])
 
@@ -241,9 +326,12 @@ class FirstRedTest(AdvisorCase):
 
 
 class BlockedTest(AdvisorCase):
-    def blocked(self):
-        self.f.gate(self.wt, self.prompt, said="BLOCKED a: which file holds the config?")
-        self.assertEqual(self.f.verdict("a")["verdict"], "blocked")
+    def test_an_advisor_already_started_for_the_question_is_awaited(self):
+        self.blocked()
+        self.advise()
+        out = self.collect()
+        self.assertIn("which file holds the config?", out)
+        self.assertIn("An advisor was already started for this verdict", out)
 
     def test_without_an_entry_collect_prints_the_question_and_the_advise_command(self):
         self.blocked()
@@ -302,6 +390,10 @@ class AdvisorOffTest(AdvisorCase):
                          "a: the worker stopped with a question: BLOCKED a: which file?. "
                          "Answer with SendMessage or ask the person")
 
+    def test_final_has_no_advice_without_entries(self):
+        self.f.lng("final", "--run", "r1")
+        self.assertNotIn("advice", json.loads((self.f.home / "runs/r1/final.json").read_text()))
+
     def test_advise_says_the_advisor_is_off(self):
         self.reds(2)
         r = self.lng("advise")
@@ -331,6 +423,115 @@ class RunWideTest(AdvisorCase):
         self.assertIn("advice: a attempt 2 red: skipped, model - (no credits)", r.stdout)
 
 
+class DebtTest(AdvisorCase):
+    """The debt of an unanswered red at attempt MAX_ATTEMPTS - 1 outlives the verdicts written over it."""
+
+    def assert_held(self):
+        self.assertEqual(self.red().stdout.strip(), "")
+        v = self.f.verdict("a")
+        self.assertEqual((v["verdict"], v["attempt"]), ("red", SECOND))
+        self.assertEqual(self.owed()["at"], v["at"])
+
+    def test_a_blocked_stop_does_not_clear_the_debt(self):
+        self.reds(2)
+        self.blocked()
+        self.assert_held()
+
+    def test_retry_without_a_changed_contract_keeps_the_debt(self):
+        self.reds(2)
+        self.blocked()
+        self.assertEqual(self.lng("retry").returncode, 0)
+        self.assert_held()
+
+    def test_a_changed_contract_clears_the_debt(self):
+        self.reds(2)
+        self.blocked()
+        self.f.plan([unit("a", ["src/**", "lib/**"])])
+        self.assertEqual(self.lng("retry").returncode, 0)
+        self.assertFalse((self.f.home / "runs/r1/units/a.advice-owed.json").exists())
+        out = json.loads(self.red().stdout)
+        self.assertIn("attempt 1 of 3", out["reason"])
+
+    def test_a_skip_for_the_owed_red_lets_the_next_red_exhaust(self):
+        self.reds(2)
+        self.lng("advise", "--skip", "no credits")
+        self.blocked()
+        self.red()
+        self.assertEqual(self.f.verdict("a")["verdict"], "exhausted")
+
+
+class DebtOverwriteTest(AdvisorCase):
+    def setUp(self):
+        Case.setUp(self)
+        adapter = base_adapter()
+        adapter["checks"]["src"].update(heavy=True)
+        adapter["checks"]["slow"] = {"when": ["src/**"], "cmd": "test ! -f src/slow-fails.txt", "timeout": 30,
+                                     "defer": True}
+        self.start(adapter)
+
+    def test_a_busy_verdict_does_not_clear_the_debt(self):
+        import fcntl
+        self.reds(2)
+        self.f.env["LNG_LOCK_WAIT"] = "1"
+        with open(self.f.home / "heavy.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.red()
+        self.assertEqual(self.f.verdict("a")["verdict"], "busy")
+        self.red()
+        v = self.f.verdict("a")
+        self.assertEqual((v["verdict"], v["attempt"]), ("red", SECOND))
+
+    def test_a_deferred_verdict_does_not_clear_the_debt(self):
+        self.reds(2)
+        self.f.commit(self.wt, "src/a.txt", "good\n")
+        self.f.commit(self.wt, "src/slow-fails.txt", "x\n")
+        self.red()
+        self.assertEqual(self.f.verdict("a")["verdict"], "deferred")
+        self.lng("recheck")
+        v = self.f.verdict("a")
+        self.assertEqual((v["verdict"], v["attempt"]), ("red", SECOND))
+        self.assertIn("check slow failed", v["reason"])
+
+
+class GitGlobalOptionsTest(GateCase):
+    COMMANDS = ("git -C {wt} diff {base}..{head}", "git -C {wt} diff {base}..{head} -- src",
+                "git -C {wt} log -p --all", "git -C {wt} show {head}~1")
+
+    def red_tests_unit(self):
+        t = unit("t", ["tests/test_calc_sign.py", ".lng/trace/t.json", "src/calc.py"], tests="required",
+                 kind="tests", done=["negative numbers give -1"], blind=["src/calc.py"],
+                 interface=[{"file": "src/calc.py", "signatures": ["def sign(x)"]}])
+        d = self.start([t])["t"]
+        wt = self.worktree(d)
+        self.f.commit(wt, "tests/test_calc_sign.py", test_module("Sign", "    def test_neg(self):\n"
+                                                                         "        self.assertEqual(sign(-2), -1)\n"))
+        self.f.gate(wt, d["prompt"], agent_type="lng:test-author", said="DONE t")
+        return self.f.verdict("t")
+
+    def commands(self, v):
+        return [c.format(wt=v["worktree"], base=v["base"], head=v["head"]) for c in self.COMMANDS]
+
+    def test_a_test_author_reaching_blind_paths_through_git_c_is_caught(self):
+        v = self.red_tests_unit()
+        for command in self.commands(v):
+            with self.subTest(command=command):
+                transcript = self.f.transcript("x", [used(FABLE, "Bash", command=command)])
+                files = {"src/calc.py", "tests/test_calc.py"}
+                self.assertTrue(blind.audit(str(transcript), self.f.integ, files, ["src/calc.py"]), command)
+
+    def test_an_advisor_reaching_blind_paths_through_git_c_is_rejected(self):
+        v = self.red_tests_unit()
+        params = json.loads(self.f.lng("advise", "--run", "r1", "--unit", "t").stdout)
+        for command in self.commands(v):
+            with self.subTest(command=command):
+                transcript = self.f.transcript(params["prompt"], [used(FABLE, "Bash", command=command)])
+                event = {"agent_type": "lng:advisor", "agent_id": "adv", "agent_transcript_path": str(transcript),
+                         "last_assistant_message": "advice"}
+                self.f.lng("advised", stdin=json.dumps(event))
+                entry = json.loads((self.f.home / "runs/r1/units/t.advice.json").read_text())[-1]
+                self.assertEqual((entry["status"], entry["reason"]), ("rejected", "read 1 blind paths"))
+
+
 class TestsUnitTest(GateCase):
     def blocked(self):
         t = unit("t", ["tests/test_calc_sign.py", ".lng/trace/t.json", "src/calc.py"], tests="required",
@@ -356,7 +557,7 @@ class TestsUnitTest(GateCase):
 
     def test_the_request_carries_only_the_contract_the_verdict_and_the_blind_masks(self):
         _, params = self.blocked()
-        req = json.loads((self.f.home / "runs/r1/units/t.advice-request.json").read_text())
+        req = json.loads(Path(params["prompt"].splitlines()[0].split(": ", 1)[1]).read_text())
         units = self.f.home / "runs/r1/units"
         self.assertEqual(set(req), {"run", "unit", "kind", "for", "contract", "verdict_file", "blind"})
         self.assertEqual((req["blind"], req["contract"], req["verdict_file"]),
@@ -385,7 +586,8 @@ class TestsUnitTest(GateCase):
     def test_reading_its_own_run_files_and_the_tests_is_given(self):
         wt, params = self.blocked()
         units = self.f.home / "runs/r1/units"
-        entry = self.advised(params, ("Read", {"file_path": str(units / "t.advice-request.json")}),
+        request = params["prompt"].splitlines()[0].split(": ", 1)[1]
+        entry = self.advised(params, ("Read", {"file_path": request}),
                              ("Read", {"file_path": str(units / "t.json")}),
                              ("Read", {"file_path": str(units / "t.verdict.json")}),
                              ("Read", {"file_path": str(wt / "tests/test_calc_sign.py")}))
@@ -395,8 +597,10 @@ class TestsUnitTest(GateCase):
         wt, params = self.blocked()
         entry = self.advised(params, ("Read", {"file_path": str(wt / "src/calc.py")}))
         self.assertEqual(entry["status"], "rejected")
-        self.assertIn("blind", entry["reason"])
+        self.assertEqual(entry["reason"], "read 1 blind paths")
         self.assertNotIn("text", entry)
+        self.assertNotIn("calc.py", json.dumps([x for x in self.f.lng("final", "--run", "r1").stdout.splitlines()
+                                                if x.startswith("advice:")]))
         self.assertNotIn("sign(0)", self.f.lng("collect", "--run", "r1", "--unit", "t").stdout)
 
 

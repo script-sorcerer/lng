@@ -205,7 +205,8 @@ class SeverityAndCatalogTest(PracticeGateCase):
         self.stop()
         r = self.f.lng("recheck", "--run", "r1", "--unit", "a")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("a: red: practice: project.no-print at src/new.py:1", r.stdout)
+        self.assertTrue(r.stdout.startswith("a: red"), r.stdout)
+        self.assertIn("practice: project.no-print at src/new.py:1", self.f.verdict("a")["reason"])
         self.assertEqual(self.f.verdict("a")["practice"]["base_cache"], "hit")
 
 

@@ -1,16 +1,19 @@
+import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 
-from .common import HOME, ID_RE, MAX_ATTEMPTS, die, load, now, overlap, run_dir, save, trace
+from .common import HOME, MAX_ATTEMPTS, die, load, now, overlap, run_dir, save, trace
 
 ADVISOR = "lng:advisor"
 MODEL = "fable"
 REQUEST_RE = re.compile(r"LNG-ADVISE:\s*(\S+)")
 TEXT_LIMIT = 6000
 ASK = "ASK THE PERSON"
+REQUEST_NAME = re.compile(r"^([a-z0-9][a-z0-9-]{0,47})\.advice-request-([0-9a-f]{16})\.json$")
 FALSY = {"", "0", "false", "no", "off"}
 
 
@@ -19,8 +22,24 @@ def enabled(adapter):
     return (adapter or {}).get("advisor", True) is not False
 
 
-def request_path(unit_dir, uid):
-    return Path(unit_dir) / f"{uid}.advice-request.json"
+def new_request_path(unit_dir, v):
+    """A request file of its own for every `lng advise` call: the verdict key's hash plus a random part."""
+    key = hashlib.sha1(json.dumps(verdict_key(v), sort_keys=True).encode()).hexdigest()[:8]
+    return Path(unit_dir) / f"{v['unit']}.advice-request-{key}{secrets.token_hex(4)}.json"
+
+
+def requests(unit_dir, uid):
+    return [r for p in sorted(Path(unit_dir).glob(f"{uid}.advice-request-*.json"))
+            if REQUEST_NAME.match(p.name) for r in [load(p)] if isinstance(r, dict)]
+
+
+def started_for(unit_dir, v):
+    """An advisor was started for exactly this verdict: a request names it."""
+    return any(answers(r, v) for r in requests(unit_dir, v.get("unit")))
+
+
+def owed_path(unit_dir, uid):
+    return Path(unit_dir) / f"{uid}.advice-owed.json"
 
 
 def entries_path(unit_dir, uid):
@@ -69,8 +88,22 @@ def holds_return(adapter, v):
 
 
 def withheld(adapter, unit_dir, v):
-    """A second red that has no entry yet: its return is not relayed and the next red does not spend an attempt."""
+    """A second red that has no entry yet: its return is not relayed."""
     return holds_return(adapter, v) and entry_for(unit_dir, v) is None
+
+
+def owed(adapter, unit_dir, uid):
+    """The latest red at attempt `MAX_ATTEMPTS - 1` has no entry. Only a new contract clears the debt."""
+    key = load(owed_path(unit_dir, uid))
+    return enabled(adapter) and isinstance(key, dict) and not any(answers(e, key) for e in entries(unit_dir, uid))
+
+
+def count_red(adapter, unit_dir, uid, v):
+    """Hold a red that would be the last attempt while advice is owed; a red at `MAX_ATTEMPTS - 1` becomes the debt."""
+    if v["attempt"] >= MAX_ATTEMPTS and owed(adapter, unit_dir, uid):
+        v["attempt"] = MAX_ATTEMPTS - 1
+    if enabled(adapter) and v["attempt"] == MAX_ATTEMPTS - 1:
+        save(owed_path(unit_dir, uid), {k: v.get(k) for k in ("attempt", "at", "head")})
 
 
 def advise_command(run, uid):
@@ -83,9 +116,30 @@ def advise_steps(run, uid):
             f"lng collect --run {run} --unit {uid} again")
 
 
-def withheld_line(run, uid, v):
+def next_step(run, uid, v, unit_dir):
+    """Start the advisor, or, when one was already started for this verdict, wait or record why none came."""
+    if not started_for(unit_dir, v):
+        return f"{advise_steps(run, uid)}."
+    return ("An advisor was already started for this verdict: wait for its task notification. If it has finished "
+            "and this line is still printed, the hook left no entry: "
+            f"{advise_command(run, uid)} --skip \"<what ~/.cache/lng/gate.log says>\"")
+
+
+def withheld_line(run, uid, v, unit_dir):
     return (f"{uid}: red on attempt {v.get('attempt')} of {MAX_ATTEMPTS}; the return waits for the advisor. "
-            f"{advise_steps(run, uid)}.")
+            f"{next_step(run, uid, v, unit_dir)}")
+
+
+def verdict_line(adapter, unit_dir, run, uid, v):
+    """`<unit>: <verdict>: <reason>`, except for a withheld red, whose reason waits for the advisor."""
+    if withheld(adapter, unit_dir, v):
+        return withheld_line(run, uid, v, unit_dir)
+    return f"{uid}: {v['verdict']}: {v.get('reason', '')}"
+
+
+def fenced(text):
+    """Advice inside a `---` block: a line of its own `---` would end the block early."""
+    return "\n".join("- - -" if line.strip() == "---" else line for line in text.splitlines())
 
 
 def no_advice_line(uid, entry):
@@ -102,7 +156,7 @@ def relay_red(run, uid, agent, returned, entry):
         return (f"{head}\n---\n{returned}\n---\n{uid}: the advisor says only the person can decide: {text}\n"
                 "Ask the person first and add their answer to the text you send.")
     if entry and entry.get("status") == "given":
-        return f"{head}\n---\n{returned}\nADVICE (the advisor's; the gate still decides)\n{text}\n---"
+        return f"{head}\n---\n{returned}\nADVICE (the advisor's; the gate still decides)\n{fenced(text)}\n---"
     tail = f"\n{no_advice_line(uid, entry)}" if entry else ""
     return f"{head}\n---\n{returned}\n---{tail}"
 
@@ -114,7 +168,7 @@ def blocked_line(run, uid, agent, v, adapter, unit_dir):
         return old
     entry = entry_for(unit_dir, v)
     if entry is None:
-        return f"{uid}: the worker stopped with a question: {question}. {advise_steps(run, uid)}."
+        return f"{uid}: the worker stopped with a question: {question}. {next_step(run, uid, v, unit_dir)}"
     text = entry.get("text") or ""
     if entry.get("status") != "given":
         return f"{old}\n{no_advice_line(uid, entry)}"
@@ -123,7 +177,7 @@ def blocked_line(run, uid, agent, v, adapter, unit_dir):
                 f"With their answer: SendMessage to the same worker ({agent}), then "
                 f"lng started --run {run} --unit {uid} --agent {agent}")
     return (f"{uid}: the worker asked: {question}. Send the advisor's answer between the lines to the same worker "
-            f"({agent}) with SendMessage, then lng started --run {run} --unit {uid} --agent {agent}\n---\n{text}\n---")
+            f"({agent}) with SendMessage, then lng started --run {run} --unit {uid} --agent {agent}\n---\n{fenced(text)}\n---")
 
 
 def logs(unit_dir, uid):
@@ -187,7 +241,7 @@ def cmd_advise(a):
     if contract is None:
         die(f"{a.unit}: no contract in the run")
     req = request(rd, plan, v, contract)
-    path = request_path(unit_dir, a.unit)
+    path = new_request_path(unit_dir, v)
     save(path, req)
     print(json.dumps(start_parameters(path, a.unit, req, contract), ensure_ascii=False, indent=2))
     return 0
@@ -213,16 +267,18 @@ def models(transcript):
 
 
 def request_of(ref):
-    """The request a valid `LNG-ADVISE` path names: `<home>/runs/<run>/units/<id>.advice-request.json`."""
+    """`(unit id or None, units dir, request, why)` for the path an `LNG-ADVISE` line names; only
+    `<home>/runs/<run>/units/<id>.advice-request-<token>.json` is a request."""
     path = Path(ref).resolve()
     runs = (HOME / "runs").resolve()
-    uid = path.name[:-len(".advice-request.json")] if path.name.endswith(".advice-request.json") else ""
-    if path.parent.name != "units" or path.parent.parent.parent != runs or not ID_RE.match(uid):
-        return None, None, f"not a request path under {runs}"
+    name = REQUEST_NAME.match(path.name)
+    uid = name.group(1) if name else None
+    if not name or path.parent.name != "units" or path.parent.parent.parent != runs:
+        return uid, None, None, f"not a request path under {runs}"
     req = load(path)
     if not isinstance(req, dict) or req.get("unit") != uid or req.get("run") != path.parent.parent.name:
-        return None, None, "the request is missing or names another unit or run"
-    return path.parent, req, None
+        return uid, None, None, "the request is missing or names another unit or run"
+    return uid, path.parent, req, None
 
 
 def blind_hits(unit_dir, req, transcript):
@@ -238,7 +294,7 @@ def blind_hits(unit_dir, req, transcript):
     root = verdict.get("worktree") or plan.get("integration_worktree")
     files = tree_files(root, contract["base"]) | (tree_files(root, verdict["head"]) if verdict.get("head") else set())
     hits = blind.audit(transcript, root, files, masks, own_prefix(run_dir(req["run"]) / "units", req["unit"]))
-    return ["the advisor's transcript cannot be read, so the blind audit could not run"] if hits is None else hits
+    return ["unreadable transcript"] if hits is None else hits
 
 
 def judge(unit_dir, req, transcript, said):
@@ -250,7 +306,7 @@ def judge(unit_dir, req, transcript, said):
         return "rejected", model, None, f"the advisor ran on {', '.join(other)}, not Fable"
     hits = blind_hits(unit_dir, req, transcript)
     if hits:
-        return "rejected", model, None, f"the advisor of a tests unit reached blind paths: {'; '.join(hits[:5])}"
+        return "rejected", model, None, f"read {len(hits)} blind paths"
     if not said:
         return "rejected", model, None, "the advisor's last message is empty"
     return "given", model, said[:TEXT_LIMIT], None
@@ -263,14 +319,23 @@ def cmd_advised(_):
     except ValueError:
         trace(decision="advice-skip", why="stdin is not JSON")
         return 0
+    known = {}
     try:
-        record(event if isinstance(event, dict) else {})
+        record(event if isinstance(event, dict) else {}, known)
     except Exception as e:  # noqa: BLE001 - the hook must let the advisor stop whatever went wrong
-        trace(decision="advice-error", why=f"{type(e).__name__}: {e}")
+        why = f"{type(e).__name__}: {e}"
+        try:
+            if known.get("current"):
+                append(known["unit_dir"], known["uid"], {
+                    "for": known["for"], "status": "rejected", "model": None, "reason": f"the hook failed: {why}",
+                    "at": now(), "agent_id": known.get("agent_id")})
+        finally:
+            trace(decision="advice-error", why=why, advice_for=known.get("uid"))
     return 0
 
 
-def record(event):
+def record(event, known):
+    """Write the entry for the advisor's stop; `known` tells the caller how far it got."""
     from .gate import last_said, transcript_unit
     seen = {"agent_type": event.get("agent_type"), "agent_id": event.get("agent_id"),
             "advisor_transcript": event.get("agent_transcript_path")}
@@ -279,16 +344,17 @@ def record(event):
         return
     transcript = event.get("agent_transcript_path")
     ref = transcript_unit(transcript, REQUEST_RE)
-    unit_dir, req, why = request_of(ref) if ref else (None, None, "no LNG-ADVISE line")
+    uid, unit_dir, req, why = request_of(ref) if ref else (None, None, None, "no LNG-ADVISE line")
+    known["uid"] = uid
     if req is None:
-        trace(decision="advice-skip", why=why, request=ref, **seen)
+        trace(decision="advice-skip", why=why, request=ref, advice_for=uid, **seen)
         return
-    uid = req["unit"]
     v = load(Path(unit_dir) / f"{uid}.verdict.json")
-    if not answers({"for": req.get("for")}, v):
+    if not answers(req, v):
         trace(decision="advice-stale", why="the unit's verdict changed after the request", advice_for=uid,
               request=ref, **seen)
         return
+    known.update(current=True, unit_dir=unit_dir, agent_id=event.get("agent_id"), **{"for": req["for"]})
     said = str(event.get("last_assistant_message") or last_said(transcript) or "").strip()
     status, model, text, reason = judge(unit_dir, req, transcript, said)
     entry = {"for": req["for"], "status": status, "model": model, "at": now(), "agent_id": event.get("agent_id")}
