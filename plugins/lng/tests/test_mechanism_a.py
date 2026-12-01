@@ -568,6 +568,19 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_a_path_that_climbs_after_an_expansion_has_no_literal_part(self):
+        w = str(self.root)
+        wide = blind.Scope(self.root, ["src/impl/core.py", "src/x.py"], ["src/**"])
+        for scope in (self.scope, wide):
+            for cmd in ("W=tests; rg BLIND $W/../src", "rg BLIND $W/../src", "cd $W/.. && rg BLIND src",
+                        "rg BLIND tests/$W/../..", "git grep BLIND -- $W/../src", "git log -p -- $W/../src",
+                        "cp -r $W/../src /tmp/o"):
+                with self.subTest(cmd=cmd, blind=scope.blind):
+                    self.assertTrue(blind.bash_hit(scope, cmd, w))
+            for cmd in ("cd $W/tests && rg foo .", "rg foo tests/$f", "rg foo $W/tests"):
+                with self.subTest(cmd=cmd, blind=scope.blind):
+                    self.assertIsNone(blind.bash_hit(scope, cmd, w))
+
     def test_shell_keywords_before_a_command(self):
         for cmd in ("for x in 1; do git log -p; done", "if true; then git log -p; fi", "while read f; do rg BLIND; done",
                     "! git log -p", "{ git log -p; }", "if ! git log -p; then :; fi", "until git log -p; do :; done",

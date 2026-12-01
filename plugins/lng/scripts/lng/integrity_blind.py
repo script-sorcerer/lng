@@ -712,19 +712,32 @@ def searched(words, dirs=()):
     return [(p, pattern) for p in [p for p, _ in paths] or ["."]]
 
 
+def climbs_out(word):
+    """Whether a literal `..` component follows a component of `word` that expands (`$W/../src`,
+    `tests/$W/../..`), so that no literal part of the word names a known place."""
+    parts = word.split("/")
+    first = next((k for k, p in enumerate(parts) if EXPANSION.search(p)), None)
+    return first is not None and ".." in parts[first + 1:]
+
+
 def literal_head(word):
     """The literal directory before the first component of a word that expands (`tests` for `tests/$f`, `/abs` for
-    `/abs/$x`), or an empty string when the first component expands."""
+    `/abs/$x`), or an empty string when the first component expands or a later `..` climbs out of the expansion
+    (`tests/$W/../..`)."""
     parts = word.split("/")
     first = next((k for k, p in enumerate(parts) if EXPANSION.search(p)), 0)
+    if climbs_out(word):
+        return ""
     return "/".join(parts[:first]) or ("/" if first else "")
 
 
 def literal_tail(word):
     """The literal path after the last component of a word that holds `$`, a backtick or parentheses (`$W/src` is
-    `src`, `$(pwd)` is empty)."""
+    `src`, `$(pwd)` and `$W/../src` are empty: a `..` after the expansion leaves no known place)."""
     parts = word.split("/")
     last = max((k for k, p in enumerate(parts) if UNRESOLVED.search(p)), default=-1)
+    if climbs_out(word):
+        return ""
     return "/".join(p for p in parts[last + 1:] if p)
 
 
@@ -893,8 +906,8 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
     for a word of a heredoc body not fed to a shell, which is text; every other word is read as a path or glob. A
     searched path that expands is read as its literal head directory from `here` (`tests/$f` searches `tests`),
     else as its literal tail (`$W/src`) or, without one, the default path (`$(echo src)`), read from `here` and from
-    the scope's root; a copier's path that expands with neither head nor tail is skipped. Each path is brace-expanded
-    first."""
+    the scope's root; a copier's path that expands with neither head nor tail is skipped unless a `..` climbs out
+    of the expansion. Each path is brace-expanded first."""
     words = words[:1] + [w for w in words[1:] if absolute(w, here) not in allowed]
     git = words[0].startswith("git-")
     areas = searched(words, dirs or [here])
@@ -911,7 +924,7 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
             tail = expands and not head and literal_tail(where)
             if head:
                 where, bases = head, [here]
-            elif expands and (tail or not copier):
+            elif expands and (tail or not copier or climbs_out(where)):
                 where = tail or ("**" if git and words[0] != "git-grep" else ".")
                 bases = list(dict.fromkeys([here, scope.root]))
             elif expands:
