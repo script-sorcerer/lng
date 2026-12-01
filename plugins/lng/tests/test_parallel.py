@@ -33,7 +33,8 @@ class RunCase(unittest.TestCase):
         self.t.cleanup()
 
     def run_checks(self, checks, parallel=4, cache=None):
-        ctx = {"root": str(self.root), "adapter": {"parallel": parallel} if parallel else {}}
+        known = {c["name"]: c for c in checks if not c["name"].startswith("unit-")}
+        ctx = {"root": str(self.root), "adapter": {"checks": known, **({"parallel": parallel} if parallel else {})}}
         started = time.monotonic()
         results, failure = runners.run_checks(ctx, checks, self.log, cache=cache)
         return results, failure, time.monotonic() - started
@@ -99,7 +100,37 @@ class TogetherTest(RunCase):
         self.assertFalse(mark.exists())
 
 
+class StopTest(RunCase):
+    def test_a_sibling_whose_child_left_its_process_group_does_not_hold_the_red(self):
+        leaves = ("python3 -c \"import os, time\nif os.fork():\n    os._exit(0)\n"
+                  "os.setsid()\ntime.sleep(3)\"")
+        results, failure, took = self.run_checks([check("leaves", leaves), check("red", "sleep 0.5; exit 1")])
+        self.assertEqual(failure["name"], "red")
+        self.assertEqual(self.names(results), ["red"])
+        self.assertLess(took, 2.5, "the child holds the output pipe for 3 s; the red does not wait for it")
+
+    def test_a_check_that_cannot_be_started_is_a_failed_check_and_stops_the_rest(self):
+        results, failure, took = self.run_checks([{"name": "broken"}, check("slow", "sleep 30")])
+        self.assertLess(took, 10)
+        self.assertEqual((failure["name"], results[-1]["rc"], results[-1]["status"]), ("broken", "error", "fail"))
+        self.assertIn("KeyError", failure["evidence"])
+
+    def test_a_timeout_inside_the_group_is_a_failed_check(self):
+        results, failure, took = self.run_checks([check("long", "sleep 30", timeout=1), check("b", "true")])
+        self.assertEqual((failure["name"], results[-1]["rc"]), ("long", "timeout"))
+        self.assertLess(took, 10)
+
+
 class OthersTest(RunCase):
+    def test_a_check_a_unit_brings_from_the_plan_runs_after_the_adapter_checks(self):
+        done = f'"{self.root}/a.done" -a -f "{self.root}/b.done"'
+        checks = [check("a", f'sleep 0.3; touch "{self.root}/a.done"'),
+                  check("b", f'sleep 0.3; touch "{self.root}/b.done"'),
+                  check("unit-1", f"test -f {done}")]
+        results, failure, _ = self.run_checks(checks)
+        self.assertIsNone(failure, results)
+        self.assertEqual(self.names(results), ["a", "b", "unit-1"])
+
     def test_a_check_with_a_service_or_the_heavy_lock_is_not_light(self):
         self.assertTrue(runners.light({"cmd": "true"}))
         for extra in ({"heavy": True}, {"services": ["db"]}, {"runner": "remote:ssh:box"}, {"runner": "manual"}):

@@ -37,11 +37,25 @@ def heavy_lock():
     return open(common.HOME / "heavy.lock", "w")
 
 
+STOP_POLL = 0.2
+
+
 def kill(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # gone, or (macOS) a group left with only an unreaped leader
         pass
+
+
+def abandon(proc):
+    """Stop waiting for a command whose output pipe a child outside its process group may still hold."""
+    kill(proc)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    if proc.stdout:
+        proc.stdout.close()
 
 
 class Group:
@@ -74,13 +88,22 @@ def shell(cmd, cwd, env=None, timeout=600, group=None):
                             stdin=subprocess.DEVNULL, start_new_session=True)
     if group is not None:
         group.add(proc)
+    deadline = time.monotonic() + timeout
     try:
-        text, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, text
-    except subprocess.TimeoutExpired:
-        kill(proc)
-        text, _ = proc.communicate()
-        return "timeout", text
+        while True:
+            left = deadline - time.monotonic()
+            try:
+                # inside a group the wait is cut into short ones, so a stop is seen even while the pipe stays open
+                text, _ = proc.communicate(timeout=left if group is None else max(0, min(left, STOP_POLL)))
+                return proc.returncode, text
+            except subprocess.TimeoutExpired:
+                if group is not None and group.stopped:
+                    abandon(proc)
+                    return "stopped", ""
+                if time.monotonic() >= deadline:
+                    kill(proc)
+                    text, _ = proc.communicate()
+                    return "timeout", text
     finally:
         if group is not None:
             group.drop(proc)
@@ -158,7 +181,11 @@ def run_together(ctx, checks, limit, log, cache):
     def work(check):
         if group.stopped:
             return
-        row, text = attempt(ctx, check, None, cache, group)
+        try:
+            row, text = attempt(ctx, check, None, cache, group)
+        except Exception as e:  # noqa: BLE001 - a check that cannot be run is a failed check, and the others stop
+            row, text = {"name": check["name"], "cmd": check.get("cmd") or check.get("ask"), "runner": "local",
+                         "rc": "error", "status": "fail", "secs": 0}, f"{type(e).__name__}: {e}"
         with lock:
             if failure:
                 return
@@ -176,11 +203,12 @@ def run_together(ctx, checks, limit, log, cache):
 
 def run_checks(ctx, checks, log_path, services=None, cache=None):
     """Run the selected checks until the first failure. Returns the result rows in the order of `checks` with
-    the failed one last, and the failure. With `parallel` in the adapter the light checks run first, together;
-    the others follow one at a time."""
+    the failed one last, and the failure. With `parallel` in the adapter its light checks run first, together;
+    the others, and the checks a unit brings from the plan, follow one at a time."""
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     limit = limit_of(ctx)
-    together = [c for c in checks if light(c)] if limit > 1 else []
+    known = (ctx.get("adapter") or {}).get("checks") or {}  # a unit's own checks from the plan were never proven
+    together = [c for c in checks if light(c) and c["name"] in known] if limit > 1 else []
     if len(together) < 2:
         together = []
     done, failure = {}, None

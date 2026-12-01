@@ -649,8 +649,10 @@ def cmd_final(a):
             report["evidence"] = measure_red["reason"]
     save(rd / "final.json", report)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
-    if failure and results[-1]["rc"] == "bootstrap":
-        print(f"final: the worktree could not be prepared, so no check ran:\n{failure['evidence']}\n"
+    if failure and results[-1]["rc"] in ("bootstrap", "service"):
+        what = ("the worktree could not be prepared, so no check ran" if results[-1]["rc"] == "bootstrap"
+                else f"a service of {results[-1]['name']} did not start, so the check did not run")
+        print(f"final: {what}:\n{failure['evidence']}\n"
               f"That is the environment, not a unit: repair it and run lng final --run {a.run} again.")
     elif failure:
         failed = results[-1]

@@ -62,6 +62,9 @@ class SelectTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in adapters.select_checks(a, ["docs/x.md"])], [])
         self.assertEqual([c["name"] for c in adapters.select_checks(a, ["docs/x.md"], final=True)], ["full"])
         self.assertEqual(adapters.unguarded(a), ["checks.full: final and always, and no gate check is in always"])
+        self.assertEqual(adapters.unguarded(a, ["src/a.py"]), [], "the gate check smoke watches every file there is")
+        self.assertEqual(adapters.unguarded(a, ["src/a.py", "docs/x.md"]), [
+            "checks.full: final and always, and 1 files have no gate check (for example docs/x.md)"])
 
     def test_with_the_files_a_narrower_gate_mask_does_not_hide_the_rest(self):
         a = self.adapter()

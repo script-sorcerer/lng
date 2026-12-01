@@ -11,6 +11,7 @@ from fixture import CLI, PLUGIN, sh
 
 sys.path.insert(0, str(PLUGIN / "scripts"))
 
+from lng import adapter as adapters  # noqa: E402
 from lng import setup as lng_setup  # noqa: E402
 
 OK = "import sys\nsys.exit(0)\n"
@@ -618,7 +619,8 @@ class CalibrateTest(unittest.TestCase):
     @unittest.skipUnless((os.cpu_count() or 1) > 1, "one processor: calibration leaves parallel off")
     def test_a_check_that_fails_twice_is_flaky_and_the_rest_stay_parallel(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
-        first_only = "test ! -f .seen || exit 1; touch .seen"
+        seen = Path(self.t.name) / "seen"
+        first_only = f'test ! -f "{seen}" || exit 1; touch "{seen}"'
         adapter = {"version": 1, "checks": {"a": {"cmd": "true", "when": ["**"]},
                                             "b": {"cmd": "true", "when": ["**"]},
                                             "f": {"cmd": first_only, "when": ["**"]}}}
@@ -628,11 +630,31 @@ class CalibrateTest(unittest.TestCase):
         self.assertEqual(final["excluded"]["f"]["kind"], "flaky")
         self.assertEqual(final["parallel"], 2)
 
-    def test_one_light_check_gets_no_parallel(self):
+    def test_one_light_check_gets_no_parallel_even_when_the_proposal_carried_it(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
-        r, out = self.calibrate(root, {"version": 1, "checks": {"a": {"cmd": "true", "when": ["**"]}}})
+        r, out = self.calibrate(root, {"version": 1, "parallel": 4, "checks": {"a": {"cmd": "true", "when": ["**"]}}})
         self.assertNotIn("parallel", out.read_text())
         self.assertNotIn("parallel", r.stdout)
+
+    def test_a_check_that_needs_what_another_leaves_behind_keeps_parallel_off(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        adapter = {"version": 1, "checks": {"gen": {"cmd": "sleep 0.3; mkdir -p gen; touch gen/x", "when": ["**"]},
+                                            "use": {"cmd": "test -f gen/x", "when": ["**"]}}}
+        r, out = self.calibrate(root, adapter, "--heavy-secs", "100")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        final = json.loads(out.read_text())
+        self.assertEqual(sorted(final["checks"]), ["gen", "use"])
+        self.assertNotIn("parallel", final, "the checks run together in a worktree none of them has touched")
+        self.assertIn("parallel: off (use passed alone and not while the others ran)", r.stdout)
+        self.assertEqual(sh(root, "git", "worktree", "list").count("\n"), 0)
+
+    def test_a_kept_light_check_was_not_proven_beside_the_others(self):
+        root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
+        adapter = {"version": 1, "checks": {n: {"cmd": "true", "when": ["**"]} for n in ("a", "b", "k")}}
+        r, out = self.calibrate(root, adapter, "--keep", "k")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("parallel", json.loads(out.read_text()))
+        self.assertIn("parallel: off (k did not run here beside the others)", r.stdout)
 
     def test_stdout_gets_the_adapter_without_out(self):
         root = make_repo(Path(self.t.name), {"a.txt": "a\n"})
@@ -667,11 +689,35 @@ class PlaceTest(unittest.TestCase):
         placed = self.place(checks, {"quick": 1, "mid": 20, "slow": 40})
         self.assertEqual(placed, {"quick": [], "mid": [], "slow": ["final"]}, "mid stays: docs/ has no faster check")
 
-    def test_an_always_check_is_guarded_only_by_a_faster_always_check(self):
+    def test_an_always_check_needs_a_faster_check_on_every_file(self):
         checks = {"guard": {}, "sweep": {}, "unit": {"when": ["src/**"]}}
         self.assertEqual(self.place(checks, {"guard": 1, "sweep": 60, "unit": 2}, always=["guard", "sweep"])["sweep"],
                          ["final"])
-        self.assertEqual(self.place(checks, {"sweep": 60, "unit": 2}, always=["sweep"])["sweep"], [])
+        self.assertEqual(self.place(checks, {"sweep": 60, "unit": 2}, always=["sweep"])["sweep"], [],
+                         "docs/c.md would lose its only check")
+
+    def test_what_place_makes_final_draws_no_warning_from_adapter_check(self):
+        final = {"version": 1, "always": ["sweep"],
+                 "checks": {"sweep": {"cmd": "true"}, "unit": {"cmd": "true", "when": ["**"]}}}
+        lng_setup.place(final, {"sweep": 60, "unit": 2}, self.FILES, 10, None)
+        self.assertTrue(final["checks"]["sweep"]["final"])
+        self.assertEqual(adapters.unguarded(final, self.FILES), [])
+        final["checks"]["unit"]["when"] = ["src/**"]
+        self.assertEqual(adapters.unguarded(final, self.FILES), [
+            "checks.sweep: final and always, and 1 files have no gate check (for example docs/c.md)"])
+
+    def test_a_check_covered_from_the_gate_does_not_become_final(self):
+        checks = {"lint": {"cmd": "true", "when": ["src/**"]}, "unit": {"cmd": "true", "when": ["src/**"]},
+                  "all": {"cmd": "true", "when": ["**"], "covers": ["unit"]}}
+        timed = {"lint": 5, "unit": 400, "all": 900}
+        self.assertEqual(self.place(checks, timed, final_secs=300), {"lint": [], "unit": [], "all": []},
+                         "all stays at the gate for docs/, so the unit suite it covers cannot leave")
+        final = {"version": 1, "checks": json.loads(json.dumps(checks)), "always": []}
+        lng_setup.place(final, timed, self.FILES, 300, None)
+        self.assertEqual(adapters.validate(final), [])
+        checks["lint"]["when"] = ["**"]
+        self.assertEqual(self.place(checks, timed, final_secs=300), {"lint": [], "unit": ["final"], "all": ["final"]},
+                         "one final check may cover another")
 
     def test_a_check_that_watches_no_file_stays(self):
         checks = {"quick": {"when": ["**"]}, "gone": {"when": ["legacy/**"]}}

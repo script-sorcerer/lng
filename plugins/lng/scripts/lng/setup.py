@@ -411,16 +411,22 @@ def bootstrap_worktree(entries, wt):
 
 def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
     base = Path(tempfile.mkdtemp(prefix="lng-calibrate-"))
-    wt = base / "wt"
-    r = git(root, "worktree", "add", "--detach", str(wt), "HEAD")
-    if r.returncode:
-        shutil.rmtree(base, ignore_errors=True)
-        die(f"cannot make a throwaway worktree at HEAD: {r.stderr.strip()}")
-    results, first, together, hint = {}, {}, None, runner_hint(root)
-    try:
+    made = []
+
+    def fresh(name):
+        wt = base / name
+        r = git(root, "worktree", "add", "--detach", str(wt), "HEAD")
+        if r.returncode:
+            die(f"cannot make a throwaway worktree at HEAD: {r.stderr.strip()}")
+        made.append(wt)
         failed = bootstrap_worktree(bootstrap, wt)
         if failed:
             print(failed)
+        return wt
+
+    results, first, together, hint = {}, {}, None, runner_hint(root)
+    try:
+        wt = fresh("wt")
         for name, check in checks.items():
             if name in skip:
                 results[name] = {"kind": "skipped", "reason": "skipped by request"}
@@ -435,7 +441,7 @@ def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
             if name in results:
                 print(f"calibrated {name}: {results[name]['kind']}", file=sys.stderr, flush=True)
         names = [n for n, (rc, _, secs) in first.items() if rc == 0 and secs <= heavy_secs and runners.light(checks[n])]
-        second, together = ({}, None) if len(names) < 2 else together_runs(checks, names, wt)
+        second, together = ({}, None) if len(names) < 2 else together_runs(checks, names, fresh("together"), wt)
         for name, run in first.items():
             results[name] = judge(name, checks[name], [run, second.get(name) or measure(checks[name], wt)],
                                   heavy_secs, hint)
@@ -443,20 +449,23 @@ def calibrate_checks(root, checks, skip, heavy_secs, bootstrap=(), keep=()):
                 results[name].update(seconds=run[2], heavy=False)  # the time alone: beside others it is inflated
             print(f"calibrated {name}: {results[name]['kind']}", file=sys.stderr, flush=True)
     finally:
-        git(root, "worktree", "remove", "--force", str(wt))
+        for wt in made:
+            git(root, "worktree", "remove", "--force", str(wt))
         shutil.rmtree(base, ignore_errors=True)
     return {n: results[n] for n in checks if n in results}, together
 
 
-def together_runs(checks, names, wt):
-    """The second run of the light checks, all at once in one worktree, as the gate would run them: the proof
-    that `parallel` is safe here. A check that fails there runs alone once more: a pass means the checks disturb
-    each other, a second failure is flaky and says nothing about the others."""
+def together_runs(checks, names, clean, used):
+    """The second run of the light checks, all at once, as the gate would run them: the proof that `parallel`
+    is safe here. It runs in a worktree no check has touched: in the used one a check would find what another
+    left there and pass for that alone. A check that fails runs alone once more in the used worktree, where it
+    passed before: a pass means the checks disturb or need each other, a second failure is flaky and says
+    nothing about the others."""
     with ThreadPoolExecutor(max_workers=len(names)) as pool:
-        runs = dict(zip(names, pool.map(lambda n: measure(checks[n], wt), names)))
+        runs = dict(zip(names, pool.map(lambda n: measure(checks[n], clean), names)))
     failed = [n for n in names if runs[n][0] != 0]
     for name in failed:
-        runs[name] = measure(checks[name], wt)
+        runs[name] = measure(checks[name], used)
     return runs, {"names": names, "disturbed": [n for n in failed if runs[n][0] == 0]}
 
 
@@ -471,14 +480,20 @@ def finalize(adapter, results, files=(), final_secs=None, hook_secs=None, togeth
             excluded[name] = dict(res, cmd=final["checks"].pop(name).get("cmd", ""))
     final["always"] = [n for n in final.get("always", []) if n in final["checks"]]
     place(final, {n: r["seconds"] for n, r in results.items() if r["kind"] == "ok"}, list(files), final_secs, hook_secs)
+    final.pop("parallel", None)  # set only by the proof below, whatever the proposal carried
     if together:
         proven = [n for n in together["names"] if n in final["checks"] and runners.light(final["checks"][n])]
-        final.pop("parallel", None)
-        if not together["disturbed"] and min(len(proven), os.cpu_count() or 1) > 1:
+        if not together["disturbed"] and not unproven(final, together) and min(len(proven), os.cpu_count() or 1) > 1:
             final["parallel"] = min(len(proven), os.cpu_count() or 1)
     if excluded:
         final["excluded"] = excluded
     return final
+
+
+def unproven(final, together):
+    """Light checks that stay in the adapter without having run beside the others (kept by request): the gate
+    would run them together, so `parallel` waits for them."""
+    return [n for n, c in final["checks"].items() if runners.light(c) and n not in together["names"]]
 
 
 def place(final, timed, files, final_secs, hook_secs):
@@ -490,6 +505,7 @@ def place(final, timed, files, final_secs, hook_secs):
         return files if name in always else [f for f in files if matches(f, checks[name].get("when", []))]
 
     if final_secs is not None:
+        added = set()
         for name in sorted(timed, key=timed.get):
             mine = watched(name)
             if timed[name] <= final_secs or checks[name].get("final") or not mine:
@@ -498,6 +514,14 @@ def place(final, timed, files, final_secs, hook_secs):
             masks = [m for n in faster for m in checks[n].get("when", [])]
             if any(n in always for n in faster) or all(matches(f, masks) for f in mine):
                 checks[name]["final"] = True
+                added.add(name)
+        while True:  # a check that stays outside lng final cannot cover a final one: that one would never run
+            back = {c for n, check in checks.items() if not check.get("final")
+                    for c in check.get("covers", []) if c in added and checks[c].get("final")}
+            if not back:
+                break
+            for name in back:
+                del checks[name]["final"]
     if hook_secs is not None:
         gate = [n for n in timed if not checks[n].get("final") and not checks[n].get("defer")]
         while gate and sum(timed[n] for n in gate) > hook_secs:
@@ -527,6 +551,8 @@ def report(results, final, together=None):
         lines.append(f"parallel: {final['parallel']} (the light checks passed while running together)")
     elif together and together["disturbed"]:
         lines.append(f"parallel: off ({', '.join(together['disturbed'])} passed alone and not while the others ran)")
+    elif together and unproven(final, together):
+        lines.append(f"parallel: off ({', '.join(unproven(final, together))} did not run here beside the others)")
     lines.append(f"final adapter: {len(final['checks'])} checks, {len(final.get('excluded', {}))} excluded")
     return lines
 

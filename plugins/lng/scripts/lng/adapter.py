@@ -312,7 +312,12 @@ def unguarded(adapter, files=None):
         if not check.get("final"):
             continue
         if name in adapter.get("always", []):
-            lines.append(f"checks.{name}: final and always, and no gate check is in always")
+            bare = None if files is None else [f for f in files if not matches(f, gate_masks)]
+            if bare is None:
+                lines.append(f"checks.{name}: final and always, and no gate check is in always")
+            elif bare:
+                lines.append(f"checks.{name}: final and always, and {len(bare)} files have no gate check "
+                             f"(for example {bare[0]})")
         for mask in check.get("when", []):
             if files is None:
                 if not any(overlap(mask, g) for g in gate_masks):

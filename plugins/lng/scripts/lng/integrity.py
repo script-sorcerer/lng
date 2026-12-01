@@ -407,6 +407,8 @@ def budget_back(ctx, lim, owed):
         what = "; ".join(budget_what(ctx, owed[t]) for t in units)
         return what, "\n".join(rows)
 
+    # `frozen` runs before this and ends in waiting-tests unless every tests unit is handed off at a head the
+    # implementation's base contains, so a tests unit that is owed here is always one that can take a return
     first = sorted(t for t in owed if split.returnable(ctx, t) and (waiting(t) or not bud.returned(unit_dir, t)))
     if not first:
         what, _ = text(sorted(owed))

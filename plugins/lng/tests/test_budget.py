@@ -302,6 +302,17 @@ class SplitTest(SplitCase):
         self.assertEqual(v["verdict"], "hold", v)
         self.assertEqual(self.f.verdict("t")["verdict"], "green", "the tests unit is not made red a second time")
 
+    def test_a_tests_unit_handed_off_again_is_merged_in_before_its_tests_are_timed(self):
+        dt, wt_t = self.authored(sgn(SLOW))
+        di, wt_i = self.implementation()
+        self.assertEqual(self.finish(di, wt_i)["verdict"], "waiting-tests")
+        self.retry("t")
+        sh(wt_t, "git", "merge", "-q", sh(self.f.integ, "git", "rev-parse", "HEAD"))
+        self.hand_off(dt, wt_t, sgn(SLOW + "        self.assertEqual(sign(3), 1)\n"))
+        v = self.finish(di, wt_i)
+        self.assertEqual(v["verdict"], "waiting-tests", "not hold: the old tests were timed, not the reworked ones")
+        self.assertIn("wait until it is handed off again", v["reason"])
+
     def test_a_rewritten_tests_unit_gets_its_return_back(self):
         dt, wt_t = self.authored(sgn(SLOW))
         di, wt_i = self.implementation()
