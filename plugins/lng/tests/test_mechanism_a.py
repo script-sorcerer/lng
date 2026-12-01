@@ -665,6 +665,33 @@ class BlindPathTest(unittest.TestCase):
                 with self.subTest(cmd=cmd, blind=scope.blind):
                     self.assertTrue(blind.bash_hit(scope, cmd, str(self.root)))
 
+    def test_variables_the_command_assigns_are_resolved(self):
+        w = str(self.root)
+        for cmd in ("W=src/impl; rg BLIND $W", "W=$PWD/src; grep -rn BLIND \"$W\"", "D=src; rg BLIND $D/impl",
+                    "W=tests; W=src; rg BLIND $W", "export W=src/impl; cat $W/core.py", "W=tests; cd $W/..; rg BLIND src",
+                    "D=src; rg BLIND $D/..", "D=src\nrg BLIND ${D}", "A=src B=$A/impl; rg BLIND $B",
+                    "W=src; true && W=tests; rg BLIND $W", "W=src; if true; then W=tests; fi; rg BLIND $W",
+                    "W=src; (W=tests); rg BLIND $W", "W=tests; for W in src; do rg BLIND $W; done",
+                    "W=tests; W=$(pwd); rg BLIND $W", "W=tests; export W=src; bash -c 'rg BLIND $W'",
+                    "W=tests; bash -c 'rg BLIND $W'", "W=src bash -c 'rg BLIND $W'", "W=src; W=tests echo $(rg BLIND $W)",
+                    "W=tests; rg BLIND ${W:-tests}", "W=tests; rg BLIND '$W'", "W=tests; unset W; rg BLIND $W",
+                    "W=tests; eval W=src; rg BLIND $W", "W=tests; read W; rg BLIND $W", "W=src; f() { W=tests; }; rg BLIND $W",
+                    "W=src; function f { W=tests; }; rg BLIND $W", "W=src; echo x | W=tests; rg BLIND $W",
+                    "local W=tests; rg foo $W"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in (f"W={w}/tests; grep -rn \"calibrate_checks\\|parallel\" $W | head -30; grep -n \"def test\" $W/test_parallel.py",
+                    f"W={w}/tests; grep -rn \"finalize(\" $W | grep -v \"def \"", "W=tests; rg foo $W",
+                    "T=tests; cd $T && rg foo .", "W=tests; grep -rn foo \"${W}\"", "OUT=$(mktemp); rg foo tests > $OUT",
+                    "D=tests; rg -n foo \"$D\"", "W=src; W=tests; rg foo $W", "W=tests\nrg foo $W", "W=~/x; rg foo $W",
+                    "declare -r W=tests; rg foo $W", "W=tests; echo $(rg foo $W)",
+                    "export W=tests; bash -c 'rg foo $W'", "W=tests bash -c 'rg foo $W'", "W=tests; X=$W; rg foo $X",
+                    "W=tests; bash -c \"rg foo $W\"", "W=tests; cat <<EOF | bash\nrg foo $W\nEOF", "W=src; W=tests echo $(rg foo tests)",
+                    "W=tests; (rg foo $W)", "W=tests; ( W=tests; rg foo $W )",
+                    "W=src; { W=tests; }; rg foo $W"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
     def test_a_heredoc_commit_message_is_prose(self):
         message = "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\""
         for text in ("test: cover the parser in src/impl", "test: cover src/impl/", "test: cover src/impl/*.py",

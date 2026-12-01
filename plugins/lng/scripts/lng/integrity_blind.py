@@ -68,6 +68,14 @@ GIT_FLAGS = {"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--l
              "--bare", "--exec-path"}
 UNRESOLVED = re.compile(r"[$`()]")
 EXPANSION = re.compile(r"\$[\w{(]|`")
+QUOTED_DOLLAR = "\x00"
+ASSIGNMENT = re.compile(r"^([A-Za-z_]\w*)(\+?)=(.*)$", re.S)
+VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+DECLARERS = {"export", "local", "readonly", "declare", "typeset"}
+UNSETTERS = {"unset", "read", "for", "select", "printf", "let", "getopts", "mapfile", "readarray"}
+OPENERS = {"if", "while", "until", "for", "select", "case"}
+CLOSERS = {"fi", "done", "esac", "}"}
+UNCERTAIN = {"&&", "||", "|", "&", "|&"}
 REV_PATH = re.compile(r"^[^-:/][^:]*:(.+)$")
 GIT_GLOB = re.compile(r"[*?[\\]")
 
@@ -106,9 +114,9 @@ def roots(root):
 def resolve(path):
     m = WILD.search(path)
     if not m:
-        return str(Path(path).resolve())
+        return os.path.realpath(path)
     head, tail = os.path.split(path[:m.start()])
-    return os.path.join(str(Path(head or "/").resolve()), tail + path[m.start():])
+    return os.path.join(os.path.realpath(head or "/"), tail + path[m.start():])
 
 
 def absolute(path, cwd):
@@ -272,6 +280,12 @@ def commands(text, home, cwd):
     """The commands of a shell text as lists of words; a token that holds a parenthesis (a subshell, `<(`, `>(`, or
     a `$(` that `shell_scan` did not quote as one word) ends a command, and what follows a closing one starts the
     next."""
+    return (words for words, _ in segments(text, home, cwd))
+
+
+def segments(text, home, cwd):
+    """The commands of a shell text as `commands` reads them, each with the operator and parenthesis tokens that
+    come before it."""
     text = re.sub(r"\$\{?PWD\}?", cwd, re.sub(r"\$\{?HOME\}?", home, without_descriptors(text)))
     lex = shlex.shlex(text, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
@@ -280,12 +294,14 @@ def commands(text, home, cwd):
         words = list(lex)
     except ValueError:
         words = text.split()
-    current = []
+    current, before = [], []
     for w in words + [";"]:
         rest = w.strip("()") if set(w) <= set("();<>|&") and set(w) & set("()") and not w.endswith("(") else None
         if w in OPS or rest is not None or set(w) <= set("();<>|&") and w.endswith("("):
             if current:
-                yield current
+                yield current, before
+                before = []
+            before.append(w)
             current = [rest] if rest and rest not in OPS else []
         else:
             current.append(w)
@@ -354,7 +370,8 @@ def shell_scan(text):
     substitution spelled `$( … )` and each one outside quotes quoted as one word, each newline outside quotes and
     heredoc bodies ending a command as `;` does and each backslash before a newline dropped with it, and the command
     text of each live substitution: one outside single quotes and outside a heredoc with a quoted delimiter.
-    `$(( … ))` is arithmetic and no substitution. A `#` that starts a word outside quotes and heredoc bodies (at the
+    `$(( … ))` is arithmetic and no substitution. A `$` the shell does not expand (in single quotes, after a
+    backslash, in a heredoc with a quoted delimiter) is spelled `QUOTED_DOLLAR` until `substituted` reads it. A `#` that starts a word outside quotes and heredoc bodies (at the
     start, or after whitespace or one of `;&|()`) starts a comment, dropped up to its newline; any other `#` is an
     ordinary character."""
     out, live, bodies, pending, quote, i, boundary = [], [], {}, [], None, 0, True
@@ -363,7 +380,7 @@ def shell_scan(text):
         starts, boundary = boundary, False
         if quote == "'":
             quote = None if c == "'" else quote
-            out.append(c)
+            out.append(QUOTED_DOLLAR if c == "$" else c)
             i += 1
         elif quote is None and c == "#" and starts:
             end = text.find("\n", i)
@@ -372,7 +389,7 @@ def shell_scan(text):
             boundary = starts
             i += 2
         elif c == "\\" and i + 1 < len(text):
-            out.append(text[i:i + 2])
+            out.append("\\" + QUOTED_DOLLAR if text[i + 1] == "$" else text[i:i + 2])
             i += 2
         elif c in "'\"" and quote in (None, c):
             quote = None if quote == c else c
@@ -408,6 +425,7 @@ def shell_scan(text):
             for slot, delimiter, quoted, strip_tabs in pending:
                 bodies[slot], i = heredoc_body(text, i, delimiter, strip_tabs)
                 live += [] if quoted else substitutions(bodies[slot])
+                bodies[slot] = bodies[slot].replace("$", QUOTED_DOLLAR) if quoted else bodies[slot]
             pending = []
         else:
             boundary = quote is None and c in " \t;&|()"
@@ -760,19 +778,146 @@ def commit_messages(words):
     return [f for f in found if f is not None]
 
 
-def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
+def substituted(word, env):
+    """The word with each `$NAME` and `${NAME}` the shell expands replaced by its value in `env`, outside `$( … )`
+    and backticks; other variables, `${NAME:-x}` and the like stay, and a `QUOTED_DOLLAR` becomes `$` again."""
+    if "$" not in word:
+        return word.replace(QUOTED_DOLLAR, "$")
+    out, i = [], 0
+    while i < len(word):
+        if word.startswith("$(", i):
+            end = closing(word, i + 2)
+        elif word[i] == "`":
+            end = word.find("`", i + 1)
+            end = len(word) if end < 0 else end + 1
+        else:
+            m = VARIABLE.match(word, i) if word[i] == "$" else None
+            name = m and (m.group(1) or m.group(2))
+            if name in env:
+                out.append(env[name][0])
+                i = m.end()
+            else:
+                out.append(word[i])
+                i += 1
+            continue
+        out.append(word[i:end])
+        i = end
+    return "".join(out).replace(QUOTED_DOLLAR, "$")
+
+
+def literal_value(value, env, home):
+    """The value an assignment gives when it is literal once the known variables are resolved (`~` at its start is
+    `home`), else None: one that still expands, holds a wildcard, a quote, a backslash or whitespace, or is empty."""
+    if QUOTED_DOLLAR in value:
+        return None
+    value = substituted(value, env)
+    if value == "~" or value.startswith("~/"):
+        value = home + value[1:]
+    if not value or EXPANSION.search(value) or WILD.search(value) or re.search(r"[\s'\"\\~]", value):
+        return None
+    return value
+
+
+def assign(env, word, home, certain, exported=False):
+    """Records one `NAME=value` word in `env` (name to `(value, exported)`): a literal value from a certain
+    assignment is known, anything else makes the name unknown."""
+    m = ASSIGNMENT.match(word)
+    value = literal_value(m.group(3), env, home) if certain and not m.group(2) else None
+    if value is None:
+        env.pop(m.group(1), None)
+    else:
+        env[m.group(1)] = (value, exported or env.get(m.group(1), ("", False))[1])
+
+
+def variables(raw, env, blocks, certain, home, function=False):
+    """The words of one command with the known variables resolved, and the leading assignments it passes to the
+    programs it starts. `env` (name to `(value, exported)`) and `blocks` (the open `if`, loop, `case` and `{`
+    blocks, `function` for a function body) change as the command assigns, unsets or opens and closes blocks; an
+    assignment inside a block other than `{` or one that `certain` does not hold (after `&&`, `||` or `&`, or in a
+    pipeline) makes the name unknown. `function` says the command follows `NAME()`, so a `{` it opens is a function
+    body."""
+    k = 0
+    while k < len(raw) and (raw[k] in KEYWORDS or raw[k] in OPENERS or raw[k] == "function"):
+        if raw[k] == "function":
+            blocks.append("function")
+            k += 2
+            if raw[k:k + 1] == ["{"]:
+                k += 1
+            continue
+        if raw[k] in OPENERS:
+            blocks.append(raw[k])
+        elif raw[k] == "{":
+            blocks.append("function" if function and k == 0 else "{")
+        if raw[k] in ("for", "select"):
+            break
+        k += 1
+    if raw and raw[0] in CLOSERS and blocks:
+        blocks.pop()
+    certain = certain and all(b == "{" for b in blocks)
+    body = raw[k:]
+    if body and all(ASSIGNMENT.match(w) for w in body):
+        words = raw[:k]
+        for w in body:
+            words.append(substituted(w, env))
+            assign(env, w, home, certain)
+        return words, {n: v for n, v in env.items() if v[1]}
+    words = [substituted(w, env) for w in raw]
+    name = body[0] if body else ""
+    if name in DECLARERS:
+        flags = "".join(w[1:] for w in body[1:] if w[:1] in "-+")
+        for w in body[1:]:
+            if ASSIGNMENT.match(w):
+                assign(env, w, home, certain and name != "local", name == "export" or "x" in flags)
+            elif re.match(r"^[A-Za-z_]\w*$", w):
+                if name == "export" and w in env:
+                    env[w] = (env[w][0], True)
+                elif name != "export":
+                    env.pop(w, None)
+    elif name in UNSETTERS:
+        for w in body[1:]:
+            m = re.match(r"^[A-Za-z_]\w*", w)
+            if m:
+                env.pop(m.group(), None)
+    elif name in ("eval", "source", "."):
+        env.clear()
+    lead = next((j for j, w in enumerate(body) if not ASSIGNMENT.match(w)), len(body))
+    passed = {n: v for n, v in env.items() if v[1]}
+    for w in body[:lead]:
+        m = ASSIGNMENT.match(w)
+        value = None if m.group(2) else literal_value(m.group(3), env, home)
+        if value is None:
+            passed.pop(m.group(1), None)
+        else:
+            passed[m.group(1)] = (value, True)
+    return words, passed
+
+
+def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False, env=None):
     """The first blind path a shell command reaches from `cwd` (one directory or a list of those it may be); the
     text of a live substitution in a word and the string of a shell's `-c` (or, without one, its heredoc or
     here-string) are read as commands of their own, at most `NESTING` levels deep, and a heredoc body is the target
     of its operator, except in the substitution that gives a `git commit` its message (`message`), where it is
     prose. `cd` (or `pushd`) to a target that expands leads to each directory `changed_directories` names; `cd -`,
-    `popd` and `pushd` without a directory lead to every directory the command line has been in so far."""
+    `popd` and `pushd` without a directory lead to every directory the command line has been in so far. A variable
+    the command line assigns a literal value (`variables`) is resolved in the words of the commands after it; `env`
+    holds those the caller passes in (name to `(value, exported)`): a substitution sees every one, a shell it starts
+    only the exported ones and its leading assignments."""
     home = os.path.expanduser("~")
     cwds = [cwd] if isinstance(cwd, str) else list(cwd)
     history = list(cwds)
+    env, groups, blocks = dict(env or {}), [], []
     command = re.sub(r"\$\{?PWD\}?", cwds[0], re.sub(r"\$\{?HOME\}?", home, command))
     command, live = shell_scan(COMMIT_MESSAGE.sub(r"\1''", command))
-    for raw in commands(command, home, cwds[0]):
+    parts = list(segments(command, home, cwds[0]))
+    for k, (raw, before) in enumerate(parts):
+        for c in "".join(before):
+            if c == "(":
+                groups.append((dict(env), list(blocks)))
+            elif c == ")" and groups:
+                env, blocks = groups.pop()
+        after = parts[k + 1][1] if k + 1 < len(parts) else []
+        certain = not (UNCERTAIN & set(before) or {"|", "&", "|&"} & set(after))
+        raw, passed = variables(raw, env, blocks, certain, home, "()" in before)
         for w in raw:
             if all(absolute(w, c) in allowed for c in cwds):
                 continue
@@ -786,8 +931,8 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
         dirs = list(dict.fromkeys(d for r in runs for d in r[1]))
         prose = {t for m in commit_messages(words) for t in substitutions(m)}
         subs = [(t, t in prose) for w in raw for t in substitutions(w) if t in live]
-        found = nested_hit(scope, [t for t, said in subs if not said], cwds, allowed, depth) or nested_hit(
-            scope, [t for t, said in subs if said], cwds, allowed, depth, True)
+        found = nested_hit(scope, [t for t, said in subs if not said], cwds, allowed, depth, env=env) or nested_hit(
+            scope, [t for t, said in subs if said], cwds, allowed, depth, True, env)
         if found:
             return found
         targets = [(p, op == "<<") for op, t in redirections if not (message and op == "<<") for p in t.split() or [t]
@@ -809,7 +954,7 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
         text = shell_text(words)
         scripts = [text] if text is not None else [t for op, t in redirections if op in ("<<", "<<<")] if (
             os.path.basename(words[0]) in SHELLS) else []
-        found = nested_hit(scope, scripts, heres, allowed, depth)
+        found = nested_hit(scope, scripts, heres, allowed, depth, env=passed)
         if found:
             return found
         if "icase" in modes and scope.hidden and words[0].startswith("git-") and searched(words) is not None:
@@ -821,12 +966,13 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
     return None
 
 
-def nested_hit(scope, texts, cwd, allowed, depth, message=False):
+def nested_hit(scope, texts, cwd, allowed, depth, message=False, env=None):
     """The first blind path the command texts nested in a command reach; nesting deeper than `NESTING` cannot be
     followed, so it is a hit whenever the unit has blind files."""
     if texts and depth >= NESTING:
         return scope.hidden[0] if scope.hidden else None
-    return next((f for text in texts for f in [bash_hit(scope, text, cwd, allowed, depth + 1, message)] if f), None)
+    return next((f for text in texts for f in [bash_hit(scope, text, cwd, allowed, depth + 1, message, env)] if f),
+                None)
 
 
 def git_pattern_hit(scope, path, base, modes):
@@ -874,11 +1020,12 @@ def read_hit(scope, word, here, text=False):
     for part in dict.fromkeys([word] + PARTS.split(word)):
         if not part or part.startswith("-") or part in (".", "/"):
             continue
-        placeless = text and WILD.search(part) and not names_a_place(part)
-        masks = [resolve(absolute(x, here)) for x in braces(part)
-                 if not (text and WILD.search(x) and not names_a_place(x))]
-        found = (not placeless and scope.read(part, here)) or (WILD.search(part) and masks and scope.area(
-            masks, absolute(part, here)))
+        wild = WILD.search(part)
+        found = not (text and wild and not names_a_place(part)) and scope.read(part, here)
+        if not found and wild:
+            masks = [resolve(absolute(x, here)) for x in braces(part)
+                     if not (text and WILD.search(x) and not names_a_place(x))]
+            found = masks and scope.area(masks, absolute(part, here))
         if found:
             return found
     return None
