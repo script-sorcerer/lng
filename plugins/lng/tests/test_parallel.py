@@ -188,7 +188,7 @@ class GateTest(Case):
         self.f.gate(wt, d["prompt"])
         return self.f.verdict("a")
 
-    def test_the_gate_and_the_final_run_light_checks_together(self):
+    def test_the_gate_and_the_merge_run_light_checks_together(self):
         v = self.stopped("good\n")
         self.assertEqual(v["verdict"], "green", v)
         self.assertEqual([c["name"] for c in v["checks"]], ["one", "two", "src"])
@@ -196,10 +196,6 @@ class GateTest(Case):
             mark.unlink()
         m = self.f.lng("merge", "--run", "r1", "--unit", "a")
         self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
-        self.assertIn("not repeated", m.stdout)
-        self.assertEqual(sorted(p.name for p in self.f.home.glob("*.up")), [])
-        final = self.f.lng("final", "--run", "r1")
-        self.assertEqual(final.returncode, 0, final.stdout + final.stderr)
         self.assertEqual(sorted(p.name for p in self.f.home.glob("*.up")), ["one.up", "two.up"])
 
     def test_a_red_check_among_them_is_the_verdict(self):
