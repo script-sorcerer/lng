@@ -1,4 +1,6 @@
 import json
+import random
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -412,6 +414,90 @@ class BlindPathTest(unittest.TestCase):
                     "git grep foo tests -- tests", "git grep foo HEAD~1 -- tests", "git grep -- foo tests",
                     "xargs -n 1 git show --stat HEAD", "xargs -I {} git log --oneline {}",
                     "git archive --format=tar HEAD:tests", "rg foo tests >/dev/null 2>&1"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_no_command_text_makes_the_audit_raise(self):
+        fixed = ["(cd tests && python3 -m pytest -q) > out.txt", "> out.txt", "exec >&2", "time > x", "xargs < list.txt",
+                 "cat > tests/test_y.py <<'EOF'\nclass T:\n    def test(self):\n        self.assertTrue(len(x) > 1)\nEOF",
+                 "env", "env -S", "timeout", "bash -c", "echo \"$(\"", "echo `", "2>", "|| >&2", "$( $( $(", "cat <(", ")>("]
+        parts = ["git", "log", "-p", "grep", "rg", "env", "-S", "-u", "-C", "sudo", "nice", "-n", "xargs", "timeout", "stdbuf",
+                 "-o0", "bash", "-c", "-lc", "cd", "tests", "src", "HEAD~1", "HEAD:", "--", "'", '"', "`", "$(", ")", "(",
+                 "<(", ">", ">>", "2>", "2>&1", "&>", "<", "<<", "<<<", "|", "&&", ";", "&", "X=1", "*.py", ":/", ":(top)",
+                 "-e", "-E", "--glob-pathspecs", "\n", "EOF", "{}", "\\", "[", "]", "[!", "[z-a]", "'*.py'", "<<'EOF'",
+                 "<<-EOF", "$((", "))"]
+        rng = random.Random(28)
+        generated = [" ".join(rng.choice(parts) for _ in range(rng.randint(1, 12))) for _ in range(400)]
+        for cmd in fixed + generated:
+            with self.subTest(cmd=cmd):
+                blind.bash_hit(self.scope, cmd, str(self.root))
+
+    def test_redirections_before_the_program_and_descriptor_digits(self):
+        for cmd in ("cd tests && rg BLIND -A 1 >&2 ../src", "cd tests && rg BLIND -C 1 > out ../src",
+                    "cd tests && grep -rn BLIND -m 1 >&2 ../src", "2>/dev/null git log -p", "</dev/null git log -p",
+                    "git 2>/dev/null log -p", "env 2>/dev/null git log -p", "nice 2>/dev/null git log -p",
+                    "git log 2>/dev/null -p", "cat < src/impl/core.py", "< src/impl/core.py", "rg BLIND 2>/dev/null"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("rg -m 2 > out BLINDWORD tests", "2>/dev/null git log --oneline", "git 2>/dev/null diff -- tests",
+                    "rg foo tests 2>&1 | head", "git grep BLIND 2>/dev/null HEAD~1 -- tests", "> out.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_leading_assignments_timeout_stdbuf_and_grep_flags(self):
+        for cmd in ("env -S 'FOO=1 git log -p'", "X=1 Y=2 git log -p", "sudo -u root FOO=1 git log -p",
+                    "timeout 5 git log -p", "timeout -s KILL -k 1 5 git log -p", "timeout --foreground 5 git log -p",
+                    "stdbuf -o0 git log -p", "stdbuf -o 0 -e L git log -p", "stdbuf --output=0 git log -p"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("rg foo=bar tests", "timeout 60 python3 -m unittest", "timeout 5 git diff HEAD~1 -- tests",
+                    "grep -rn -E 'foo|bar' tests", "git grep -E foo tests", "grep -rn -T foo tests", "grep -r -M foo tests",
+                    "egrep -r -E foo tests"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_git_pathspec_wildcards_cross_slashes(self):
+        for cmd in ("git grep BLIND '*.py'", "git grep BLIND HEAD~1 '*.py'", "cd tests && git grep BLIND HEAD~1 -- '../*.py'",
+                    "git diff HEAD~1 -- '*.py'", "git log -p -- '*.py'", "git diff HEAD~1 -- '*/core.py'",
+                    "git diff HEAD~1 -- 'src?impl?core.py'", "git diff HEAD~1 -- 'src/impl/[^x]ore.py'", "git grep BLIND -- 'sr*'"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("git diff HEAD~1 -- 'tests/*.py'", "git grep foo -- 'tests/*.py'", "git grep foo HEAD~1 'tests/*.py'",
+                    "git --glob-pathspecs diff HEAD~1 -- '*/core.py'", "GIT_GLOB_PATHSPECS=1 git diff HEAD~1 -- '*/core.py'",
+                    "git diff HEAD~1 -- ':(glob)*/core.py'", "git --literal-pathspecs diff HEAD~1 -- '*.py'",
+                    "GIT_LITERAL_PATHSPECS=1 git diff HEAD~1 -- '*.py'", "git diff HEAD~1 -- ':(literal)*.py'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_command_text_inside_words_and_shells(self):
+        deep = "git log --oneline"
+        for _ in range(blind.NESTING + 1):
+            deep = "sh -c " + shlex.quote(deep)
+        for cmd in ('echo "$(git log -p)"', 'X="$(git show HEAD~1)"', 'echo "`git log -p`"', "cat <(git log -p)",
+                    'bash -c "git log -p"', "sh -c 'git log -p'", 'zsh -lc "git log -p"', "dash -c 'git log -p'",
+                    "bash -o pipefail -c 'git log -p'", 'echo "$(echo "$(git log -p)")"', "diff <(git log -p) tests/a.py",
+                    "echo `git log -p`", "cat > tests/x.txt <<EOF\n$(git log -p)\nEOF", "cat <<EOF\n`git log -p`\nEOF",
+                    "bash --rcfile x -c 'git log -p'", "time X=1 git log -p", "time -p X=1 git log -p", deep,
+                    "bash <<'EOF'\ngit log -p\nEOF", "sh <<< 'git log -p'", "bash -s <<\"EOF\"\n$(git log -p)\nEOF"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ('N="$(git log --oneline | wc -l)"', 'bash -c "cd tests && python3 -m unittest"',
+                    'echo "$(git diff --stat HEAD~1)"', "git commit -m \"$(cat <<'EOF'\nfeat: tests for the parser\nEOF\n)\"",
+                    "diff <(git show HEAD~1:tests/a.py) tests/a.py", "echo '$(git log -p)'", "echo $((1 + 2))",
+                    "git commit -m \"$(cat <<'EOF'\nfix: run `find` and `tree` only over tests (tree)\nEOF\n)\"",
+                    "git commit -F - <<'EOF'\nfix: run `find` only\nEOF",
+                    "cat > tests/test_y.py <<'EOF'\ndef test():\n    \"\"\"Calls `find`, $(tree) and `rg`.\"\"\"\nEOF",
+                    "cat > tests/test_y.py <<-\"EOF\"\n\tx = '$(git log -p)'\n\tEOF"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_git_archive_paths_after_the_tree(self):
+        for cmd in ("git archive HEAD", "git archive HEAD src/impl", "git archive --format tar HEAD",
+                    "git archive -o x.tar HEAD -- src"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("git archive --format=tar HEAD tests", "git archive HEAD tests", "git archive -o x.tar HEAD tests",
+                    "git archive --format tar HEAD tests", "git archive HEAD -- tests"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 

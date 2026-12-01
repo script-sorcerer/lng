@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import os
 import re
@@ -19,6 +20,7 @@ SEARCHERS = {"rg", "ag", "ack", "grep", "egrep", "fgrep", "find", "fd", "tree"}
 VALUED = {"-g", "--glob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", "-m", "--max-count", "-e", "--regexp",
           "-f", "--file", "--max-depth", "-d", "-M", "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
           "-mindepth", "-newer", "-size", "-mtime", "-E", "--exclude", "--exclude-dir", "--include"}
+VALUED_ONLY_FOR = {"-E": {"rg", "fd"}, "-M": {"rg"}, "-T": {"rg"}, "--type-not": {"rg"}}
 FILTERS = {"-g", "--glob", "-name", "-iname", "--include"}
 COPIERS = {"cp", "rsync", "tar", "zip", "ditto", "scp", "cpio"}
 GIT_CONTENT = {"log", "whatchanged", "show", "diff", "archive", "stash-show"}
@@ -29,7 +31,7 @@ TOP_PATHSPEC = re.compile(r"^:(?:/|\(([^)]*)\))(.*)$")
 NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--shortstat", "--numstat", "--summary",
             "--oneline", "--format", "--pretty"}
 COMMIT_MESSAGE = re.compile(r"""(\bgit\s+commit\b[^|;&]*?\s-[a-zA-Z]*m\s*)("[^"$`\\]*"|'[^']*')""")
-WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec"}
+WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec", "timeout", "stdbuf"}
 WRAPPER_VALUED = {"env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "-a", "--argv0"},
                   "nice": {"-n", "--adjustment"},
                   "time": {"-o", "--output", "-f", "--format"},
@@ -38,7 +40,20 @@ WRAPPER_VALUED = {"env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-strin
                            "--command-timeout", "-a", "--auth-type", "-c", "--login-class", "-R", "--chroot"},
                   "exec": {"-a"},
                   "xargs": {"-C", "-E", "-I", "-J", "-L", "-n", "--max-args", "-P", "--max-procs", "-R", "-S", "-s",
-                            "--max-chars", "-a", "--arg-file", "-d", "--delimiter", "--process-slot-var"}}
+                            "--max-chars", "-a", "--arg-file", "-d", "--delimiter", "--process-slot-var"},
+                  "timeout": {"-s", "--signal", "-k", "--kill-after"},
+                  "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}}
+WRAPPER_ASSIGNMENTS = {"env", "sudo", "time"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+SHELL_VALUED = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|([^\s;&|<>()'\"]+))")
+NESTING = 4
+ARCHIVE_VALUED = {"-o", "--output", "--format", "--prefix", "--remote", "--exec", "--add-file", "--add-virtual-file",
+                  "--mtime"}
+PATHSPEC_FLAGS = {"--icase-pathspecs": "icase", "--glob-pathspecs": "glob", "--literal-pathspecs": "literal",
+                  "--noglob-pathspecs": "literal"}
+PATHSPEC_ENV = {"GIT_ICASE_PATHSPECS": "icase", "GIT_GLOB_PATHSPECS": "glob", "GIT_LITERAL_PATHSPECS": "literal",
+                "GIT_NOGLOB_PATHSPECS": "literal"}
 WRAPPER_DIRS = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}
 SPLIT_STRING = ("-S", "--split-string")
 REDIRECTIONS = {">", ">>", ">|", "&>", "&>>", ">&", "<", "<<", "<<<", "<>", "<&"}
@@ -159,8 +174,40 @@ def tool_area(scope, name, args, cwd):
     return scope.area(masks, where)
 
 
+def without_descriptors(text):
+    """The text without each descriptor number that touches a redirection operator outside quotes (`2>`, `2>&1`,
+    `0<&-`); digits that a space parts from the operator are a word of their own and stay."""
+    out, quote, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            out.append(c)
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"' and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 1
+        elif c in "'\"":
+            quote = c
+            out.append(c)
+        elif c == "\\" and i + 1 < len(text):
+            out.append(c + text[i + 1])
+            i += 1
+        else:
+            starts = c.isdigit() and (not out or out[-1][-1] in " \t\n;&|()<>")
+            m = re.match(r"\d+(?=[<>])", text[i:]) if starts else None
+            if m:
+                i += len(m.group())
+                continue
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def commands(text, home, cwd):
-    text = re.sub(r"\$\{?PWD\}?", cwd, re.sub(r"\$\{?HOME\}?", home, text))
+    """The commands of a shell text as lists of words; a token that holds a parenthesis (a subshell, `$(`, `<(`,
+    `>(`) ends a command, and what follows a closing one starts the next."""
+    text = re.sub(r"\$\{?PWD\}?", cwd, re.sub(r"\$\{?HOME\}?", home, without_descriptors(text)))
     lex = shlex.shlex(text, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
@@ -169,12 +216,140 @@ def commands(text, home, cwd):
         words = text.split()
     current = []
     for w in words + [";"]:
-        if w in OPS:
+        rest = w.strip("()") if set(w) <= set("();<>|&") and set(w) & set("()") and not w.endswith("(") else None
+        if w in OPS or rest is not None or set(w) <= set("();<>|&") and w.endswith("("):
             if current:
                 yield current
-            current = []
+            current = [rest] if rest and rest not in OPS else []
         else:
             current.append(w)
+
+
+def split_redirections(words):
+    """The words of a command without its redirections, and each redirection as `(operator, target)`."""
+    kept, targets, operator = [], [], None
+    for w in words:
+        if operator:
+            targets.append((operator, w))
+            operator = None
+        elif w in REDIRECTIONS:
+            operator = w
+        else:
+            kept.append(w)
+    return kept, targets
+
+
+def substitutions(word):
+    """The command text of each `$( … )` and backtick substitution in a word."""
+    found, i = [], 0
+    while i < len(word):
+        if word.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < len(word) and depth:
+                depth += {"(": 1, ")": -1}.get(word[j], 0)
+                j += 1
+            found.append(word[i + 2:j - 1] if depth == 0 else word[i + 2:])
+            i = j
+        elif word[i] == "`":
+            j = word.find("`", i + 1)
+            j = len(word) if j < 0 else j
+            found.append(word[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return found
+
+
+def closing(text, i):
+    """The index after the parenthesis that closes an open one, reading from `i`."""
+    depth = 1
+    while i < len(text) and depth:
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        i += 1
+    return i
+
+
+def heredoc_body(text, i, delimiter, strip_tabs):
+    """The body of a heredoc whose lines start at `i`, and the index after its closing line."""
+    lines = []
+    while i < len(text):
+        end = text.find("\n", i)
+        end = len(text) if end < 0 else end
+        line = text[i:end]
+        i = end + 1
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            break
+        lines.append(line)
+    return "\n".join(lines), i
+
+
+def shell_scan(text):
+    """The text with each heredoc body moved, as one quoted word, to the place of its delimiter and each live
+    backtick substitution spelled `$( … )`, and the command text of each live substitution: one outside single
+    quotes and outside a heredoc with a quoted delimiter. `$(( … ))` is arithmetic and no substitution."""
+    out, live, bodies, pending, quote, i = [], [], {}, [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+            out.append(c)
+            i += 1
+        elif c == "\\" and i + 1 < len(text):
+            out.append(text[i:i + 2])
+            i += 2
+        elif c in "'\"" and quote in (None, c):
+            quote = None if quote == c else c
+            out.append(c)
+            i += 1
+        elif text.startswith("$(", i):
+            end = closing(text, i + 2)
+            if not text.startswith("$((", i):
+                live.append(text[i + 2:end - 1] if text[end - 1:end] == ")" else text[i + 2:end])
+            out.append(text[i:end])
+            i = end
+        elif c == "`":
+            end = text.find("`", i + 1)
+            end = len(text) if end < 0 else end
+            live.append(text[i + 1:end])
+            out.append(f"$({text[i + 1:end]})")
+            i = end + 1
+        elif quote is None and text.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+        elif quote is None and HEREDOC.match(text, i):
+            m = HEREDOC.match(text, i)
+            delimiter = next(g for g in m.groups()[1:] if g is not None)
+            pending.append((len(bodies) + len(pending), delimiter.replace("\\", ""),
+                            m.group(4) is None or "\\" in delimiter, m.group(1) == "-"))
+            out.append(pending[-1][0])
+            i = m.end()
+        elif c == "\n" and quote is None and pending:
+            out.append(c)
+            i += 1
+            for slot, delimiter, quoted, strip_tabs in pending:
+                bodies[slot], i = heredoc_body(text, i, delimiter, strip_tabs)
+                live += [] if quoted else substitutions(bodies[slot])
+            pending = []
+        else:
+            out.append(c)
+            i += 1
+    text = "".join(f" << {shlex.quote(bodies.get(p, ''))} " if isinstance(p, int) else p for p in out)
+    return text, live
+
+
+def shell_text(words):
+    """The command string a shell runs with `-c` (also in a cluster such as `-lc`), else None."""
+    if os.path.basename(words[0]) not in SHELLS:
+        return None
+    i, string = 1, False
+    while i < len(words) and words[i].startswith(("-", "+")) and words[i] not in ("-", "+"):
+        w = words[i]
+        if w == "--":
+            i += 1
+            break
+        string |= not w.startswith("--") and "c" in w[1:]
+        i += 2 if w in SHELL_VALUED else 1
+    return words[i] if string and i < len(words) else None
 
 
 def physical(value, here):
@@ -182,9 +357,9 @@ def physical(value, here):
 
 
 def git_globals(words, cwd, root):
-    """`git` without its global options, and the directories its paths may be read against: the one `-C` leads
-    to; each `--work-tree`, read from there; the scope's root for `--git-dir` or an unresolved `-C` (`$W`,
-    `$(pwd)`), which also keeps the command's own cwd."""
+    """`git` without its global options, the directories its paths may be read against (the one `-C` leads to;
+    each `--work-tree`, read from there; the scope's root for `--git-dir` or an unresolved `-C` (`$W`, `$(pwd)`),
+    which also keeps the command's own cwd), and the pathspec modes its options set."""
     i, here, trees, extra = 1, cwd, [], []
     while i < len(words):
         w = words[i]
@@ -206,7 +381,8 @@ def git_globals(words, cwd, root):
         elif name == "--git-dir":
             extra.append(root)
     dirs = [here] + [physical(t, here) for t in trees] + extra
-    return ["git"] + words[i:], list(dict.fromkeys(dirs)), "--icase-pathspecs" in words[1:i]
+    modes = frozenset(PATHSPEC_FLAGS[w] for w in words[1:i] if w in PATHSPEC_FLAGS)
+    return ["git"] + words[i:], list(dict.fromkeys(dirs)), modes
 
 
 def split_words(text):
@@ -237,7 +413,8 @@ def wrapper_option(words, i, valued):
 
 def unwrap(words, cwd):
     """The command a wrapper runs, without the wrapper's options, assignments and option values, and the cwd it
-    runs in (`env -C`, `sudo -D`); the value of `env -S` is split and takes the option's place."""
+    runs in (`env -C`, `sudo -D`); the value of `env -S` is split and takes the option's place, and the duration
+    of `timeout` is dropped."""
     name = os.path.basename(words[0])
     valued, dirs = WRAPPER_VALUED.get(name, set()), WRAPPER_DIRS.get(name, ())
     i = 1
@@ -246,7 +423,7 @@ def unwrap(words, cwd):
         if w == "--":
             i += 1
             break
-        if name == "env" and re.match(r"^\w+=", w):
+        if name in WRAPPER_ASSIGNMENTS and re.match(r"^\w+=", w):
             i += 1
             continue
         if not w.startswith("-"):
@@ -258,57 +435,45 @@ def unwrap(words, cwd):
         if option in dirs and value is not None:
             cwd = physical(value, cwd)
         i += used
+    if name == "timeout" and i < len(words):
+        i += 1
     return words[i:], cwd
 
 
 def git_assignments(words):
-    """Whether the words assign `GIT_DIR` or `GIT_WORK_TREE`, and whether they turn `GIT_ICASE_PATHSPECS` on."""
+    """Whether the words assign `GIT_DIR` or `GIT_WORK_TREE`, and the pathspec modes (`icase`, `glob`, `literal`)
+    their `GIT_*_PATHSPECS` assignments turn on."""
     git_env = any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words)
-    icase = any(w.startswith("GIT_ICASE_PATHSPECS=") and w.split("=", 1)[1].strip().lower() not in FALSE
-                for w in words)
-    return git_env, icase
+    modes = frozenset(mode for w in words if "=" in w for name, mode in PATHSPEC_ENV.items()
+                      if w.split("=", 1)[0] == name and w.split("=", 1)[1].strip().lower() not in FALSE)
+    return git_env, modes
 
 
 def program(words, cwd, root=None):
-    """The command's words with env assignments, wrappers and git's global options dropped, the directories its
-    relative paths are read against, and whether git folds the case of pathspecs."""
-    git_env, icase_env = git_assignments(words)
-    words = [w for w in words if not re.match(r"^\w+=", w)]
+    """The command's words with its leading assignments, wrappers and git's global options dropped, the
+    directories its relative paths are read against, and the pathspec modes git applies to every pathspec."""
+    git_env, modes = git_assignments(words)
+    lead = next((k for k, w in enumerate(words) if not re.match(r"^\w+=", w)), len(words))
+    words = words[lead:]
     while words and os.path.basename(words[0]) in WRAPPERS:
-        more_git, more_icase = git_assignments(words[1:])
-        git_env, icase_env = git_env or more_git, icase_env or more_icase
+        more_git, more_modes = git_assignments(words[1:])
+        git_env, modes = git_env or more_git, modes | more_modes
         words, cwd = unwrap(words, cwd)
-    dirs, icase = [cwd], False
+    dirs = [cwd]
     if words and os.path.basename(words[0]) == "git":
-        words, dirs, icase = git_globals(words, cwd, root or cwd)
-        icase |= icase_env
+        words, dirs, flags = git_globals(words, cwd, root or cwd)
+        modes |= flags
         if git_env and root:
             dirs = list(dict.fromkeys(dirs + [root]))
     if len(words) > 2 and words[0] == "git" and words[1:3] == ["stash", "show"]:
-        return ["git-stash-show"] + words[3:], dirs, icase
+        return ["git-stash-show"] + words[3:], dirs, modes
     if len(words) > 1 and words[0] == "git" and (words[1] == "grep" or words[1] in GIT_CONTENT):
-        return [f"git-{words[1]}"] + words[2:], dirs, icase
-    return words, dirs, icase
-
-
-def without_redirections(words):
-    """The words of a command without its redirections: each operator, a digits-only word right before it (the
-    descriptor) and the word after it (the target)."""
-    kept, target = [], False
-    for w in words:
-        if target:
-            target = False
-        elif w in REDIRECTIONS:
-            kept, target = (kept[:-1] if len(kept) > 1 and kept[-1].isdigit() else kept), True
-        else:
-            kept.append(w)
-    return kept
+        return [f"git-{words[1]}"] + words[2:], dirs, modes
+    return words, dirs, modes
 
 
 def git_positionals(words):
-    """The positional words of a git subcommand that reads revisions, before `--`; option values and
-    redirections are not."""
-    words = without_redirections(words)
+    """The positional words of a git subcommand that reads revisions, before `--`; option values are not."""
     if words[0].startswith("git-") and words[0][4:] in GIT_REV_READERS:
         args = words[1:]
     elif words[0] == "git" and len(words) > 1 and words[1] in GIT_REV_READERS:
@@ -356,6 +521,13 @@ def excluded(word):
         n.split(":", 1)[0].strip() for n in m.group(1).split(",")])
 
 
+def magic_names(word):
+    """The magic names of a pathspec with magic (`top`, `glob`, `literal`, ...)."""
+    m = TOP_PATHSPEC.match(word)
+    return frozenset() if not m or m.group(1) is None else frozenset(
+        n.split(":", 1)[0].strip() for n in m.group(1).split(","))
+
+
 def magic(word):
     """`(path, top, icase)` of a pathspec with magic (`:/src`, `:(top,glob)src`, `:(attr:x)src`), else None."""
     m = TOP_PATHSPEC.match(word)
@@ -363,6 +535,25 @@ def magic(word):
         return None
     names = [] if m.group(1) is None else [n.split(":", 1)[0].strip() for n in m.group(1).split(",")]
     return m.group(2) or ".", m.group(1) is None or "top" in names, "icase" in names
+
+
+def archived(args):
+    """The areas `git archive` writes: the paths after its tree-ish, else the tree-ish's whole tree; a tree-ish
+    `<rev>:<path>` with a path is read as such and adds no area."""
+    words, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a == "--":
+            continue
+        elif a.startswith("-"):
+            skip = a in ARCHIVE_VALUED
+        else:
+            words.append(a)
+    paths = [(x, None) for x in words[1:] if not excluded(x)]
+    if paths:
+        return paths
+    return None if words and ":" in words[0] and not words[0].endswith(":") else ("**", None)
 
 
 def grep_revision(word, dirs):
@@ -390,6 +581,8 @@ def searched(words, dirs=()):
             f in ("-p", "--patch", "--patch-with-stat") for f in flags)
         if not patch or quiet and name != "git-archive":
             return None
+        if name == "git-archive":
+            return archived(args)
         if "--" in args:
             return [(x, None) for x in args[args.index("--") + 1:] if not excluded(x)] or ("**", None)
         revs = [x for x in args if not x.startswith("-")]
@@ -403,17 +596,18 @@ def searched(words, dirs=()):
         return [(x, None) for x in args if not x.startswith("-")]
     if name not in SEARCHERS and name != "git-grep" or not recursive:
         return None
+    valued = {f for f in VALUED if name in VALUED_ONLY_FOR.get(f, {name})}
     paths, pattern, skip, expression, literal = [], None, False, False, False
     for i, a in enumerate(args):
         if skip:
             skip = False
             continue
-        if a in VALUED or any(a.startswith(f + "=") for f in VALUED if f.startswith("--")):
+        if a in valued or any(a.startswith(f + "=") for f in valued if f.startswith("--")):
             if a in FILTERS:
                 pattern = args[i + 1] if i + 1 < len(args) else None
             elif a.startswith("--include="):
                 pattern = a.split("=", 1)[1]
-            skip = a in VALUED
+            skip = a in valued
             expression |= name == "find"
         elif a == "--" and name == "git-grep":
             literal = True
@@ -430,73 +624,118 @@ def searched(words, dirs=()):
     return [(p, pattern) for p in [p for p, _ in paths] or ["."]]
 
 
-def bash_hit(scope, command, cwd, allowed=()):
+def bash_hit(scope, command, cwd, allowed=(), depth=0):
+    """The first blind path a shell command reaches from `cwd`; the text of a live substitution in a word and the
+    string of a shell's `-c` (or, without one, its heredoc or here-string) are read as commands of their own, at
+    most `NESTING` levels deep, and a heredoc body is the target of its operator."""
     home = os.path.expanduser("~")
-    command = COMMIT_MESSAGE.sub(r"\1''", command)
-    for words in commands(command, home, cwd):
-        for w in words:
+    command, live = shell_scan(COMMIT_MESSAGE.sub(r"\1''", command))
+    for raw in commands(command, home, cwd):
+        for w in raw:
             if absolute(w, cwd) in allowed:
                 continue
             for h in scope.hidden:
                 if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", w):
                     return h
-        words, dirs, icase = program(words, cwd, scope.root)
+        found = nested_hit(scope, [t for w in raw for t in substitutions(w) if t in live], cwd, allowed, depth)
+        if found:
+            return found
+        words, redirections = split_redirections(raw)
+        words, dirs, modes = program(words, cwd, scope.root)
+        targets = [p for _, t in redirections for p in t.split() or [t] if absolute(p, cwd) not in allowed]
         if not words:
+            found = next((f for here in dirs for t in targets for f in [read_hit(scope, t, here)] if f), None)
+            if found:
+                return found
             continue
         if words[0] == "cd" and len(words) > 1:
             cwd = absolute(words[1], cwd)
             continue
-        if icase and scope.hidden and words[0].startswith("git-") and searched(without_redirections(words)) is not None:
+        text = shell_text(words)
+        scripts = [text] if text is not None else [t for op, t in redirections if op in ("<<", "<<<")] if (
+            os.path.basename(words[0]) in SHELLS) else []
+        found = nested_hit(scope, scripts, dirs[0], allowed, depth)
+        if found:
+            return found
+        if "icase" in modes and scope.hidden and words[0].startswith("git-") and searched(words) is not None:
             return scope.hidden[0]
         found = (words[0].startswith("git") and rev_path_hit(scope, words)) or next(
-            (f for here in dirs for f in [words_hit(scope, words, here, allowed, dirs)] if f), None)
+            (f for here in dirs for f in [words_hit(scope, words, here, allowed, dirs, modes, targets)] if f), None)
         if found:
             return found
     return None
 
 
-def pathspec_hit(scope, word, here):
-    """A pathspec with magic, read from where it points; one that folds case cannot be compared, so it is a hit."""
+def nested_hit(scope, texts, cwd, allowed, depth):
+    """The first blind path the command texts nested in a command reach; nesting deeper than `NESTING` cannot be
+    followed, so it is a hit whenever the unit has blind files."""
+    if texts and depth >= NESTING:
+        return scope.hidden[0] if scope.hidden else None
+    return next((f for text in texts for f in [bash_hit(scope, text, cwd, allowed, depth + 1)] if f), None)
+
+
+def git_pattern_hit(scope, path, base, modes):
+    """A git pathspec read from `base`: with a wildcard and neither `glob` nor `literal` mode, `*`, `?` and `[...]`
+    cross `/` as in git and the pattern also matches a leading directory; `literal` makes it a plain path."""
+    where = absolute(path, base)
+    if not GIT_GLOB.search(path) or "glob" in modes:
+        return scope.read(path, base) or scope.area(area_masks(where), where)
+    files = [(f"{t}/{h}", h) for t in scope.tops_for(base) for h in scope.hidden]
+    if "literal" in modes:
+        return next((h for f, h in files if f == where or f.startswith(where + "/")), None)
+    patterns = [p.replace("[^", "[!") for p in {where, resolve(where)}]
+    return next((h for f, h in files for p in patterns
+                 if fnmatch.fnmatchcase(f, p) or fnmatch.fnmatchcase(f, p + "/*")), None)
+
+
+def pathspec_hit(scope, word, here, modes=None):
+    """A pathspec with magic, read from where it points; one that folds case cannot be compared, so it is a hit.
+    With `modes`, the git pathspec modes in force, a wildcard is matched as git matches it."""
     path, top, icase = magic(word)
     if icase:
         return scope.hidden[0] if scope.hidden else None
     base = scope.root if top else here
     where = absolute(path, base)
+    if modes is not None:
+        return git_pattern_hit(scope, path, base, modes | magic_names(word))
     return scope.read(path, base) or scope.area(area_masks(where), where)
 
 
-def words_hit(scope, words, here, allowed=(), dirs=()):
+def read_hit(scope, word, here):
+    """The blind path one word reaches when it is read as a path from `here`, or as a shell glob."""
+    if excluded(word):
+        return None
+    if magic(word):
+        return pathspec_hit(scope, word, here)
+    for part in [word] + PARTS.split(word):
+        if not part or part.startswith("-") or part in (".", "/"):
+            continue
+        found = scope.read(part, here) or (WILD.search(part) and scope.area(
+            braces(resolve(absolute(part, here))), absolute(part, here)))
+        if found:
+            return found
+    return None
+
+
+def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), targets=()):
     """The first blind path one command reaches when its relative paths are read against `here`; a word that is
-    exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against."""
+    exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against,
+    `modes` the git pathspec modes in force, and `targets` the targets of its redirections, read as words."""
     words = words[:1] + [w for w in words[1:] if absolute(w, here) not in allowed]
-    areas = searched(without_redirections(words), dirs or [here])
+    git = words[0].startswith("git-")
+    areas = searched(words, dirs or [here])
     for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
         if magic(where):
-            found = pathspec_hit(scope, where, here)
+            found = pathspec_hit(scope, where, here, modes if git else None)
             if found:
                 return found
             continue
         base = here
-        found = scope.area(["**"], base) if where == "**" else scope.area(
-            area_masks(absolute(where, base), pattern), absolute(where, base))
+        found = scope.area(["**"], base) if where == "**" else git_pattern_hit(scope, where, base, modes) if git else (
+            scope.area(area_masks(absolute(where, base), pattern), absolute(where, base)))
         if found:
             return found
-    for w in words[1:]:
-        if excluded(w):
-            continue
-        if magic(w):
-            found = pathspec_hit(scope, w, here)
-            if found:
-                return found
-            continue
-        for part in [w] + PARTS.split(w):
-            if not part or part.startswith("-") or part in (".", "/"):
-                continue
-            found = scope.read(part, here) or (WILD.search(part) and scope.area(
-                braces(resolve(absolute(part, here))), absolute(part, here)))
-            if found:
-                return found
-    return None
+    return next((f for w in words[1:] + list(targets) for f in [read_hit(scope, w, here)] if f), None)
 
 
 def strings(value):
