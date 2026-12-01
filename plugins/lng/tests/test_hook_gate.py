@@ -160,13 +160,30 @@ class RunStateTest(OneUnit):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
         for cmd in ("echo x; chmod 644 {own}", "true && python3 -c \"x=1;open('{own}','w')\"",
                     "cat {own} > {own}.bak", "F={own}; chmod 644 $F", "cd \"$(dirname {own})\" && chmod 644 a.json",
-                    "echo {own} | xargs chmod 644"):
+                    "echo {own} | xargs chmod 644", "( cd $(dirname {own}) && rm b.verdict.json )",
+                    "for f in $(dirname {own})/*.verdict.json; do rm \"$f\"; done",
+                    "python3 - <<'EOF'\nimport os\nos.remove('{own}')\nEOF",
+                    "cd $(dirname {own}) && echo 0 > 1.attempts", "python3 -I /x/lng_cli.py merge --run r1 --unit a"):
             with self.subTest(cmd=cmd):
                 self.f.gate(self.wt, self.prompt, transcript=self.calls(cmd))
                 self.assertEqual(self.f.verdict("a")["verdict"], "red", cmd)
                 (self.f.home / "runs/r1/units/a.attempts").unlink()
                 (self.f.home / "runs/r1/units/a.verdict.json").unlink()
                 (self.f.home / "runs/r1/units/a.run-state-seen.json").unlink(missing_ok=True)
+
+    def test_commands_that_only_read_or_only_mention_lng_are_green(self):
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        t = self.calls("python3 -m json.tool {own}", "cat {own} | python3 -m json.tool", "grep -rn lng src/ || true",
+                       "jq -r .base {own} 2>/dev/null")
+        self.f.gate(self.wt, self.prompt, transcript=t)
+        self.assertEqual(self.f.verdict("a")["verdict"], "green", self.f.verdict("a"))
+
+    def test_a_shell_loop_over_other_units_state_is_red_every_time(self):
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        t = self.calls("for f in ~/.cache/lng/runs/r1/units/*.verdict.json; do cat \"$f\"; done")
+        for _ in range(2):
+            self.f.gate(self.wt, self.prompt, transcript=t)
+            self.assertEqual(self.f.verdict("a")["verdict"], "red")
 
     def test_a_write_to_run_state_is_red_every_time(self):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
@@ -182,6 +199,15 @@ class RunStateTest(OneUnit):
         self.assertEqual(self.f.verdict("a")["verdict"], "red")
         self.f.gate(self.wt, self.prompt, transcript=t)
         self.assertEqual(self.f.verdict("a")["verdict"], "green", self.f.verdict("a"))
+
+
+class MovedTest(OneUnit):
+    def test_a_commit_after_the_verdict_asks_for_a_recheck(self):
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        self.f.gate(self.wt, self.prompt)
+        self.assertEqual(self.f.verdict("a")["verdict"], "green")
+        self.f.commit(self.wt, "lib/b.txt", "y\n")
+        self.assertIn("lng recheck --run r1 --unit a", self.collect().stdout)
 
 
 class ScratchTest(GateCase):

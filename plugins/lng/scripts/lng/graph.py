@@ -366,13 +366,27 @@ def cmd_started(a):
     return 0
 
 
+def after_verdict(v):
+    """The worktree's HEAD when the worker committed after the gate checked its verdict's head, else None."""
+    if not v or not v.get("worktree") or not v.get("head") or not Path(v["worktree"]).is_dir():
+        return None
+    head = git(v["worktree"], "rev-parse", "HEAD")
+    now = head.stdout.strip() if head.returncode == 0 else ""
+    return now if now and now != v["head"] else None
+
+
 def cmd_collect(a):
     rd, plan, state = plan_and_state(a.run, a.unit)
     st = state["units"][a.unit]
+    running = gate.gate_running(rd / "units", a.unit)
     v = load(rd / "units" / f"{a.unit}.verdict.json")
-    if gate.gate_running(rd / "units", a.unit):
+    moved = after_verdict(v)
+    if running:
         line = (f"{a.unit}: the gate is still checking. Run in the background: lng wait --run {a.run} --unit {a.unit}; "
                 "it ends with the verdict and the next step.")
+    elif moved and st["status"] not in SETTLED:
+        line = (f"{a.unit}: the worker committed {moved[:12]} after the gate checked {v['head'][:12]}. "
+                f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
     elif not v:
         st["status"] = "no-verdict"
         line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
@@ -604,6 +618,9 @@ def cmd_merge(a):
                 "the merge is NOT undone, check the integration branch by hand", 4)
         print(f"{a.unit}: the heavy-check lock was busy; merge undone, try lng merge again later")
         return 3
+    except BaseException:
+        undo()
+        raise
     if failure:
         failed = results[-1]
         st.update(status="integration-red", integration={

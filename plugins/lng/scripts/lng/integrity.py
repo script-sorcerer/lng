@@ -252,7 +252,7 @@ def runs(ctx, cfg, pack, info):
         base, fresh_base = in_scratch(ctx, info["base"], [info["old"], [] if whole_base else before], cfg, pack)
         if not whole_base:
             whole_base = fresh_base
-            if kept and fresh_base["ran"] and fresh_base["complete"]:
+            if kept and fresh_base["ran"] and not unclean(fresh_base):
                 save(kept, fresh_base)
         cross = None
         if fresh:

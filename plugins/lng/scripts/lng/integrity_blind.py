@@ -992,8 +992,9 @@ WRITES = re.compile(r"\bchmod\b|\bchown\b|>|\btee\b|\bsed\s+-i|\b(?:cp|mv|rm|ln|
                     r"|\b(?:perl|ruby|node|bash|sh|zsh)\b")
 PYTHON = re.compile(r"\bpython3?\b")
 PYTHON_WRITES = re.compile(r"write|\.dump\(|unlink|remove|rename|replace\(|shutil|chmod|mkdir|rmtree|subprocess|os\.system|exec\("
-                           r"|open\([^)]*,\s*['\"][wax+]|python3?\s+(?!-c\b)")
-ORCHESTRATOR = re.compile(r"(?:^|[\s;&|(`$])(?:lng|lng_cli\.py)\s+(?!adapter\b|--help\b|-h\b)[a-z][\w-]*")
+                           r"|open\([^)]*,\s*['\"][wax+]|python3?\s+(?!-c\b|-m\s+json\.tool\b)")
+ORCHESTRATOR = re.compile(r"(?:^|[;&|(`\n]|\$\()\s*(?:\w+=\S*\s+)*(?:python3?\s+(?:-\w+\s+)*)?[\"']?(?:[^\s;&|]*/)?"
+                          r"(?:lng|lng_cli\.py)[\"']?\s+(?!adapter\b|--help\b|-h\b)[a-z][\w-]*")
 
 
 def run_state_hits(transcript, own):
@@ -1016,11 +1017,12 @@ def run_state_hits(transcript, own):
             continue
         if command:
             parts = [p for p in simple_commands(command) if run_state(p, None)]
-            carried = any(CARRIES.match(p) for p in parts)
-            if any(writes(p) for p in ([command] if carried else parts)):
+            whole = bool(COMPOUND.search(command)) or any(CARRIES.match(p) for p in parts)
+            if any(writes(p) for p in ([command] if whole else parts)):
                 found.append((n, "write", f"{name} {text} touches lng run state"))
             elif any(run_state(p, own) for p in parts):
-                found.append((n, "read", f"{name} {text} touches lng run state"))
+                reads = not whole and all(READER.match(p) for p in parts if run_state(p, own))
+                found.append((n, "read" if reads else "write", f"{name} {text} touches lng run state"))
         elif any(run_state(t, own) for t in texts) or not (name in READS or name in AREAS):
             kind = "read" if name in READS or name in AREAS else "write"
             found.append((n, kind, f"{name} {text} touches lng run state"))
@@ -1028,7 +1030,9 @@ def run_state_hits(transcript, own):
 
 
 CARRIES = re.compile(r"\s*(?:export\s+|local\s+|declare\s+)?[A-Za-z_]\w*=|\s*(?:cd|pushd)\b")
-QUIET_REDIRECT = re.compile(r"(?:\d|&)?>>?&?\s*(?:/dev/null\b|\d\b|-(?!\w))")
+QUIET_REDIRECT = re.compile(r"(?:\d|&)?>>?\s*/dev/null\b|\d?>&\s*(?:\d\b|-(?!\w))")
+COMPOUND = re.compile(r"<<|[({`]|\$\(|\b(?:for|while|until|if|case|find|xargs|eval|exec|source)\b")
+READER = re.compile(r"\s*(?:cat|less|head|tail|jq|grep|rg|wc|ls|stat|file|diff)\b")
 
 
 def writes(part):

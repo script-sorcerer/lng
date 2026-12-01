@@ -326,8 +326,11 @@ def within_hook(event, seen, wait=None):
             data = json.dumps(run_event(event, seen)).encode()
             while data:
                 data = data[os.write(w, data):]
-        except BaseException:  # noqa: BLE001 - the child must never return into the hook's code
-            pass
+        except BaseException as e:  # noqa: BLE001 - the child must never return into the hook's code
+            try:
+                trace(decision="error", why=f"the gate failed: {type(e).__name__}: {e}"[:300], **seen)
+            except BaseException:  # noqa: BLE001 - nothing is left to tell
+                pass
         finally:
             os._exit(0)
     os.close(w)
@@ -383,7 +386,7 @@ def gate_running(unit_dir, uid):
 def failed(unit_dir, base_v, error):
     """A gate that raised: the verdict `error` names it. No attempt is spent: the worker did not cause it."""
     v = {**base_v, "verdict": "error", "reason": f"the gate failed: {type(error).__name__}: {error}"[:600],
-         "evidence": "".join(traceback.format_exception(error))[-3000:]}
+         "evidence": "".join(traceback.format_exception(type(error), error, error.__traceback__))[-3000:]}
     save(verdict_path(unit_dir, base_v["unit"]), v)
     return v
 
