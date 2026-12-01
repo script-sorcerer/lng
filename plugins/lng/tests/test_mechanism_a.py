@@ -364,6 +364,38 @@ class BlindPathTest(unittest.TestCase):
                 words, _, _ = blind.program(words, str(self.root), str(self.root))
                 self.assertTrue(str(blind.rev_path_hit(self.scope, words)).endswith("src/impl/core.py"))
 
+    def test_wrapper_option_clusters_and_valued_options(self):
+        w = str(self.root)
+        for cmd in ("env -vu X -S 'git log -p'", "env -iu X git log -p", f"cd /tmp && env -vC {w} git diff HEAD~1 -- src/impl",
+                    f"cd /tmp && env -C{w} git diff HEAD~1 -- src/impl", f"cd /tmp && env --chdir {w} git diff HEAD~1 -- src/impl",
+                    f"cd /tmp && sudo -nD {w} git diff HEAD~1 -- src/impl", "env -P /usr/bin git log -p",
+                    "env -a x git log -p", "env --argv0 x git log -p", "sudo -nu root git log -p", "sudo -R / git log -p",
+                    "nice -n5 git log -p", "nice -n 5 git log -p", "exec -a x git log -p"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("env -u X python3 -m unittest", f"env -i git -C {w} log --oneline", "env -vu X -S 'git log --oneline'",
+                    "env -iu X git diff HEAD~1 -- tests", f"cd /tmp && env -vC {w} git diff HEAD~1 -- tests",
+                    "env --block-signal --default-signal=INT git log --oneline", "sudo -C 3 git diff HEAD~1 -- tests",
+                    "nice -5 git diff HEAD~1 -- tests", "time -p git log --oneline"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_git_grep_over_a_revision_and_an_empty_rev_path(self):
+        for cmd in ("git grep BLINDWORD HEAD~1", "git grep -e BLINDWORD HEAD~1", "git grep -eBLINDWORD HEAD~1",
+                    "git grep --regexp=BLINDWORD HEAD~1", "git grep -n BLINDWORD HEAD~1 HEAD", "git grep BLINDWORD $REV",
+                    "git grep BLINDWORD HEAD~1 -- src/impl", "cd tests && git grep BLINDWORD -- :/",
+                    "git grep BLINDWORD HEAD~1:", "git grep BLINDWORD stash@{0}", "git grep BLINDWORD ':!tests'",
+                    "git grep BLINDWORD HEAD~1 -- ':!tests'", "git diff HEAD~1: HEAD:",
+                    "git archive HEAD:", "git show HEAD~1:"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("git grep foo tests", "git grep foo -- tests", "git grep foo HEAD~1 -- tests", "git grep foo HEAD~1 tests",
+                    "git grep -e foo -n HEAD~1:tests", "git grep foo HEAD~1 'tests/*.py'", "git grep foo HEAD~1: -- tests",
+                    "cd tests && git grep BLINDWORD HEAD~1", "cd tests && git grep BLINDWORD HEAD~1:",
+                    "git diff HEAD~1: HEAD: -- tests", "git grep foo $REV tests", "git grep foo tests ':!tests/x'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
         self.assertIn("can be audited", self.hit("Agent", prompt="summarise the code"))
