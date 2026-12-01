@@ -24,6 +24,7 @@ COPIERS = {"cp", "rsync", "tar", "zip", "ditto", "scp", "cpio"}
 GIT_CONTENT = {"log", "whatchanged", "show", "diff", "archive", "stash-show"}
 GIT_REV_READERS = GIT_CONTENT | {"cat-file", "grep"}
 GIT_TEXT_VALUED = {"--grep", "--author", "--committer", "-S", "-G", "-e", "-f", "--format", "--pretty", "--date"}
+FALSE = {"", "0", "false", "no", "off"}
 TOP_PATHSPEC = re.compile(r"^:(?:/|\(([^)]*)\))(.*)$")
 NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--shortstat", "--numstat", "--summary",
             "--oneline", "--format", "--pretty"}
@@ -236,9 +237,11 @@ def unwrap(words, cwd):
         if w == "--":
             i += 1
             break
-        if name == "env" and (option == "--split-string" or option.startswith("-S")):
-            if joined is not None or option not in ("-S", "--split-string"):
-                value, used = (joined if joined is not None else option[2:]), 1
+        cluster = re.match(r"^-[iv0]*S(.*)$", option)
+        if name == "env" and (option == "--split-string" or cluster):
+            rest = joined if joined is not None else cluster.group(1) if cluster else ""
+            if rest:
+                value, used = rest, 1
             else:
                 value, used = (words[i + 1] if i + 1 < len(words) else ""), 2
             words = words[:i] + split_words(value) + words[i + used:]
@@ -256,17 +259,27 @@ def unwrap(words, cwd):
     return words[i:], cwd
 
 
+def git_assignments(words):
+    """Whether the words assign `GIT_DIR` or `GIT_WORK_TREE`, and whether they turn `GIT_ICASE_PATHSPECS` on."""
+    git_env = any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words)
+    icase = any(w.startswith("GIT_ICASE_PATHSPECS=") and w.split("=", 1)[1].strip().lower() not in FALSE
+                for w in words)
+    return git_env, icase
+
+
 def program(words, cwd, root=None):
     """The command's words with env assignments, wrappers and git's global options dropped, the directories its
     relative paths are read against, and whether git folds the case of pathspecs."""
-    git_env = any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words)
+    git_env, icase_env = git_assignments(words)
     words = [w for w in words if not re.match(r"^\w+=", w)]
     while words and os.path.basename(words[0]) in WRAPPERS:
-        git_env |= any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words[1:])
+        more_git, more_icase = git_assignments(words[1:])
+        git_env, icase_env = git_env or more_git, icase_env or more_icase
         words, cwd = unwrap(words, cwd)
     dirs, icase = [cwd], False
     if words and os.path.basename(words[0]) == "git":
         words, dirs, icase = git_globals(words, cwd, root or cwd)
+        icase |= icase_env
         if git_env and root:
             dirs = list(dict.fromkeys(dirs + [root]))
     if len(words) > 2 and words[0] == "git" and words[1:3] == ["stash", "show"]:
@@ -301,7 +314,7 @@ def rev_words(words):
     """The positional words that may be `<rev>:<path>`: a `git grep` without `-e` or `-f` drops its pattern."""
     found = git_positionals(words)
     grep = words[0] == "git-grep" or words[:2] == ["git", "grep"]
-    if grep and found and not any(w in ("-e", "-f", "--regexp", "--file") for w in words):
+    if grep and found and not any(w.startswith(("-e", "-f", "--regexp", "--file")) for w in words):
         return found[1:]
     return found
 
@@ -316,6 +329,13 @@ def rev_path_hit(scope, words):
             if found:
                 return found
     return None
+
+
+def excluded(word):
+    """A pathspec that only narrows the result: `:!src`, `:^src`, `:(exclude)src`."""
+    m = TOP_PATHSPEC.match(word)
+    return word.startswith((":!", ":^")) or bool(m and m.group(1) is not None and "exclude" in [
+        n.split(":", 1)[0].strip() for n in m.group(1).split(",")])
 
 
 def magic(word):
@@ -341,8 +361,10 @@ def searched(words):
         if not patch or quiet:
             return None
         if "--" in args:
-            return [(x, None) for x in args[args.index("--") + 1:]] or ("**", None)
+            return [(x, None) for x in args[args.index("--") + 1:] if not excluded(x)] or ("**", None)
         revs = [x for x in args if not x.startswith("-")]
+        if any(excluded(x) for x in revs):
+            return [(x, None) for x in revs if magic(x) and not excluded(x)] or ("**", None)
         tops = [x for x in revs if magic(x)]
         if tops:
             return [(x, None) for x in tops]
@@ -425,6 +447,8 @@ def words_hit(scope, words, here, allowed=()):
         if found:
             return found
     for w in words[1:]:
+        if excluded(w):
+            continue
         if magic(w):
             found = pathspec_hit(scope, w, here)
             if found:

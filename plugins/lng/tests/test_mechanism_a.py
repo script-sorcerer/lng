@@ -345,6 +345,25 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_env_clusters_the_icase_variable_and_exclude_pathspecs(self):
+        w = str(self.root)
+        for cmd in ("env -vS 'git log -p'", "env -iS 'git log -p'", "GIT_ICASE_PATHSPECS=1 git diff HEAD~1 -- SRC",
+                    "env GIT_ICASE_PATHSPECS=true git diff HEAD~1 -- SRC", "git diff HEAD~1 -- ':(exclude)tests'"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in (f"env -i git -C {w} log --oneline", "GIT_ICASE_PATHSPECS=0 git diff HEAD~1 -- tests",
+                    "git diff HEAD~1 -- tests ':(exclude)src'", "git log -p -- tests ':!src'",
+                    "git log -p -- tests ':^src'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_a_joined_grep_pattern_keeps_the_rev_path_word(self):
+        for cmd in ("git grep -eBLIND HEAD~1:src", "git grep --regexp=BLIND HEAD~1:src"):
+            with self.subTest(cmd=cmd):
+                [words] = list(blind.commands(cmd, "/home", str(self.root)))
+                words, _, _ = blind.program(words, str(self.root), str(self.root))
+                self.assertTrue(str(blind.rev_path_hit(self.scope, words)).endswith("src/impl/core.py"))
+
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
         self.assertIn("can be audited", self.hit("Agent", prompt="summarise the code"))
