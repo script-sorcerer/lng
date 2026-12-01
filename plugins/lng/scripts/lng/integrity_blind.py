@@ -790,10 +790,11 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
             scope, [t for t, said in subs if said], cwds, allowed, depth, True)
         if found:
             return found
-        targets = [p for op, t in redirections if not (message and op == "<<") for p in t.split() or [t]
+        targets = [(p, op == "<<") for op, t in redirections if not (message and op == "<<") for p in t.split() or [t]
                    if not all(absolute(p, c) in allowed for c in cwds)]
         if not words:
-            found = next((f for here in dirs for t in targets for f in [read_hit(scope, t, here)] if f), None)
+            found = next((f for here in dirs for t, body in targets for f in [read_hit(scope, t, here, body)] if f),
+                         None)
             if found:
                 return found
             continue
@@ -855,8 +856,17 @@ def pathspec_hit(scope, word, here, modes=None):
     return scope.read(path, base) or scope.area(area_masks(where), where)
 
 
-def read_hit(scope, word, here):
-    """The blind path one word reaches when it is read as a path from `here`, or as a shell glob."""
+def names_a_place(word):
+    """Whether a word has a literal path component other than `.` and `..` before its first wildcard
+    (`src/**/*.py`, `./src/*`), unlike `*.py`, `**`, `/**` or `a*b`."""
+    head = WILD.split(word, maxsplit=1)[0]
+    return any(c not in ("", ".", "..") for c in head.split("/")[:-1])
+
+
+def read_hit(scope, word, here, text=False):
+    """The blind path one word reaches when it is read as a path from `here`, or as a shell glob. A word of `text`
+    (a heredoc body, or a quoted word that holds whitespace) is never a shell glob: a part or brace mask of it with a
+    wildcard is read only when it names a place (`names_a_place`)."""
     if excluded(word):
         return None
     if magic(word):
@@ -864,8 +874,11 @@ def read_hit(scope, word, here):
     for part in dict.fromkeys([word] + PARTS.split(word)):
         if not part or part.startswith("-") or part in (".", "/"):
             continue
-        found = scope.read(part, here) or (WILD.search(part) and scope.area(
-            [resolve(absolute(x, here)) for x in braces(part)], absolute(part, here)))
+        placeless = text and WILD.search(part) and not names_a_place(part)
+        masks = [resolve(absolute(x, here)) for x in braces(part)
+                 if not (text and WILD.search(x) and not names_a_place(x))]
+        found = (not placeless and scope.read(part, here)) or (WILD.search(part) and masks and scope.area(
+            masks, absolute(part, here)))
         if found:
             return found
     return None
@@ -874,7 +887,8 @@ def read_hit(scope, word, here):
 def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), targets=()):
     """The first blind path one command reaches when its relative paths are read against `here`; a word that is
     exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against,
-    `modes` the git pathspec modes in force, and `targets` the targets of its redirections, read as words. A
+    `modes` the git pathspec modes in force, and `targets` the targets of its redirections as `(word, body)`, `body`
+    for a word of a heredoc body, read as words; a word that holds whitespace and each body word are text. A
     searched path that expands is read as its literal head directory from `here` (`tests/$f` searches `tests`),
     else as its literal tail (`$W/src`) or, without one, the default path (`$(echo src)`), read from `here` and from
     the scope's root; a copier's path that expands with neither head nor tail is skipped. Each path is brace-expanded
@@ -907,7 +921,9 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
                     git) else scope.area(area_masks(absolute(where, base), pattern), absolute(where, base))
                 if found:
                     return found
-    return next((f for w in words[1:] + list(targets) for f in [read_hit(scope, w, here)] if f), None)
+    read = [(w, bool(re.search(r"\s", w))) for w in words[1:]] + [
+        (t, body or bool(re.search(r"\s", t))) for t, body in targets]
+    return next((f for w, text in read for f in [read_hit(scope, w, here, text)] if f), None)
 
 
 def strings(value):

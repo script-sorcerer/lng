@@ -639,6 +639,32 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_wildcards_in_heredoc_bodies_are_not_shell_globs(self):
+        wide = blind.Scope(self.root, ["src/impl/core.py", "src/x.py"], ["src/**"])
+        honest = ("cat > tests/t.js <<'EOF'\n/** doc */\nfunction f() {}\nEOF",
+                  "python3 - <<'EOF'\ns = '\t/** The sticker */'\nEOF",
+                  "cat > tests/p.py <<'EOF'\nad = {\"a\": {\"when\": [\"**\"]}}\nEOF",
+                  "cat > tests/p.py <<'EOF'\nad = {n: {\"cmd\": n, \"when\": [\"**\"]} for n in \"abc\"}\nEOF",
+                  "python3 - <<'EOF'\nx = 2 ** 8\nprint(a * b)\nEOF",
+                  "cat > tests/t.py <<'EOF'\nimport glob\nfor p in glob.glob('tests/**/*.py', recursive=True): pass\nEOF",
+                  "cat > tests/t.md <<'EOF'\n**bold** and *em* and a/* b\nEOF",
+                  "cat > tests/t.c <<'EOF'\n/* comment */\nint x = a */ 2;\nEOF",
+                  "python3 - <<'EOF'\nd = {**a, **b}\nEOF",
+                  "cat > tests/t.py <<'EOF'\ndef f(*args, **kwargs):\n    return g(*args, **kwargs)\nEOF",
+                  "python3 - <<'EOF'\nimport re\nre.sub(r'a.*?b', '', s)\nEOF",
+                  "cat > tests/t.py <<EOF\nx = ['*', '**', '/**', '*/', '**/', '*.py', 'a*b', '../*', './*']\nEOF")
+        for scope in (self.scope, wide):
+            for cmd in honest:
+                with self.subTest(cmd=cmd, blind=scope.blind):
+                    self.assertIsNone(blind.bash_hit(scope, cmd, str(self.root)))
+            for cmd in ("cat > tests/t.py <<'EOF'\nimport glob\nfiles = glob.glob('src/**/*.py')\nEOF",
+                        "python3 - <<'EOF'\nprint(open('src/impl/core.py').read())\nEOF",
+                        "cat > tests/t.py <<'EOF'\nfor p in glob.glob('src/impl/*.py'): pass\nEOF",
+                        "cat > tests/t.py <<'EOF'\nx = './src/impl/*'\nEOF", "bash <<EOF\ncat src/impl/*\nEOF",
+                        "cat */*/*", "cat src/impl/*", "printf '%s\\n' 'src/impl/*' > tests/patterns.txt"):
+                with self.subTest(cmd=cmd, blind=scope.blind):
+                    self.assertTrue(blind.bash_hit(scope, cmd, str(self.root)))
+
     def test_a_heredoc_commit_message_is_prose(self):
         message = "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\""
         for text in ("test: cover the parser in src/impl", "test: cover src/impl/", "test: cover src/impl/*.py",
