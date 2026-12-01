@@ -193,12 +193,21 @@ def logs(unit_dir, uid):
     return sorted(str(p) for p in Path(unit_dir).glob(f"{uid}.attempt-*.log"))
 
 
+AGENTS = Path(__file__).resolve().parent.parent.parent / "agents"
+
+
+def rules(contract):
+    """The worker's own agent file: the rules the advised agent works under."""
+    return str(AGENTS / ("test-author.md" if contract.get("kind") == "tests" else "worker.md"))
+
+
 def request(rd, plan, v, contract):
     """What the advisor reads. A tests unit's request names only its contract, its verdict and its blind masks."""
     uid = contract["id"]
     unit_dir = rd / "units"
     r = {"run": contract["run"], "unit": uid, "kind": contract.get("kind", "impl"), "for": verdict_key(v),
-         "contract": str(unit_dir / f"{uid}.json"), "verdict_file": str(unit_dir / f"{uid}.verdict.json")}
+         "contract": str(unit_dir / f"{uid}.json"), "verdict_file": str(unit_dir / f"{uid}.verdict.json"),
+         "rules": rules(contract)}
     if contract.get("kind") == "tests":
         r["blind"] = contract.get("blind") or []
         return r
@@ -216,7 +225,8 @@ def diff_paths(contract):
 def start_parameters(path, uid, req, contract):
     lines = [f"LNG-ADVISE: {path}",
              f"Advise on unit {uid}: verdict {req['for']['verdict']}, attempt {req['for']['attempt']} of "
-             f"{MAX_ATTEMPTS}. The request is in the file above."]
+             f"{MAX_ATTEMPTS}. The request is in the file above.",
+             f"The {'test author' if req['kind'] == 'tests' else 'worker'} works under the rules in {req['rules']}."]
     if "blind" in req:
         safe = diff_paths(contract)
         diff = (f"When the verdict names a head, diff only these paths: git -C <worktree> diff <base>..<head> -- "
@@ -302,7 +312,8 @@ def blind_hits(unit_dir, req, transcript):
     verdict = load(Path(unit_dir) / f"{req['unit']}.verdict.json") or {}
     root = verdict.get("worktree") or plan.get("integration_worktree")
     files = tree_files(root, contract["base"]) | (tree_files(root, verdict["head"]) if verdict.get("head") else set())
-    return blind.audit(transcript, root, files, masks, own_prefix(run_dir(req["run"]) / "units", req["unit"]))
+    return blind.audit(transcript, root, files, masks, own_prefix(run_dir(req["run"]) / "units", req["unit"]),
+                       allowed=[req["rules"]] if req.get("rules") else [])
 
 
 def judge(unit_dir, req, transcript, said):

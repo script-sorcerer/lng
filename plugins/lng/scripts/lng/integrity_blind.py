@@ -21,18 +21,30 @@ VALUED = {"-g", "--glob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", 
           "-mindepth", "-newer", "-size", "-mtime", "-E", "--exclude", "--exclude-dir", "--include"}
 FILTERS = {"-g", "--glob", "-name", "-iname", "--include"}
 COPIERS = {"cp", "rsync", "tar", "zip", "ditto", "scp", "cpio"}
-GIT_CONTENT = {"log", "whatchanged", "show", "diff", "archive"}
+GIT_CONTENT = {"log", "whatchanged", "show", "diff", "archive", "stash-show"}
+GIT_REV_READERS = GIT_CONTENT | {"cat-file", "grep"}
+GIT_OPTION_VALUED = {"--grep", "--author", "--committer", "-n", "--max-count", "--skip", "--since", "--until",
+                     "--after", "--before", "-S", "-G", "--format", "--pretty", "-L", "-O", "--output", "-e",
+                     "--date", "--decorate-refs", "--decorate-refs-exclude", "--encoding", "--prefix", "-o",
+                     "--remote", "--exec", "--max-depth", "-f", "--src-prefix", "--dst-prefix", "--relative"}
+TOP_PATHSPEC = re.compile(r"^:(?:/|\(([^)]*)\))(.*)$")
 NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--shortstat", "--numstat", "--summary",
             "--oneline", "--format", "--pretty"}
 COMMIT_MESSAGE = re.compile(r"""(\bgit\s+commit\b[^|;&]*?\s-[a-zA-Z]*m\s*)("[^"$`\\]*"|'[^']*')""")
 WRAPPERS = {"sudo", "env", "time", "nice", "command", "xargs", "nohup", "exec"}
+WRAPPER_VALUED = {"env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+                  "nice": {"-n", "--adjustment"},
+                  "time": {"-o", "--output", "-f", "--format"},
+                  "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from",
+                           "-D", "--chdir", "-r", "--role", "-t", "--type", "-U", "--other-user", "-T",
+                           "--command-timeout"}}
+WRAPPER_DIRS = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}
 TRANSCRIPTS = "/.claude/projects/"
 GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--attr-source"}
 GIT_JOINED = ("--git-dir=", "--work-tree=", "--namespace=", "--attr-source=", "--config-env=", "--exec-path=")
 GIT_FLAGS = {"--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs",
              "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--no-lazy-fetch", "--no-advice",
              "--bare", "--exec-path"}
-GIT_DIRS = ("-C", "--work-tree")
 UNRESOLVED = re.compile(r"[$`()]")
 REV_PATH = re.compile(r"^[^-:/][^:]*:(.+)$")
 
@@ -161,10 +173,15 @@ def commands(text, home, cwd):
             current.append(w)
 
 
-def git_globals(words, cwd):
-    """`git` without its global options, and the directories its paths may be read against: the one `-C` and
-    `--work-tree` lead to, plus the command's own cwd while a value cannot be resolved here (`$W`, `$(pwd)`)."""
-    i, here, unresolved = 1, cwd, False
+def physical(value, here):
+    return os.path.realpath(os.path.join(here, os.path.expanduser(value)))
+
+
+def git_globals(words, cwd, root):
+    """`git` without its global options, and the directories its paths may be read against: the one `-C` leads
+    to; each `--work-tree`, read from there; the scope's root for `--git-dir` or an unresolved `-C` (`$W`,
+    `$(pwd)`), which also keeps the command's own cwd."""
+    i, here, trees, extra = 1, cwd, [], []
     while i < len(words):
         w = words[i]
         name, value = (w.split("=", 1) if w.startswith(GIT_JOINED) else (w, None))
@@ -174,10 +191,18 @@ def git_globals(words, cwd):
             i += 1
         else:
             break
-        if name in GIT_DIRS and value is not None:
-            unresolved |= bool(UNRESOLVED.search(value))
-            here = absolute(value, here)
-    return ["git"] + words[i:], [here] + ([cwd] if unresolved and here != cwd else [])
+        if name == "-C" and value is not None:
+            if UNRESOLVED.search(value):
+                extra += [cwd, root]
+            here = physical(value, here)
+        elif name == "--work-tree" and value is not None:
+            trees.append(value)
+            if UNRESOLVED.search(value):
+                extra += [cwd, root]
+        elif name == "--git-dir":
+            extra.append(root)
+    dirs = [here] + [physical(t, here) for t in trees] + extra
+    return ["git"] + words[i:], list(dict.fromkeys(dirs))
 
 
 def xargs_command(words):
@@ -193,23 +218,77 @@ def xargs_command(words):
     return kept
 
 
-def program(words, cwd):
+def unwrap(words, cwd):
+    """The command a wrapper runs, without the wrapper's options, assignments and option values, and the cwd it
+    runs in (`env -C`, `sudo -D`)."""
+    name = os.path.basename(words[0])
+    if name == "xargs":
+        return xargs_command(words), cwd
+    valued, dirs = WRAPPER_VALUED.get(name, set()), WRAPPER_DIRS.get(name, ())
+    i = 1
+    while i < len(words):
+        w = words[i]
+        option, joined = (w.split("=", 1) if w.startswith("--") and "=" in w else (w, None))
+        if w == "--":
+            i += 1
+            break
+        if option in valued and joined is None and i + 1 < len(words):
+            value, i = words[i + 1], i + 2
+        elif w.startswith("-") or (name == "env" and re.match(r"^\w+=", w)):
+            value, i = joined, i + 1
+            if value is None and len(option) > 2 and option[:2] in valued and not option.startswith("--"):
+                option, value = option[:2], option[2:]
+        else:
+            break
+        if option in dirs and value is not None:
+            cwd = physical(value, cwd)
+    return words[i:], cwd
+
+
+def program(words, cwd, root=None):
     """The command's words with env assignments, wrappers and git's global options dropped, and the directories
     its relative paths are read against."""
+    git_env = any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words)
     words = [w for w in words if not re.match(r"^\w+=", w)]
     while words and os.path.basename(words[0]) in WRAPPERS:
-        words = xargs_command(words) if words[0] == "xargs" else words[1:]
+        git_env |= any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words[1:])
+        words, cwd = unwrap(words, cwd)
     dirs = [cwd]
     if words and os.path.basename(words[0]) == "git":
-        words, dirs = git_globals(words, cwd)
+        words, dirs = git_globals(words, cwd, root or cwd)
+        if git_env and root:
+            dirs = list(dict.fromkeys(dirs + [root]))
+    if len(words) > 2 and words[0] == "git" and words[1:3] == ["stash", "show"]:
+        return ["git-stash-show"] + words[3:], dirs
     if len(words) > 1 and words[0] == "git" and (words[1] == "grep" or words[1] in GIT_CONTENT):
         return [f"git-{words[1]}"] + words[2:], dirs
     return words, dirs
 
 
+def git_positionals(words):
+    """The positional words of a git subcommand that reads revisions, before `--`; option values are not."""
+    if words[0].startswith("git-") and words[0][4:] in GIT_REV_READERS:
+        args = words[1:]
+    elif words[0] == "git" and len(words) > 1 and words[1] in GIT_REV_READERS:
+        args = words[2:]
+    else:
+        return []
+    found, skip = [], False
+    for w in args:
+        if skip:
+            skip = False
+        elif w == "--":
+            break
+        elif w.startswith("-"):
+            skip = w in GIT_OPTION_VALUED
+        else:
+            found.append(w)
+    return found
+
+
 def rev_path_hit(scope, words):
     """`<rev>:<path>` names a path from the repository top, wherever the command runs."""
-    for w in words[1:]:
+    for w in git_positionals(words):
         m = REV_PATH.match(w)
         if m:
             where = absolute(m.group(1), scope.root)
@@ -217,6 +296,14 @@ def rev_path_hit(scope, words):
             if found:
                 return found
     return None
+
+
+def top_path(word):
+    """The path of a pathspec that is relative to the repository top (`:/src`, `:(top)src`), else None."""
+    m = TOP_PATHSPEC.match(word)
+    if not m or (m.group(1) is not None and "top" not in m.group(1).split(",")):
+        return None
+    return m.group(2) or "."
 
 
 def searched(words):
@@ -235,6 +322,9 @@ def searched(words):
         if "--" in args:
             return [(x, None) for x in args[args.index("--") + 1:]] or ("**", None)
         revs = [x for x in args if not x.startswith("-")]
+        tops = [x for x in revs if top_path(x) is not None]
+        if tops:
+            return [(x, None) for x in tops]
         return None if revs and all(":" in x for x in revs) else ("**", None)
     if name in COPIERS:
         return [(x, None) for x in args if not x.startswith("-")]
@@ -262,14 +352,16 @@ def searched(words):
     return [(p, pattern) for p in paths or ["."]]
 
 
-def bash_hit(scope, command, cwd):
+def bash_hit(scope, command, cwd, allowed=()):
     home = os.path.expanduser("~")
     command = COMMIT_MESSAGE.sub(r"\1''", command)
+    for path in allowed:
+        command = command.replace(path, "")
     for h in scope.hidden:
         if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", command):
             return h
     for words in commands(command, home, cwd):
-        words, dirs = program(words, cwd)
+        words, dirs = program(words, cwd, scope.root)
         if not words:
             continue
         if words[0] == "cd" and len(words) > 1:
@@ -286,11 +378,17 @@ def words_hit(scope, words, here):
     """The first blind path one command reaches when its relative paths are read against `here`."""
     areas = searched(words)
     for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
-        found = scope.area(["**"], here) if where == "**" else scope.area(
-            area_masks(absolute(where, here), pattern), absolute(where, here))
+        base, where = (scope.root, top_path(where)) if top_path(where) is not None else (here, where)
+        found = scope.area(["**"], base) if where == "**" else scope.area(
+            area_masks(absolute(where, base), pattern), absolute(where, base))
         if found:
             return found
     for w in words[1:]:
+        top = top_path(w)
+        if top is not None:
+            found = scope.read(top, scope.root)
+            if found:
+                return found
         for part in [w] + PARTS.split(w):
             if not part or part.startswith("-") or part in (".", "/"):
                 continue
@@ -317,7 +415,7 @@ def run_state(s, own):
     return str(common.HOME / "runs") in rest or ".cache/lng/runs" in rest
 
 
-def hit(scope, name, args, transcript=None, own=None):
+def hit(scope, name, args, transcript=None, own=None, allowed=()):
     cwd = scope.root
     text = json.dumps(args, ensure_ascii=False)[:200]
     if any(TRANSCRIPTS in s or (transcript and transcript in s) for s in strings(args)):
@@ -327,23 +425,26 @@ def hit(scope, name, args, transcript=None, own=None):
     if name in QUIET:
         return None
     if name in READS:
+        if absolute(str(args.get(READS[name]) or ""), cwd) in allowed:
+            return None
         found = scope.read(args.get(READS[name]) or "", cwd)
         return found and f"{name} {args.get(READS[name])}"
     if name in AREAS:
         found = tool_area(scope, name, args, cwd)
         return found and f"{name} {text} reaches {found}"
     if name == "Bash":
-        found = bash_hit(scope, str(args.get("command") or ""), cwd)
+        found = bash_hit(scope, str(args.get("command") or ""), cwd, allowed)
         return found and f"Bash {str(args.get('command'))[:200]} reaches {found}"
     return f"{name} {text}: only Read, Grep, Glob, LS, Bash and file edits can be audited while paths are blind"
 
 
-def audit(transcript, root, files, blind, own=None):
+def audit(transcript, root, files, blind, own=None, allowed=()):
+    """Blind-path hits in a transcript; `allowed` are absolute files it may read whatever the masks say."""
     calls = tool_calls(transcript) if transcript else None
     if calls is None:
         return None
     scope = Scope(root, sorted(f for f in files if matches(f, blind)), blind)
-    return [h for name, args in calls if isinstance(args, dict) for h in [hit(scope, name, args, transcript, own)] if h]
+    return [h for name, args in calls if isinstance(args, dict) for h in [hit(scope, name, args, transcript, own, allowed)] if h]
 
 
 WRITES = re.compile(r"\bchmod\b|\bchown\b|>|\btee\b|\bsed\s+-i|\b(?:cp|mv|rm|ln|touch|install|dd|truncate|rsync)\b"

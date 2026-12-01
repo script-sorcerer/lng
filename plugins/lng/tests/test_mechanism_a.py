@@ -298,6 +298,34 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_work_trees_git_dirs_and_wrappers_never_make_a_command_greener(self):
+        w = str(self.root)
+        (self.root / "tests/deep").symlink_to(self.root / "src/impl")
+        for cmd in ("cd src && git --work-tree=.. diff HEAD~1 -- impl", "git -C src --work-tree=.. diff HEAD~1 -- impl",
+                    "cd tests && git --work-tree=.. diff HEAD~1 -- ../src",
+                    f"cd /tmp && git --git-dir={w}/.git diff HEAD~1 HEAD -- src",
+                    f"cd /tmp && git --git-dir={w}/.git log -p -- src",
+                    f"cd /tmp && GIT_DIR={w}/.git GIT_WORK_TREE={w} git diff HEAD~1 -- src",
+                    "cd /tmp && git -C $W diff HEAD~1 -- src", 'cd /tmp && git -C "$(git rev-parse x)" log -p -- src',
+                    f"cd /tmp && env -C {w} git diff HEAD~1 -- src", f"cd /tmp && env --chdir={w} git diff HEAD~1 -- src",
+                    "nice -n 5 git log -p", "time -p git log -p", "sudo -u me git log -p",
+                    "cd tests && git -C deep/.. diff -- impl", "git stash show -p", "git stash show -p stash@{0}",
+                    "git -C tests diff HEAD~1 -- :/src", "git -C tests log -p -- ':(top)src'",
+                    f"git -C {w} show HEAD:src/impl/x.py"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in (f"git -C {w} status", f"git -C {w} diff -- tests/", f"git -C {w}/tests log -p -- .",
+                    f"env X=1 git -C {w} log --oneline", f"nice -n 5 git -C {w} diff -- tests/", "git stash list",
+                    f"git -C {w} log --oneline --grep 'feat:src' -- tests", "git stash show"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_an_allowed_file_is_no_blind_read(self):
+        path = str(self.root / "src/impl/core.py")
+        self.assertIsNone(blind.hit(self.scope, "Read", {"file_path": path}, allowed=[path]))
+        self.assertIsNone(blind.hit(self.scope, "Bash", {"command": f"cat {path}"}, allowed=[path]))
+        self.assertTrue(blind.hit(self.scope, "Read", {"file_path": path}))
+
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))
         self.assertIn("can be audited", self.hit("Agent", prompt="summarise the code"))

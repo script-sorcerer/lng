@@ -39,11 +39,11 @@ def transcript_unit(path, pattern=UNIT_RE):
     return None
 
 
-def last_said(path):
-    """The worker's last text, for hook payloads without last_assistant_message."""
+def said_in_order(path):
+    """`(kind, text)` for each non-empty assistant text block and `SubagentHandback` message, in transcript order."""
     if not path or not Path(path).exists():
-        return None
-    said = None
+        return []
+    said = []
     with open(path, errors="ignore") as f:
         for line in f:
             try:
@@ -53,35 +53,26 @@ def last_said(path):
             if not isinstance(m, dict) or m.get("role") != "assistant":
                 continue
             content = m.get("content")
-            texts = [content] if isinstance(content, str) else [
-                b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
-            said = next((t for t in reversed(texts) if t.strip()), said)
+            for b in [{"type": "text", "text": content}] if isinstance(content, str) else content or []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                    said.append(("text", b["text"]))
+                elif b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
+                    message = b.get("input", {}).get("message") if isinstance(b.get("input"), dict) else None
+                    if isinstance(message, str) and message.strip():
+                        said.append(("handback", message))
     return said
 
 
-def handback(path):
-    """The `message` of the agent's last `SubagentHandback` tool call: how a desktop session delivers a final report."""
-    if not path or not Path(path).exists():
-        return None
-    found = None
-    with open(path, errors="ignore") as f:
-        for line in f:
-            try:
-                m = json.loads(line).get("message") or {}
-            except (ValueError, AttributeError):
-                continue
-            content = m.get("content") if isinstance(m, dict) and m.get("role") == "assistant" else None
-            for b in content if isinstance(content, list) else []:
-                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
-                    message = (b.get("input") or {}).get("message") if isinstance(b.get("input"), dict) else None
-                    found = message if isinstance(message, str) else found
-    return found
-
-
 def last_word(event):
-    """The agent's last word: its last hand-back message, else the payload's last message, else its last text."""
-    path = event.get("agent_transcript_path")
-    return str(handback(path) or event.get("last_assistant_message") or last_said(path) or "").strip()
+    """The agent's last word: whichever came later in its transcript, a hand-back message or a text block; the
+    payload's `last_assistant_message` instead when the transcript does not hold that text yet."""
+    said = said_in_order(event.get("agent_transcript_path"))
+    payload = event.get("last_assistant_message")
+    if isinstance(payload, str) and payload.strip() and payload.strip() not in {t.strip() for kind, t in said if kind == "text"}:
+        return payload.strip()
+    return said[-1][1].strip() if said else ""
 
 
 def own_background(event):

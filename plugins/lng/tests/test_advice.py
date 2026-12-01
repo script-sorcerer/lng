@@ -29,6 +29,23 @@ def used(model, name, **args):
         {"type": "tool_use", "id": "x", "name": name, "input": args}]}}
 
 
+def answered(text="ok"):
+    return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "x", "content": text}]}}
+
+
+def told(text):
+    return {"type": "user", "message": {"role": "user", "content": text}}
+
+
+def handed(model, message):
+    return used(model, "SubagentHandback", message=message)
+
+
+STALE_BLOCKED = ("BLOCKED a: which db?", "Use sqlite.", "DONE a")
+STALE_DONE = ("DONE a", "FIX x", "BLOCKED a: cannot")
+
+
 class AdvisorCase(Case):
     def setUp(self):
         super().setUp()
@@ -438,6 +455,46 @@ class HandbackTest(AdvisorCase):
         return self.f.transcript(self.prompt, [said("claude-sonnet-5-5", text_before),
                                                used("claude-sonnet-5-5", "SubagentHandback", message=message)])
 
+    def stale(self, model, order):
+        earlier, reply, later = order
+        return [handed(model, earlier), answered(), told(reply), said(model, later)]
+
+    def gate_with(self, entries, payload):
+        self.f.gate(self.wt, self.prompt, said=payload, transcript=self.f.transcript(self.prompt, entries))
+        return self.f.verdict("a")["verdict"]
+
+    def test_an_earlier_stops_handback_blocked_is_not_the_last_word(self):
+        for payload in ("", "DONE a"):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_BLOCKED), payload), "red")
+
+    def test_a_later_text_blocked_beats_an_earlier_stops_handback_done(self):
+        for payload in ("", "BLOCKED a: cannot"):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_DONE), payload), "blocked")
+
+    def test_a_handback_after_a_text_in_one_stop_wins_over_the_payloads_copy_of_that_text(self):
+        entries = [said("claude-sonnet-5-5", "DONE a"), handed("claude-sonnet-5-5", "BLOCKED a: which file?")]
+        self.assertEqual(self.gate_with(entries, "DONE a"), "blocked")
+
+    def test_a_payload_text_the_transcript_lacks_beats_an_older_handback(self):
+        entries = [handed("claude-sonnet-5-5", "BLOCKED a: which db?"), answered(), told("Use sqlite.")]
+        self.assertEqual(self.gate_with(entries, "DONE a"), "red")
+
+    def test_the_advisors_last_word_across_stops(self):
+        self.reds(2)
+        params = self.advise()
+        cases = [(self.stale(FABLE, STALE_BLOCKED), "", "DONE a"),
+                 (self.stale(FABLE, STALE_BLOCKED), "DONE a", "DONE a"),
+                 (self.stale(FABLE, STALE_DONE), "", "BLOCKED a: cannot"),
+                 (self.stale(FABLE, STALE_DONE), "BLOCKED a: cannot", "BLOCKED a: cannot"),
+                 ([said(FABLE, "a draft"), handed(FABLE, "Restore src/a.txt.")], "a draft", "Restore src/a.txt."),
+                 ([handed(FABLE, "old advice"), answered(), told("look again")], "new advice", "new advice")]
+        for entries, payload, text in cases:
+            with self.subTest(entries=entries, payload=payload):
+                self.advised(params, *entries, last=payload)
+                self.assertEqual(self.entries()[-1]["text"], text)
+
     def test_blocked_only_in_the_handback_is_blocked(self):
         self.f.gate(self.wt, self.prompt, said="", transcript=self.handed_back("DONE a", "BLOCKED a: which file?"))
         self.assertEqual(self.f.verdict("a")["verdict"], "blocked")
@@ -632,7 +689,9 @@ class TestsUnitTest(GateCase):
         _, params = self.blocked()
         req = json.loads(Path(params["prompt"].splitlines()[0].split(": ", 1)[1]).read_text())
         units = self.f.home / "runs/r1/units"
-        self.assertEqual(set(req), {"run", "unit", "kind", "for", "contract", "verdict_file", "blind"})
+        self.assertEqual(set(req), {"run", "unit", "kind", "for", "contract", "verdict_file", "rules", "blind"})
+        self.assertTrue(req["rules"].endswith("/agents/test-author.md") and Path(req["rules"]).is_file())
+        self.assertIn(f"works under the rules in {req['rules']}", params["prompt"])
         self.assertEqual((req["blind"], req["contract"], req["verdict_file"]),
                          (["src/calc.py"], str(units / "t.json"), str(units / "t.verdict.json")))
         self.assertIn("never read, search, list or name paths that match src/calc.py", params["prompt"])
