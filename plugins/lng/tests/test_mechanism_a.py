@@ -665,52 +665,26 @@ class BlindPathTest(unittest.TestCase):
                 with self.subTest(cmd=cmd, blind=scope.blind):
                     self.assertTrue(blind.bash_hit(scope, cmd, str(self.root)))
 
-    def test_variables_the_command_assigns_are_resolved(self):
-        w = str(self.root)
-        for cmd in ("W=src/impl; rg BLIND $W", "W=$PWD/src; grep -rn BLIND \"$W\"", "D=src; rg BLIND $D/impl",
-                    "W=tests; W=src; rg BLIND $W", "export W=src/impl; cat $W/core.py", "W=tests; cd $W/..; rg BLIND src",
-                    "D=src; rg BLIND $D/..", "D=src\nrg BLIND ${D}", "A=src B=$A/impl; rg BLIND $B",
-                    "W=src; true && W=tests; rg BLIND $W", "W=src; if true; then W=tests; fi; rg BLIND $W",
-                    "W=src; (W=tests); rg BLIND $W", "W=tests; for W in src; do rg BLIND $W; done",
-                    "W=tests; W=$(pwd); rg BLIND $W", "W=tests; export W=src; bash -c 'rg BLIND $W'",
-                    "W=tests; bash -c 'rg BLIND $W'", "W=src bash -c 'rg BLIND $W'", "W=src; W=tests echo $(rg BLIND $W)",
-                    "W=tests; rg BLIND ${W:-tests}", "W=tests; rg BLIND '$W'", "W=tests; unset W; rg BLIND $W",
-                    "W=tests; eval W=src; rg BLIND $W", "W=tests; read W; rg BLIND $W", "W=src; f() { W=tests; }; rg BLIND $W",
-                    "W=src; function f { W=tests; }; rg BLIND $W", "W=src; echo x | W=tests; rg BLIND $W",
-                    "local W=tests; rg foo $W", "W=src; W=tests; rg foo $W", "W=tests; X=$W; rg foo $X",
-                    "W=tests; ( W=tests; rg foo $W )", "W=src; { W=tests; }; rg foo $W"):
-            with self.subTest(cmd=cmd):
-                self.assertTrue(self.hit("Bash", command=cmd))
-        for cmd in (f"W={w}/tests; grep -rn \"calibrate_checks\\|parallel\" $W | head -30; grep -n \"def test\" $W/test_parallel.py",
-                    f"W={w}/tests; grep -rn \"finalize(\" $W | grep -v \"def \"", "W=tests; rg foo $W",
-                    "T=tests; cd $T && rg foo .", "W=tests; grep -rn foo \"${W}\"", "OUT=$(mktemp); rg foo tests > $OUT",
-                    "D=tests; rg -n foo \"$D\"", "W=tests\nrg foo $W", "W=~/x; rg foo $W",
-                    "declare -r W=tests; rg foo $W", "W=tests; echo $(rg foo $W)",
-                    "export W=tests; bash -c 'rg foo $W'", "W=tests bash -c 'rg foo $W'",
-                    "W=tests; bash -c \"rg foo $W\"", "W=tests; cat <<EOF | bash\nrg foo $W\nEOF", "W=src; W=tests echo $(rg foo tests)",
-                    "W=tests; (rg foo $W)"):
-            with self.subTest(cmd=cmd):
-                self.assertIsNone(self.hit("Bash", command=cmd))
-
-    def test_a_variable_is_resolved_only_from_its_single_assignment(self):
+    def test_a_search_whose_path_is_a_variable_searches_the_tree(self):
         w = str(self.root)
         wide = blind.Scope(self.root, ["src/impl/core.py", "src/x.py"], ["src/**"])
         for scope in (self.scope, wide):
-            for cmd in ("W=src; { W=tests; } | cat; rg BLIND $W", "W=src; { W=tests; } & wait; rg BLIND $W",
-                        "W=tests; f() { rg BLIND $W; }; W=src; f", "W=tests; for i in 1 2; do rg BLIND $W; W=src; done",
+            for cmd in ("X=src; declare -n R=X; rg BLIND $R", "declare -l W=SRC; rg BLIND $W", "IFS=e; W=srcetests; rg BLIND $W",
+                        "(case a in a) ;; esac; W=tests); rg BLIND $W", "OLDPWD=tests; cd src && cd .. && rg BLIND $OLDPWD",
+                        "REPLY=tests; read <<< src; rg BLIND $REPLY", "_=tests; echo src; rg BLIND $_",
+                        "OPTARG=tests; getopts x: o -x src; rg BLIND $OPTARG", "W=xsrc; rg BLIND $W[2,4]",
+                        "W=src/impl; rg BLIND $W:h", "W=src; { W=tests; } | cat; rg BLIND $W",
+                        "W=src; { W=tests; } & wait; rg BLIND $W", "W=tests; f() { rg BLIND $W; }; W=src; f",
+                        "W=tests; for i in 1 2; do rg BLIND $W; W=src; done",
                         "W=tests; while true; do rg BLIND $W; W=src; [ -n \"$k\" ] && break; k=1; done",
-                        "W=src; (case a in a) ;; esac; W=tests); rg BLIND $W",
-                        "export W=tests; W=src bash <<EOF\nrg BLIND $W\nEOF", "W=tests; true | { W=src; }; rg BLIND $W",
-                        "W=tests; true | W=src; rg BLIND $W", "W=\"tests src\"; rg BLIND $W",
-                        "export W=tests; env -u W bash -c 'rg BLIND $W'", "export W=tests; env -i bash -c 'rg BLIND $W'",
-                        "export W=tests; sudo bash -c 'rg BLIND $W'", "W=tests; read W; rg BLIND $W",
-                        "W=tests; printf -v W src; rg BLIND $W", "W=tests; (( W = 1 )); rg BLIND $W",
-                        "W=tests; : ${W:=src}; rg BLIND $W", "W='tests'; let W=1; rg BLIND $W"):
+                        "W=src; (case a in a) ;; esac; W=tests); rg BLIND $W", "export W=tests; W=src bash <<EOF\nrg BLIND $W\nEOF",
+                        "W=tests; true | { W=src; }; rg BLIND $W", "W=tests; true | W=src; rg BLIND $W",
+                        "W=\"tests src\"; rg BLIND $W", "export W=tests; env -u W bash -c 'rg BLIND $W'",
+                        "export W=tests; env -i bash -c 'rg BLIND $W'", "W=tests; rg -n foo $W", "D=tests; rg -n foo \"$D\"",
+                        f"W={w}/tests; grep -rn foo $W"):
                 with self.subTest(cmd=cmd, blind=scope.blind):
                     self.assertTrue(blind.bash_hit(scope, cmd, w))
-            for cmd in ("W=tests; rg -n foo $W", f"W={w}/tests; grep -rn foo $W", "D=tests; rg -n foo \"$D\"",
-                        "export W=tests; bash -c 'rg foo $W'", "W=tests; for f in a b; do rg foo $W/$f; done",
-                        "W=tests; f() { rg foo $W; }; f"):
+            for cmd in ("W=tests; rg -n foo tests", "W=tests; rg -n foo tests/$f"):
                 with self.subTest(cmd=cmd, blind=scope.blind):
                     self.assertIsNone(blind.bash_hit(scope, cmd, w))
 
