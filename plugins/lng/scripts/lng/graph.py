@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -490,9 +491,33 @@ def record_tree_passes(rd, integ, head, adapter, results):
         save(rd / "tree-passes.json", seen)
 
 
+def check_tree(rd, integ, head):
+    """The run's own detached worktree at `head`, where merge and final run their checks. The integration worktree
+    is never written by a check, so edits there survive a merge or a final run. Ignored files (build caches, the
+    bootstrap's output) stay between uses."""
+    wt = Path(rd) / "check"
+    if (wt / ".git").exists() and git(wt, "checkout", "-q", "--force", "--detach", head).returncode == 0:
+        git(wt, "clean", "-fdq")
+        return wt
+    shutil.rmtree(wt, ignore_errors=True)
+    git(integ, "worktree", "prune")
+    r = git(integ, "worktree", "add", "--force", "--detach", str(wt), head)
+    if r.returncode:
+        raise SystemExit(f"could not make the check worktree {wt}: {r.stderr.strip()}")
+    return wt
+
+
+def drop_check_tree(rd, integ):
+    wt = Path(rd) / "check"
+    if wt.exists() and git(integ, "worktree", "remove", "--force", str(wt)).returncode:
+        shutil.rmtree(wt, ignore_errors=True)
+        git(integ, "worktree", "prune")
+
+
 def integration_checks(plan, rd, adapter, unit, files, head, log):
     integ = plan["integration_worktree"]
-    ctx = {"root": integ, "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
+    wt = check_tree(rd, integ, head)
+    ctx = {"root": str(wt), "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
     checks = [c for c in adapters.select_checks(adapter, files, (unit or {}).get("checks", []) if unit else
                                                 [c for u in plan["units"] for c in u.get("checks", [])],
                                                 final=unit is None)
@@ -507,8 +532,8 @@ def integration_checks(plan, rd, adapter, unit, files, head, log):
         record_tree_passes(rd, integ, head, adapter, results)
         return results, failure
     finally:
-        git(integ, "reset", "-q", "--hard", "HEAD")
-        git(integ, "clean", "-fdq")
+        git(wt, "reset", "-q", "--hard", head)
+        git(wt, "clean", "-fdq")
 
 
 def mergeable(rd, unit_id, v, approved_flag):
@@ -559,12 +584,11 @@ def cmd_merge(a):
     record_tree_passes(rd, integ, v["head"], adapter, v.get("checks"))
 
     def undo():
-        if out(integ, "rev-parse", "HEAD") == merged_at:
-            git(integ, "reset", "-q", "--hard", before)
-            git(integ, "clean", "-fdq")
-            return True
-        return False
+        return out(integ, "rev-parse", "HEAD") == merged_at and git(integ, "reset", "-q", "--keep", before).returncode == 0
 
+    if tree_of(integ, merged_at) == tree_of(integ, v["head"]):
+        return merged(a, rd, plan, state, st, unit, merged_at, v,
+                      note="the merged tree is the tree the gate checked; its checks are not repeated")
     try:
         results, failure = integration_checks(plan, rd, adapter, unit, files, merged_at,
                                               rd / "units" / f"{a.unit}.integration.log")
@@ -585,11 +609,19 @@ def cmd_merge(a):
                 "the merge is NOT undone, check the integration branch by hand", 4)
         print(f"{a.unit}: merge undone, {st['integration']['reason']}. Next: lng retry --run {a.run} --unit {a.unit}")
         return 5
+    return merged(a, rd, plan, state, st, unit, merged_at, v)
+
+
+def tree_of(root, commit):
+    return out(root, "rev-parse", f"{commit}^{{tree}}")
+
+
+def merged(a, rd, plan, state, st, unit, merged_at, v, note=None):
     st.update(status="merged", merge=merged_at, approved=bool(a.approved) or None)
     for t_id in handed_tests(plan, state["units"], unit):
         state["units"][t_id].update(status="merged", merge=merged_at)
     save(rd / "state.json", state)
-    print(f"{a.unit}: merged {merged_at[:12]}")
+    print(f"{a.unit}: merged {merged_at[:12]}" + (f" ({note})" if note else ""))
     for e in (v.get("mutation") or {}).get("equivalent") or []:
         print(f"  equivalent {e['id']}: {e['reason']}")
     return 0
@@ -657,6 +689,8 @@ def cmd_final(a):
         if measure_red and not failure:
             report["evidence"] = measure_red["reason"]
     save(rd / "final.json", report)
+    if report["verdict"] == "green":
+        drop_check_tree(rd, integ)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
     if failure and results[-1]["rc"] in ("bootstrap", "service"):
         what = ("the worktree could not be prepared, so no check ran" if results[-1]["rc"] == "bootstrap"
