@@ -37,6 +37,7 @@ Non-goals:
 | adapter | `.claude/lng.json` in the project: checks, lanes, runners, services, test settings. |
 | language profile (former pack) | Syntax and detection data for one language (Rust, Node, Python, ...): test masks, report format, comment and stub forms, load-error and declaration patterns, setup presets, mutation tool binding. A framework or engine (Unreal, ...) is not a profile: it is an example adapter in `docs/examples/`. |
 | runner | Where a check runs: `local`, `remote:ssh:<host>`, `remote:ci:<name>`, `manual`. |
+| advisor | A stronger model (Fable) that a worker or the orchestrator asks when work is stuck. It advises; it never changes a verdict (section 10.1). |
 
 ## 4. Architecture
 
@@ -49,7 +50,7 @@ Four layers. The core knows nothing about any stack.
 | Practice | the anti-pattern catalog and measures, the same for every project (section 13) | the plugin (`practice/`) plus the project layer |
 | Adapter | the project's checks and policy, as data | `.claude/lng.json` in the project repo |
 
-The model takes part in two places only: it proposes an adapter during setup (calibration then checks the proposal), and it splits work into units (`lng plan` then validates the graph). Everything else is a program.
+The model takes part in three places only: it proposes an adapter during setup (calibration then checks the proposal), it splits work into units (`lng plan` then validates the graph), and a stronger model advises a worker that is stuck (section 10.1). Advice changes no verdict: the gate decides as before. Everything else is a program.
 
 ### 4.1 Plugin layout
 
@@ -63,13 +64,16 @@ The repository `~/Projects/lng` is a local marketplace that holds one plugin:
   docs/examples/unreal.lng.json     example adapter for an Unreal project (not a profile)
   plugins/lng/
     .claude-plugin/plugin.json      {"name": "lng", "version": ...}
-    hooks/hooks.json                SubagentStop "^lng:(worker|test-author)$" → lng gate; no hooks on every tool call
+    hooks/hooks.json                SubagentStop "^lng:(worker|test-author)$" → lng gate, "^lng:advisor$" → lng advised;
+                                    no hooks on every tool call
     agents/worker.md                lng:worker — implements one unit; isolation: worktree
     agents/test-author.md           lng:test-author — writes tests for one unit, never sees its implementation
+    agents/advisor.md               lng:advisor — reads one red or blocked verdict and advises; model: fable, read-only
     skills/graph/SKILL.md           /lng:graph — orchestrator
     skills/setup/SKILL.md           /lng:setup — detect, calibrate, write the adapter
     bin/lng                         on the Bash PATH while the plugin is enabled; runs scripts/lng_cli.py
-    scripts/lng/                    CLI: gate, plan, next, started, collect, merge, retry, approve, evidence, final, lesson, status, adapter
+    scripts/lng/                    CLI: gate, plan, next, started, collect, merge, retry, approve, evidence, final, lesson, status, adapter,
+                                    advise, advised, advisor
     packs/<language>/setup.json     language profile, detection: markers, command forms, check presets, lanes, test masks
     packs/<language>/tests.json     language profile, syntax: report format, stub, comment and declaration forms,
                                     load-error patterns, parser capability, mutation binding (and, until ticket 19, static rules)
@@ -135,6 +139,7 @@ Rules:
 - `covers` names other checks this one includes (a full suite covers the smoke suite). When both are selected, the covered ones are dropped.
 - A `final` check runs once per run, in `lng final`, on the whole diff of the run. The gate and `lng merge` do not run it, and drop it before `covers` is applied, so a final full suite that covers the smoke suite still leaves the smoke suite to every unit. It is for checks too long to repeat per unit (a full suite, a cook, long sweeps). A final check runs locally: `lng final` has no remote or manual step. `lng adapter check` warns when files of a final check have no gate check, since units that change them would merge unchecked. A check that is not final cannot `covers` a final one.
 - `parallel: N` lets the gate, `lng recheck`, `lng merge` and `lng final` run up to N selected checks at once. Only the adapter's local checks that are not `heavy` and need no service run this way; the others, and the checks a unit brings from the plan, run one at a time after them, as before. The first red kills the checks still running, so a cheap red still returns at once; a killed check has no result. Without the key, checks run one at a time. Only calibration sets the key, after the checks passed while running together; a `parallel` written into the proposal by hand does not survive it.
+- `advisor: false` turns the advisor's part of the graph off (section 10.1): no advice is required before the last attempt, and `lng collect` prints what it printed before the advisor existed. The key is absent by default, which means on. It takes no other value: the advisor is always Fable.
 - A check that can split its own work (shards, worker processes) does that inside its command, and stays one check with one exit code. lng does not split a check: it cannot prove that the parts together are the whole.
 - `bootstrap` prepares a fresh worktree (for example `npm ci`, `uv sync`). Build caches are shared through the adapter's `env`.
 
@@ -178,7 +183,7 @@ Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
 
 1. Find the contract through the line `LNG-UNIT: <path>` in the worker's first message. No line, or a different agent type → skip, and record the skip in `gate.log`.
 2. The worker still has background tasks → skip (interim stop).
-3. The worker's last message starts with `BLOCKED` → verdict `blocked`, let it stop.
+3. The worker's last message starts with `BLOCKED` → verdict `blocked`, let it stop. The answer comes through the advisor (section 10.1).
 4. Structure checks, no model:
    - the work is in the worker's own worktree, not the integration checkout;
    - HEAD contains the contract's base;
@@ -189,7 +194,7 @@ Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
    Then the practice step (section 13.5): new anti-pattern findings against the base and the measures marked `gate`.
 6. Test integrity for the unit's mode (section 9).
 7. Checks selected by the adapter, through their runners.
-8. Red → `{"decision":"block","reason":...}` in the fixed `UNIT / VERDICT / REASON / EVIDENCE / SCOPE` form. A background worker that already handed back does not continue on the block alone (live probe, 2026-11-25: the text lands in its transcript after the handback): `collect` prints the same text and the orchestrator sends it with `SendMessage`. Third red → `exhausted`: the plan is wrong, not the code.
+8. Red → `{"decision":"block","reason":...}` in the fixed `UNIT / VERDICT / REASON / EVIDENCE / SCOPE` form. A background worker that already handed back does not continue on the block alone (live probe, 2026-11-25: the text lands in its transcript after the handback): `collect` prints the same text and the orchestrator sends it with `SendMessage`. The second red is the exception: the hook does not block, and the return waits for the advisor's entry (section 10.1). Third red → `exhausted`: the plan is wrong, not the code.
 9. Write the verdict with the SHA of the checked commit. Only that commit is ever merged.
 
 ## 9. Test integrity
@@ -322,12 +327,45 @@ Rules:
 - `lng final` runs the selected checks on the whole diff of the run, the `final` ones included. The person's one step at the end is approving the merge.
 - A red `lng final` names the failed check and prints its evidence. Merged units are not reopened: the fix is a new unit in the plan, with an edge from each merged implementation unit whose files it edits (`lng plan`, `lng next`), and `lng final` runs again. The fix takes no edge from a tests unit: that edge would freeze the tests the fix may have to change. A bootstrap that fails in `lng final`, or a service that does not start there, is the environment and needs no unit. Passes of `pure` checks are kept, so the second run repeats only what the fix touched.
 
+### 10.1 Advisor
+
+`lng next` puts workers on Opus or Sonnet. A stronger model, Fable, advises them. Advice changes no verdict: the gate decides as before, and a green is green whatever the advice said. The advisor is always Fable; the adapter can only turn its part off (`"advisor": false`).
+
+The advisor takes part in three places.
+
+**1. Inside the worker's own turn.** Claude Code has an `advisor` tool. It is off until the person sets `"advisorModel": "fable"` in the settings, types `/advisor fable`, or starts `claude --advisor fable`; subagents inherit it. It takes no arguments and forwards the caller's own transcript, so a test author shows the advisor nothing it has not already seen.
+- Both agent prompts say: when you have a tool named `advisor`, call it when two readings of the contract differ, after a red return before you change the approach, and before you stop with `BLOCKED`; at most three calls per unit, because each call sends the whole transcript. Without the tool, work as before.
+- `lng advisor status --root <root>` prints one line: the advisor model the settings name, or how to turn it on. It reads `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, then `.claude/settings.local.json` and `.claude/settings.json` in the project, then `settings.json` in the user's Claude directory. It cannot see a session's `/advisor`, so the line says so, and it never blocks. `/lng:setup` and step 0 of `/lng:graph` run it.
+- This part is a rule in a prompt. Nothing checks that a worker called the tool.
+
+**2. A question the worker cannot resolve.** The worker stops with `BLOCKED`, the verdict is `blocked`, and no attempt is spent (section 8). `lng collect` prints the question and the `lng advise` command instead of asking the orchestrator to answer. With the advisor's entry, `lng collect` prints the answer between two lines for `SendMessage`, then `lng started`. When the advice starts with `ASK THE PERSON`, `lng collect` says that the question goes to the person and prints the advisor's wording of it.
+
+**3. Before the last attempt.** A unit has three attempts. The red of the second one needs the advisor's entry before the return reaches the worker. This part is enforced by the program:
+- The stop hook does not answer that red with `decision: block`, so the return text reaches the worker on no path before the entry exists. This also holds for a stop that repeats the same head within seconds.
+- `lng collect` and `lng recheck` print the `lng advise` command instead of the return text. With the entry, `lng collect` prints the return text, then `ADVICE` and the advisor's text when the entry is `given`, or one line that says no advice came and why.
+- When the worker reaches the gate again while that red still has no entry (someone relayed the return by hand), a new red does not spend the last attempt: the attempt stays the second, and the new red needs an entry in turn. A green is green.
+
+Mechanics of parts 2 and 3:
+- `lng advise --run R --unit U` works on the unit's current verdict when it is `red` or `blocked`, on any attempt; only the second red requires it. It writes `units/<id>.advice-request.json` and prints the start parameters the way `lng next` does: `subagent_type: "lng:advisor"`, `model: "fable"`, a description, and a prompt whose first line is `LNG-ADVISE: <request path>`. The request names the verdict it is for (attempt, `at`, head, kind), the contract, the verdict file, the worker's worktree and the logs of the failed checks.
+- `lng:advisor` (`agents/advisor.md`, `model: fable`) only reads: the request, the contract, the verdict, the logs, and `git diff <base>..<head>` in the worker's worktree. Its last message is the advice: what is wrong and what to do next inside the unit's scope, in at most 40 lines; or one line `ASK THE PERSON: <question>` when only a person can decide.
+- A second `SubagentStop` hook, on `^lng:advisor$`, runs `lng advised`. It finds the request through the `LNG-ADVISE` line, checks that the unit's verdict is still the one the request names, and appends an entry to `units/<id>.advice.json`: `for` (attempt, `at`, head, verdict), `status`, `model`, `text`, `at`, `agent_id`. It is not the gate: it writes no verdict, spends no attempt, and always lets the advisor stop. An advisor that stops for a verdict that has changed meanwhile leaves no entry.
+- `status` is one of:
+  - `given`: the text is the advisor's last message, cut at 6000 characters;
+  - `rejected`: the advisor's transcript names a model that is not Fable, or the advisor of a tests unit read a blind path. The text is not stored and never relayed;
+  - `skipped`: `lng advise --run R --unit U --skip "<reason>"`, for an advisor that cannot run here (the platform, the credits). The reason is required and is kept.
+- The model is read from the advisor's transcript, where every answer carries the model id. A transcript without a readable id gives `model: "unknown"`, and the entry is still `given`: the final report shows it.
+- An entry answers one verdict: it matches by attempt, `at` and head. A later verdict needs its own entry, so advice for an older head is never relayed. The latest matching entry counts, and every status releases the return: an advisor that is unavailable, fails or is rejected never leaves a unit stuck. Entries are kept for the whole run, across `lng retry`.
+- Tests units: the advisor must not carry the implementation to the test author. Its request holds only that unit's contract and verdict, its prompt lists the blind paths, and `lng advised` runs the blind-path audit of section 9.6 on the advisor's transcript. A hit makes the entry `rejected`.
+- `lng final` lists every entry in `final.json` under `advice` and prints one line per entry: unit, attempt, verdict, status, model, and the reason of a `skipped` or `rejected` one.
+- With `"advisor": false` nothing above applies: the hook blocks on every red, and `lng collect` prints the return text and the old `blocked` line. `lng advise` then says the advisor is off.
+
 ## 11. State
 
 `~/.cache/lng/runs/<run>/`:
 - `plan.json`, `state.json`;
 - `units/<id>.json` (contract, read-only), `<id>.verdict.json`, `<id>.attempts`;
 - `<id>.approval.json` (tests approval);
+- `<id>.advice-request.json`, `<id>.advice.json` (the advisor's entries, section 10.1);
 - logs, `final.json`.
 
 Machine-wide: `~/.cache/lng/heavy.lock`, `~/.cache/lng/gate.log`. Nothing is written into the project except the adapter, the lessons file and commits.
@@ -508,3 +546,4 @@ As built (ticket 19):
 | 24 | Time budget for new tests (9.9): `tests.budget`, per-test times from junit, the second run before red, `skipped` without times, the return to `T` in a split, the budget in the contract and both agent prompts | — | a new test over `test` is red and names the test; a slow test that existed at the base is not; an overrun in one run only is green; with the `unittest` report `test` is `skipped` and `run` is judged |
 | 25 | Setup in one pass: calibration places checks by measured time (`heavy`, `final`, `defer`), the report shows time and place, the skill asks only about services and the network; the Unreal example gets a final full suite | 23 | on a fixture repo: a long check with a faster one on its paths becomes final, one without stays at the gate, the longest gate checks are deferred until the rest fit the hook; thresholds are arguments |
 | 26 | Parallel checks: adapter `parallel`, concurrent run of local light checks without services in the gate, merge and final, kill of the siblings on the first red, results in adapter order with the failed check last; calibration proves it with a concurrent second run | 25 | two sleeping checks finish in about the time of one; a red check ends a longer sibling early; checks that fail only together leave `parallel` off; a check that fails twice is flaky |
+| 27 | Advisor (10.1): `advisor` rules in both agent prompts and `lng advisor status`; `lng:advisor` on Fable, `lng advise`, the `lng advised` stop hook and `units/<id>.advice.json`; the second red waits for an entry in the hook, `lng collect` and `lng recheck`; `blocked` is answered through the advisor; blind audit for tests units; adapter `advisor: false`; the entries in `lng final` | — | the hook does not block on the second red and `lng collect` withholds the return until an entry exists; an entry for another attempt or head does not release it; a red without an entry does not spend the last attempt; advice from a model that is not Fable, or from an advisor that read a blind path, is `rejected` and not relayed; `--skip` releases the return and keeps the reason; with `advisor: false` every output is as before; `final.json` lists the entries |
