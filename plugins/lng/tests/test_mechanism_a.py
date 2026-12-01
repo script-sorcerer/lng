@@ -322,9 +322,28 @@ class BlindPathTest(unittest.TestCase):
 
     def test_an_allowed_file_is_no_blind_read(self):
         path = str(self.root / "src/impl/core.py")
+        bash = lambda cmd: blind.hit(self.scope, "Bash", {"command": cmd}, allowed=[path])
         self.assertIsNone(blind.hit(self.scope, "Read", {"file_path": path}, allowed=[path]))
-        self.assertIsNone(blind.hit(self.scope, "Bash", {"command": f"cat {path}"}, allowed=[path]))
         self.assertTrue(blind.hit(self.scope, "Read", {"file_path": path}))
+        for cmd in (f"cat {path}", f"cat {path} {self.root}/tests/x.py"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(bash(cmd))
+        for cmd in (f"cat {path}.orig", f"cat {path}~", f"cat {path}*", f"cat {path}.orig {path}"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(bash(cmd))
+
+    def test_option_values_env_split_strings_and_pathspec_magic(self):
+        w = str(self.root)
+        for cmd in ("git grep -e BLIND -n HEAD~1:src", "git grep -e BLIND -o HEAD~1:src",
+                    "env -S 'git log -p'", "env --split-string='git log -p'",
+                    "git diff HEAD~1 -- ':(icase)SRC'", "git --icase-pathspecs diff HEAD~1 -- SRC",
+                    "git diff HEAD~1 -- ':(glob)src/**'", "git diff HEAD~1 -- ':(attr:x)src'"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in (f"git -C {w} log --oneline --grep 'feat:src' -- tests", f"git -C {w} grep 'x:src/impl' -- tests",
+                    f"git -C {w} log -n 3 --oneline", f"git -C {w} diff -- ':(glob)tests/**'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
 
     def test_other_tools_and_transcripts(self):
         self.assertIn("can be audited", self.hit("mcp__codebase-memory-mcp__get_code_snippet", qualified_name="impl.parse"))

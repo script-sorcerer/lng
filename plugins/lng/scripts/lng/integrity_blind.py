@@ -23,10 +23,7 @@ FILTERS = {"-g", "--glob", "-name", "-iname", "--include"}
 COPIERS = {"cp", "rsync", "tar", "zip", "ditto", "scp", "cpio"}
 GIT_CONTENT = {"log", "whatchanged", "show", "diff", "archive", "stash-show"}
 GIT_REV_READERS = GIT_CONTENT | {"cat-file", "grep"}
-GIT_OPTION_VALUED = {"--grep", "--author", "--committer", "-n", "--max-count", "--skip", "--since", "--until",
-                     "--after", "--before", "-S", "-G", "--format", "--pretty", "-L", "-O", "--output", "-e",
-                     "--date", "--decorate-refs", "--decorate-refs-exclude", "--encoding", "--prefix", "-o",
-                     "--remote", "--exec", "--max-depth", "-f", "--src-prefix", "--dst-prefix", "--relative"}
+GIT_TEXT_VALUED = {"--grep", "--author", "--committer", "-S", "-G", "-e", "-f", "--format", "--pretty", "--date"}
 TOP_PATHSPEC = re.compile(r"^:(?:/|\(([^)]*)\))(.*)$")
 NO_PATCH = {"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--shortstat", "--numstat", "--summary",
             "--oneline", "--format", "--pretty"}
@@ -202,7 +199,7 @@ def git_globals(words, cwd, root):
         elif name == "--git-dir":
             extra.append(root)
     dirs = [here] + [physical(t, here) for t in trees] + extra
-    return ["git"] + words[i:], list(dict.fromkeys(dirs))
+    return ["git"] + words[i:], list(dict.fromkeys(dirs)), "--icase-pathspecs" in words[1:i]
 
 
 def xargs_command(words):
@@ -216,6 +213,13 @@ def xargs_command(words):
         else:
             kept.append(w)
     return kept
+
+
+def split_words(text):
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def unwrap(words, cwd):
@@ -232,6 +236,13 @@ def unwrap(words, cwd):
         if w == "--":
             i += 1
             break
+        if name == "env" and (option == "--split-string" or option.startswith("-S")):
+            if joined is not None or option not in ("-S", "--split-string"):
+                value, used = (joined if joined is not None else option[2:]), 1
+            else:
+                value, used = (words[i + 1] if i + 1 < len(words) else ""), 2
+            words = words[:i] + split_words(value) + words[i + used:]
+            continue
         if option in valued and joined is None and i + 1 < len(words):
             value, i = words[i + 1], i + 2
         elif w.startswith("-") or (name == "env" and re.match(r"^\w+=", w)):
@@ -246,23 +257,23 @@ def unwrap(words, cwd):
 
 
 def program(words, cwd, root=None):
-    """The command's words with env assignments, wrappers and git's global options dropped, and the directories
-    its relative paths are read against."""
+    """The command's words with env assignments, wrappers and git's global options dropped, the directories its
+    relative paths are read against, and whether git folds the case of pathspecs."""
     git_env = any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words)
     words = [w for w in words if not re.match(r"^\w+=", w)]
     while words and os.path.basename(words[0]) in WRAPPERS:
         git_env |= any(re.match(r"^GIT_(DIR|WORK_TREE)=", w) for w in words[1:])
         words, cwd = unwrap(words, cwd)
-    dirs = [cwd]
+    dirs, icase = [cwd], False
     if words and os.path.basename(words[0]) == "git":
-        words, dirs = git_globals(words, cwd, root or cwd)
+        words, dirs, icase = git_globals(words, cwd, root or cwd)
         if git_env and root:
             dirs = list(dict.fromkeys(dirs + [root]))
     if len(words) > 2 and words[0] == "git" and words[1:3] == ["stash", "show"]:
-        return ["git-stash-show"] + words[3:], dirs
+        return ["git-stash-show"] + words[3:], dirs, icase
     if len(words) > 1 and words[0] == "git" and (words[1] == "grep" or words[1] in GIT_CONTENT):
-        return [f"git-{words[1]}"] + words[2:], dirs
-    return words, dirs
+        return [f"git-{words[1]}"] + words[2:], dirs, icase
+    return words, dirs, icase
 
 
 def git_positionals(words):
@@ -280,15 +291,24 @@ def git_positionals(words):
         elif w == "--":
             break
         elif w.startswith("-"):
-            skip = w in GIT_OPTION_VALUED
+            skip = w in GIT_TEXT_VALUED
         else:
             found.append(w)
     return found
 
 
+def rev_words(words):
+    """The positional words that may be `<rev>:<path>`: a `git grep` without `-e` or `-f` drops its pattern."""
+    found = git_positionals(words)
+    grep = words[0] == "git-grep" or words[:2] == ["git", "grep"]
+    if grep and found and not any(w in ("-e", "-f", "--regexp", "--file") for w in words):
+        return found[1:]
+    return found
+
+
 def rev_path_hit(scope, words):
     """`<rev>:<path>` names a path from the repository top, wherever the command runs."""
-    for w in git_positionals(words):
+    for w in rev_words(words):
         m = REV_PATH.match(w)
         if m:
             where = absolute(m.group(1), scope.root)
@@ -298,12 +318,13 @@ def rev_path_hit(scope, words):
     return None
 
 
-def top_path(word):
-    """The path of a pathspec that is relative to the repository top (`:/src`, `:(top)src`), else None."""
+def magic(word):
+    """`(path, top, icase)` of a pathspec with magic (`:/src`, `:(top,glob)src`, `:(attr:x)src`), else None."""
     m = TOP_PATHSPEC.match(word)
-    if not m or (m.group(1) is not None and "top" not in m.group(1).split(",")):
+    if not m:
         return None
-    return m.group(2) or "."
+    names = [] if m.group(1) is None else [n.split(":", 1)[0].strip() for n in m.group(1).split(",")]
+    return m.group(2) or ".", m.group(1) is None or "top" in names, "icase" in names
 
 
 def searched(words):
@@ -322,7 +343,7 @@ def searched(words):
         if "--" in args:
             return [(x, None) for x in args[args.index("--") + 1:]] or ("**", None)
         revs = [x for x in args if not x.startswith("-")]
-        tops = [x for x in revs if top_path(x) is not None]
+        tops = [x for x in revs if magic(x)]
         if tops:
             return [(x, None) for x in tops]
         return None if revs and all(":" in x for x in revs) else ("**", None)
@@ -355,40 +376,60 @@ def searched(words):
 def bash_hit(scope, command, cwd, allowed=()):
     home = os.path.expanduser("~")
     command = COMMIT_MESSAGE.sub(r"\1''", command)
-    for path in allowed:
-        command = command.replace(path, "")
-    for h in scope.hidden:
-        if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", command):
-            return h
     for words in commands(command, home, cwd):
-        words, dirs = program(words, cwd, scope.root)
+        for w in words:
+            if absolute(w, cwd) in allowed:
+                continue
+            for h in scope.hidden:
+                if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", w):
+                    return h
+        words, dirs, icase = program(words, cwd, scope.root)
         if not words:
             continue
         if words[0] == "cd" and len(words) > 1:
             cwd = absolute(words[1], cwd)
             continue
+        if icase and scope.hidden and words[0].startswith("git-") and searched(words) is not None:
+            return scope.hidden[0]
         found = (words[0].startswith("git") and rev_path_hit(scope, words)) or next(
-            (f for here in dirs for f in [words_hit(scope, words, here)] if f), None)
+            (f for here in dirs for f in [words_hit(scope, words, here, allowed)] if f), None)
         if found:
             return found
     return None
 
 
-def words_hit(scope, words, here):
-    """The first blind path one command reaches when its relative paths are read against `here`."""
+def pathspec_hit(scope, word, here):
+    """A pathspec with magic, read from where it points; one that folds case cannot be compared, so it is a hit."""
+    path, top, icase = magic(word)
+    if icase:
+        return scope.hidden[0] if scope.hidden else None
+    base = scope.root if top else here
+    where = absolute(path, base)
+    return scope.read(path, base) or scope.area(area_masks(where), where)
+
+
+def words_hit(scope, words, here, allowed=()):
+    """The first blind path one command reaches when its relative paths are read against `here`; a word that is
+    exactly an allowed file is skipped."""
+    words = words[:1] + [w for w in words[1:] if absolute(w, here) not in allowed]
     areas = searched(words)
     for where, pattern in ([] if areas is None else [("**", None)] if areas == ("**", None) else areas):
-        base, where = (scope.root, top_path(where)) if top_path(where) is not None else (here, where)
+        if magic(where):
+            found = pathspec_hit(scope, where, here)
+            if found:
+                return found
+            continue
+        base = here
         found = scope.area(["**"], base) if where == "**" else scope.area(
             area_masks(absolute(where, base), pattern), absolute(where, base))
         if found:
             return found
     for w in words[1:]:
-        top = top_path(w)
-        if top is not None:
-            found = scope.read(top, scope.root)
+        if magic(w):
+            found = pathspec_hit(scope, w, here)
             if found:
                 return found
+            continue
         for part in [w] + PARTS.split(w):
             if not part or part.startswith("-") or part in (".", "/"):
                 continue

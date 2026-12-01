@@ -41,38 +41,40 @@ def transcript_unit(path, pattern=UNIT_RE):
 
 def said_in_order(path):
     """`(kind, text)` for each non-empty assistant text block and `SubagentHandback` message, in transcript order."""
-    if not path or not Path(path).exists():
+    if not path:
         return []
     said = []
-    with open(path, errors="ignore") as f:
-        for line in f:
-            try:
-                m = json.loads(line).get("message") or {}
-            except (ValueError, AttributeError):
+    try:
+        with open(path, errors="ignore") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    for line in lines:
+        try:
+            m = json.loads(line).get("message") or {}
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        content = m.get("content")
+        for b in [{"type": "text", "text": content}] if isinstance(content, str) else content or []:
+            if not isinstance(b, dict):
                 continue
-            if not isinstance(m, dict) or m.get("role") != "assistant":
-                continue
-            content = m.get("content")
-            for b in [{"type": "text", "text": content}] if isinstance(content, str) else content or []:
-                if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
-                    said.append(("text", b["text"]))
-                elif b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
-                    message = b.get("input", {}).get("message") if isinstance(b.get("input"), dict) else None
-                    if isinstance(message, str) and message.strip():
-                        said.append(("handback", message))
+            if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                said.append(("text", b["text"]))
+            elif b.get("type") == "tool_use" and b.get("name") == "SubagentHandback":
+                message = b.get("input", {}).get("message") if isinstance(b.get("input"), dict) else None
+                if isinstance(message, str) and message.strip():
+                    said.append(("handback", message))
     return said
 
 
 def last_word(event):
-    """The agent's last word: whichever came later in its transcript, a hand-back message or a text block; the
-    payload's `last_assistant_message` instead when the transcript does not hold that text yet."""
+    """The agent's last word: the later of its transcript's last text block and last hand-back message; the
+    payload's `last_assistant_message` only when the transcript gives neither."""
     said = said_in_order(event.get("agent_transcript_path"))
     payload = event.get("last_assistant_message")
-    if isinstance(payload, str) and payload.strip() and payload.strip() not in {t.strip() for kind, t in said if kind == "text"}:
-        return payload.strip()
-    return said[-1][1].strip() if said else ""
+    return (said[-1][1] if said else payload if isinstance(payload, str) else "").strip()
 
 
 def own_background(event):

@@ -183,7 +183,7 @@ Registered as `SubagentStop` for `lng:worker` and `lng:test-author`. Steps:
 
 1. Find the contract through the line `LNG-UNIT: <path>` in the worker's first message. No line, or a different agent type → skip, and record the skip in `gate.log`.
 2. The worker still has background tasks → skip (interim stop).
-3. The worker's last word starts with `BLOCKED` → verdict `blocked`, let it stop. The last word is whichever came later in the agent's transcript: a non-empty text block, or the non-empty `message` of a `SubagentHandback` tool call (the desktop app delivers the final report that way). So a hand-back from an earlier stop never outranks what a resumed agent says later. The stop event's `last_assistant_message` is the last word instead when it is not empty and is not one of the transcript's text blocks (the transcript lags behind the stop). The answer comes through the advisor (section 10.1).
+3. The worker's last word starts with `BLOCKED` → verdict `blocked`, let it stop. The last word is the later of the transcript's last non-empty assistant text block and last non-empty `message` of a `SubagentHandback` tool call (the desktop app delivers the final report that way); the stop event's `last_assistant_message` counts only when the transcript gives neither. The answer comes through the advisor (section 10.1).
 4. Structure checks, no model:
    - the work is in the worker's own worktree, not the integration checkout;
    - HEAD contains the contract's base;
@@ -293,7 +293,7 @@ Known gaps, found by a red team and left open on purpose:
 - The suite at the base runs at every gate that runs tests. For a slow suite, `tests.compare_suite: false` turns that off, and with it the check for tests that vanish from unchanged files.
 - The hook timeout is 3600 s. A gate that waits for the heavy lock and runs long checks, red first and mutations can pass it; then there is no verdict, `collect` says `no-verdict` and nothing merges.
 - Test runs use a tree without `.git`. A suite that needs git sets `tests.git: true`, and a test can then tell the red-first graft from the head.
-- The blind-path audit reads git's global options, but not aliases: `git -c alias.x=show x HEAD:<blind path>` is not seen as a read. Nor does it fold case: with `--icase-pathspecs`, a blind path written in other case is not seen.
+- The blind-path audit reads git's global options, but not aliases: `git -c alias.x=show x HEAD:<blind path>` is not seen as a read.
 
 ### 9.9 Time budget for new tests
 

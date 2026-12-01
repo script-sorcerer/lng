@@ -10,6 +10,7 @@ from test_integrity import GateCase, test_module
 sys.path.insert(0, str(CLI.parent))
 from lng import adapter as adapters  # noqa: E402
 from lng import advice  # noqa: E402
+from lng import gate  # noqa: E402
 from lng import integrity_blind as blind  # noqa: E402
 from lng import practice_ledger as ledger  # noqa: E402
 from lng.common import MAX_ATTEMPTS  # noqa: E402
@@ -464,32 +465,35 @@ class HandbackTest(AdvisorCase):
         return self.f.verdict("a")["verdict"]
 
     def test_an_earlier_stops_handback_blocked_is_not_the_last_word(self):
-        for payload in ("", "DONE a"):
+        for payload in ("", "DONE a", "BLOCKED a: which db?", "BLOCKED a: not in the transcript"):
             with self.subTest(payload=payload):
                 self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_BLOCKED), payload), "red")
 
     def test_a_later_text_blocked_beats_an_earlier_stops_handback_done(self):
-        for payload in ("", "BLOCKED a: cannot"):
+        for payload in ("", "BLOCKED a: cannot", "DONE a", "DONE a: not in the transcript"):
             with self.subTest(payload=payload):
                 self.assertEqual(self.gate_with(self.stale("claude-sonnet-5-5", STALE_DONE), payload), "blocked")
 
-    def test_a_handback_after_a_text_in_one_stop_wins_over_the_payloads_copy_of_that_text(self):
+    def test_a_handback_after_a_text_in_one_stop_wins(self):
         entries = [said("claude-sonnet-5-5", "DONE a"), handed("claude-sonnet-5-5", "BLOCKED a: which file?")]
         self.assertEqual(self.gate_with(entries, "DONE a"), "blocked")
 
-    def test_a_payload_text_the_transcript_lacks_beats_an_older_handback(self):
-        entries = [handed("claude-sonnet-5-5", "BLOCKED a: which db?"), answered(), told("Use sqlite.")]
-        self.assertEqual(self.gate_with(entries, "DONE a"), "red")
+    def test_the_payload_counts_only_when_the_transcript_has_no_word(self):
+        self.assertEqual(self.gate_with([told("Use sqlite.")], "BLOCKED a: which db?"), "blocked")
+        self.assertEqual(gate.last_word({"agent_transcript_path": str(self.f.tmp / "missing.jsonl"),
+                                         "last_assistant_message": " DONE a "}), "DONE a")
+        self.assertEqual(gate.last_word({"last_assistant_message": "DONE a"}), "DONE a")
 
     def test_the_advisors_last_word_across_stops(self):
         self.reds(2)
         params = self.advise()
         cases = [(self.stale(FABLE, STALE_BLOCKED), "", "DONE a"),
-                 (self.stale(FABLE, STALE_BLOCKED), "DONE a", "DONE a"),
+                 (self.stale(FABLE, STALE_BLOCKED), "BLOCKED a: which db?", "DONE a"),
                  (self.stale(FABLE, STALE_DONE), "", "BLOCKED a: cannot"),
-                 (self.stale(FABLE, STALE_DONE), "BLOCKED a: cannot", "BLOCKED a: cannot"),
+                 (self.stale(FABLE, STALE_DONE), "DONE a", "BLOCKED a: cannot"),
                  ([said(FABLE, "a draft"), handed(FABLE, "Restore src/a.txt.")], "a draft", "Restore src/a.txt."),
-                 ([handed(FABLE, "old advice"), answered(), told("look again")], "new advice", "new advice")]
+                 ([handed(FABLE, "old advice"), answered(), told("look again")], "new advice", "old advice"),
+                 ([told("look again")], "new advice", "new advice")]
         for entries, payload, text in cases:
             with self.subTest(entries=entries, payload=payload):
                 self.advised(params, *entries, last=payload)
