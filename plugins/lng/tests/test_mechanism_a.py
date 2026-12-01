@@ -556,6 +556,31 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_literal_heads_of_expanding_paths(self):
+        for cmd in ("rg BLIND src/$d", "cd src/$d && rg BLIND .", 'git diff HEAD~1 -- "src/impl/$f"',
+                    "rg BLIND src/impl/$(echo x)", 'rg foo "$f"', "rg foo $(git ls-files tests)",
+                    "for f in a b; do rg BLIND \"src/$f\"; done"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("rg foo tests/$f", 'git diff HEAD~1 -- "tests/$f"', "cd tests/$d && rg foo .",
+                    'for f in a b; do rg foo "tests/$f"; done', "rg foo $W/tests", "rg foo tests/unit/$d/x",
+                    "cd tests/$d\nrg foo ."):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_shell_keywords_before_a_command(self):
+        for cmd in ("for x in 1; do git log -p; done", "if true; then git log -p; fi", "while read f; do rg BLIND; done",
+                    "! git log -p", "{ git log -p; }", "if ! git log -p; then :; fi", "until git log -p; do :; done",
+                    "if false; then :; elif git log -p; then :; fi", "if false; then :; else git log -p; fi"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ('for f in tests/*.py; do python3 -m py_compile "$f"; done',
+                    "if git diff --quiet HEAD~1 -- tests; then echo same; fi",
+                    'while read f; do echo "$f"; done < tests/list.txt', "if [ -f tests/a.py ]; then cat tests/a.py; fi",
+                    "{ rg foo tests; }", "case x in a) echo a;; esac"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
     def test_a_heredoc_commit_message_is_prose(self):
         message = "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\""
         for text in ("test: cover the parser in src/impl", "test: cover src/impl/", "test: cover src/impl/*.py",

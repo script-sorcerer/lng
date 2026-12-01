@@ -45,6 +45,7 @@ WRAPPER_VALUED = {"env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-strin
                   "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"}}
 WRAPPER_ASSIGNMENTS = {"env", "sudo", "time"}
 SHELLS = {"bash", "sh", "zsh", "dash"}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{"}
 SHELL_VALUED = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
 HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|([^\s;&|<>()'\"]+))")
 NESTING = 4
@@ -651,6 +652,14 @@ def searched(words, dirs=()):
     return [(p, pattern) for p in [p for p, _ in paths] or ["."]]
 
 
+def literal_head(word):
+    """The literal directory before the first component of a word that expands (`tests` for `tests/$f`, `/abs` for
+    `/abs/$x`), or an empty string when the first component expands."""
+    parts = word.split("/")
+    first = next((k for k, p in enumerate(parts) if EXPANSION.search(p)), 0)
+    return "/".join(parts[:first]) or ("/" if first else "")
+
+
 def literal_tail(word):
     """The literal path after the last component of a word that holds `$`, a backtick or parentheses (`$W/src` is
     `src`, `$(pwd)` is empty)."""
@@ -661,10 +670,14 @@ def literal_tail(word):
 
 def changed_directories(target, cwds, root):
     """The directories `cd target` may lead to from each of `cwds`: a target that expands (`$W/src`,
-    `$(git rev-parse --show-toplevel)`) is read as its literal tail from each of them and from the scope's root,
-    keeping those that exist, or all of them and the root when none does."""
+    `$(git rev-parse --show-toplevel)`) is read as its literal head from each of them when it has one, else as its
+    literal tail from each of them and from the scope's root, keeping those that exist, or all of them and the root
+    when none does."""
     if not EXPANSION.search(target):
         return list(dict.fromkeys(absolute(target, c) for c in cwds))
+    head = literal_head(target)
+    if head:
+        return list(dict.fromkeys(absolute(head, c) for c in cwds))
     tail = literal_tail(target)
     found = list(dict.fromkeys(absolute(tail or ".", c) for c in cwds + [root]))
     return [d for d in found if os.path.isdir(d)] or list(dict.fromkeys(found + cwds + [root]))
@@ -692,7 +705,8 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
     text of a live substitution in a word and the string of a shell's `-c` (or, without one, its heredoc or
     here-string) are read as commands of their own, at most `NESTING` levels deep, and a heredoc body is the target
     of its operator, except in the substitution that gives a `git commit` its message (`message`), where it is
-    prose. `cd` to a target that expands leads to each directory `changed_directories` names."""
+    prose. `cd` to a target that expands leads to each directory `changed_directories` names. The leading shell
+    keywords of a command (`do`, `then`, `else`, `elif`, `if`, `while`, `until`, `!`, `{`) are dropped."""
     home = os.path.expanduser("~")
     cwds = [cwd] if isinstance(cwd, str) else list(cwd)
     command = re.sub(r"\$\{?PWD\}?", cwds[0], re.sub(r"\$\{?HOME\}?", home, command))
@@ -705,6 +719,8 @@ def bash_hit(scope, command, cwd, allowed=(), depth=0, message=False):
                 if re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", w):
                     return h
         words, redirections = split_redirections(raw)
+        while words and words[0] in KEYWORDS:
+            words = words[1:]
         runs = [program(words, c, scope.root) for c in cwds]
         words, modes = runs[0][0], runs[0][2]
         heres = list(dict.fromkeys(r[1][0] for r in runs))
@@ -795,8 +811,9 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
     """The first blind path one command reaches when its relative paths are read against `here`; a word that is
     exactly an allowed file is skipped. `dirs` are all the directories the command's paths are read against,
     `modes` the git pathspec modes in force, and `targets` the targets of its redirections, read as words. A
-    searched path that expands (`$W/src`, `$(echo src)`) is its literal tail, or the default path without one,
-    read from `here` and from the scope's root; a copier's paths are read as written."""
+    searched path that expands is read as its literal head directory from `here` (`tests/$f` searches `tests`),
+    else as its literal tail (`$W/src`) or, without one, the default path (`$(echo src)`), read from `here` and from
+    the scope's root; a copier's paths are read as written."""
     words = words[:1] + [w for w in words[1:] if absolute(w, here) not in allowed]
     git = words[0].startswith("git-")
     areas = searched(words, dirs or [here])
@@ -806,7 +823,10 @@ def words_hit(scope, words, here, allowed=(), dirs=(), modes=frozenset(), target
             if found:
                 return found
             continue
-        if where != "**" and EXPANSION.search(where) and os.path.basename(words[0]) not in COPIERS:
+        head = where != "**" and EXPANSION.search(where) and literal_head(where)
+        if head and os.path.basename(words[0]) not in COPIERS:
+            where, bases = head, [here]
+        elif where != "**" and EXPANSION.search(where) and os.path.basename(words[0]) not in COPIERS:
             tail = literal_tail(where)
             where = tail or ("**" if git and words[0] != "git-grep" else ".")
             bases = list(dict.fromkeys([here, scope.root]))
