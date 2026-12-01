@@ -998,7 +998,8 @@ ORCHESTRATOR = re.compile(r"(?:^|[\s;&|(`$])(?:lng|lng_cli\.py)\s+(?!adapter\b|-
 
 def run_state_hits(transcript, own):
     """Tool calls of a worker that touch lng run state (contracts, verdicts, approvals, marks) or run lng commands
-    that only the orchestrator runs. Reading its own contract is fine. Best effort: a script can still hide it."""
+    that only the orchestrator runs. Reading its own contract is fine, also beside other commands in one line: each
+    simple command is judged by itself. Best effort: a script can still hide it."""
     calls = tool_calls(transcript) if transcript else None
     found = []
     for name, args in calls or []:
@@ -1010,8 +1011,48 @@ def run_state_hits(transcript, own):
         if command and ORCHESTRATOR.search(command):
             found.append(f"{name} {text} runs an orchestrator command")
             continue
-        own_only = not any(run_state(t, own) for t in texts)
-        touched = any(run_state(t, None) for t in texts)
-        if touched and not (own_only and (name in READS or name in AREAS or (command and not WRITES.search(command) and not (PYTHON.search(command) and PYTHON_WRITES.search(command))))):
+        if not any(run_state(t, None) for t in texts):
+            continue
+        if command:
+            parts = [p for p in simple_commands(command) if run_state(p, None)]
+            if any(run_state(p, own) or writes(p) for p in parts):
+                found.append(f"{name} {text} touches lng run state")
+        elif any(run_state(t, own) for t in texts) or not (name in READS or name in AREAS):
             found.append(f"{name} {text} touches lng run state")
     return found
+
+
+QUIET_REDIRECT = re.compile(r"(?:\d|&)?>>?&?\s*(?:/dev/null\b|\d\b|-(?!\w))")
+
+
+def writes(part):
+    part = QUIET_REDIRECT.sub(" ", part)
+    return bool(WRITES.search(part) or (PYTHON.search(part) and PYTHON_WRITES.search(part)))
+
+
+def simple_commands(command):
+    """The command split at unquoted `;`, `&&`, `||`, `|`, `&` and newlines; quoted text stays inside its part."""
+    parts, cur, quote, i = [], [], None, 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            cur.append(c)
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"' and i + 1 < len(command):
+                cur.append(command[i + 1])
+                i += 1
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+        elif c == "\\" and i + 1 < len(command):
+            cur.append(command[i:i + 2])
+            i += 1
+        elif c in ";|\n" or (c == "&" and not (cur and cur[-1] in "<>") and command[i + 1:i + 2] != ">"):
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]

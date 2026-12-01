@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import adapter as adapters
 from . import advice
-from . import integrity, practice, runners, services
+from . import gate, integrity, practice, runners, services
 from . import practice_measures
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, matches, msg, now, out, overlap,
                      run_dir, save)
@@ -327,12 +327,26 @@ def cmd_next(a):
             print(f"{u['id']}: {e}", file=__import__("sys").stderr)
             continue
         units[u["id"]].update(status="working", base=base, dispatched=now())
+        units[u["id"]].setdefault("first_dispatched", units[u["id"]]["dispatched"])
         result.append(dispatch(u, write_contract(rd, plan, u, base), adapter))
         save(rd / "state.json", state)
     save(rd / "state.json", state)
     print(json.dumps({"dispatch": result, "waiting": len(ready) - len(picked), "exclusive_wait": held, "busy": busy,
                       "done": all(units[i]["status"] == "merged" for i in ids)}, ensure_ascii=False, indent=2))
     return 0
+
+
+def cmd_wait(a):
+    """Block until no gate checks the unit, then print what `lng collect` prints. For the orchestrator's background
+    shell: its task notification is the wake-up, so nothing polls in the model."""
+    rd = run_dir(a.run)
+    deadline = time.monotonic() + a.timeout
+    while gate.gate_running(rd / "units", a.unit):
+        if time.monotonic() > deadline:
+            print(f"{a.unit}: the gate still runs after {a.timeout} s; run lng wait again")
+            return 3
+        time.sleep(2)
+    return cmd_collect(a)
 
 
 def cmd_started(a):
@@ -346,8 +360,9 @@ def cmd_collect(a):
     rd, plan, state = plan_and_state(a.run, a.unit)
     st = state["units"][a.unit]
     v = load(rd / "units" / f"{a.unit}.verdict.json")
-    if not v and gate_running(a.unit):
-        line = f"{a.unit}: the gate is still checking; collect again after the worker's task notification."
+    if gate.gate_running(rd / "units", a.unit):
+        line = (f"{a.unit}: the gate is still checking. Run in the background: lng wait --run {a.run} --unit {a.unit}; "
+                "it ends with the verdict and the next step.")
     elif not v:
         st["status"] = "no-verdict"
         line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
@@ -372,6 +387,9 @@ def cmd_collect(a):
             "busy": lambda: f"{a.unit}: the heavy-check lock was busy: {v['reason']}. Later tell the worker: finish again, the gate re-checks",
             "deferred": lambda: (f"{a.unit}: the quick checks passed; {', '.join(v.get('deferred', []))} are too long for the "
                                  f"stop hook. Run in the background, then collect again: lng recheck --run {a.run} --unit {a.unit}"),
+            "error": lambda: (f"{a.unit}: the gate failed, not the worker: {v['reason']} (traceback in the verdict "
+                              f"file). Repair the cause (the adapter, the environment), then lng recheck --run {a.run} "
+                              f"--unit {a.unit} in the background; when lng itself is at fault, tell the person."),
             "blocked": lambda: advice.blocked_line(a.run, a.unit, st.get("agent") or v.get("agent_id") or "<agent id>", v,
                                                    load(rd / "adapter.json"), rd / "units"),
         }
@@ -383,25 +401,6 @@ def cmd_collect(a):
     save(rd / "state.json", state)
     print(line)
     return 0
-
-
-def gate_running(unit, within=900):
-    """The last gate.log line about this unit is a start younger than the hook can live."""
-    from .common import HOME
-    path = HOME / "gate.log"
-    for line in reversed(path.read_text(errors="replace").splitlines() if path.exists() else []):
-        try:
-            x = json.loads(line)
-        except ValueError:
-            continue
-        if x.get("unit") == unit:
-            if x.get("decision") != "start":
-                return False
-            try:
-                return time.time() - time.mktime(time.strptime(x["at"][:19], "%Y-%m-%dT%H:%M:%S")) < within
-            except (KeyError, ValueError):
-                return False
-    return False
 
 
 def red_line(a, rd, v, st):
@@ -723,6 +722,11 @@ def register(sub):
         if name == "next":
             s.add_argument("--max", type=int, default=4)
         s.set_defaults(func=fn)
+    s = sub.add_parser("wait", help="wait until the unit's gate ends, then print what collect prints")
+    s.add_argument("--run", required=True)
+    s.add_argument("--unit", required=True)
+    s.add_argument("--timeout", type=int, default=3600)
+    s.set_defaults(func=cmd_wait)
     for name, fn in (("started", cmd_started), ("collect", cmd_collect), ("merge", cmd_merge),
                      ("retry", cmd_retry), ("lesson", cmd_lesson)):
         s = sub.add_parser(name)

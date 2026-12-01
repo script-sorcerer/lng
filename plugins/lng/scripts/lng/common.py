@@ -13,7 +13,7 @@ UNIT_RE = re.compile(r"LNG-UNIT:\s*(\S+)")
 MAX_ATTEMPTS = 3
 TAIL = 40
 WORKERS = {"lng:worker", "lng:test-author"}
-RUNNING = {"working", "red", "no-verdict", "busy", "deferred"}
+RUNNING = {"working", "red", "no-verdict", "busy", "deferred", "error"}
 
 MESSAGES = {
     "en": {
@@ -28,6 +28,9 @@ MESSAGES = {
         "no_commits": "no commits after the base",
         "no_commits_scope": "implement the unit and commit",
         "outside": "files outside the unit's scope",
+        "foreign": "the worktree did not start from the base: {n} commits in it are older than the unit ({sample}). With no commits of your own for this unit: git reset --hard {base}. Otherwise move your own commits onto the base (git rebase --onto {base} <their first parent>); never merge another branch",
+        "foreign_scope": "start from the contract's base {full}; ",
+        "needs_git": " The tests ran in a tree without .git and git failed there (not a git repository): if the suite needs the repository, the adapter needs tests.git: true, then lng plan again; this is the orchestrator's call, not yours.",
         "outside_scope": "restore them from the base (git checkout {base} -- <file>) and commit; ",
         "scope_line": "change only files matching: {masks}",
         "check_failed": "check {name} failed: {cmd} (exit {rc})",
@@ -56,6 +59,9 @@ MESSAGES = {
         "no_commits": "нет коммитов после базы",
         "no_commits_scope": "сделай единицу и закоммить",
         "outside": "файлы вне границ единицы",
+        "foreign": "worktree начат не с базы: {n} коммитов в нём старше единицы ({sample}). Если своих коммитов для этой единицы нет: git reset --hard {base}. Иначе перенесите свои коммиты на базу (git rebase --onto {base} <родитель первого из них>); не сливайте другие ветки",
+        "foreign_scope": "начните с базы из контракта {full}; ",
+        "needs_git": " Тесты шли в дереве без .git, и git там упал (not a git repository): если набору нужен репозиторий, адаптеру нужно tests.git: true и снова lng plan; это решает оркестратор, не вы.",
         "outside_scope": "верни их к базе (git checkout {base} -- <файл>) и закоммить; ",
         "scope_line": "меняй только файлы по маскам: {masks}",
         "check_failed": "проверка {name} не прошла: {cmd} (exit {rc})",

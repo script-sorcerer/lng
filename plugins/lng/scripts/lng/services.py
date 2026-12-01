@@ -6,7 +6,8 @@ import time
 from pathlib import Path
 
 from . import common
-from .adapter import matches_any, tracked_files
+from .adapter import matches_any
+from .practice_scan import tracked_files
 from .runners import shell
 
 UP_TIMEOUT = 300

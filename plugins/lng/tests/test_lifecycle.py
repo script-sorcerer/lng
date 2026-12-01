@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from fixture import Fixture, sh, unit
+from test_hook_gate import started_shell
 from test_split import FILES, TEST_ADD, TRACE, split_adapter
 
 STUB = "def add(a, b):\n    raise NotImplementedError\n"
@@ -232,7 +233,8 @@ class Lifecycle(unittest.TestCase):
         self.lng("started", "--unit", "a", "--agent", "a1")
         wt = self.f.worker(self.contract(d)["base"])
         self.f.commit(wt, "lib/b.txt", "a\n")
-        self.f.gate(wt, d["prompt"], said="DONE a", background=[{"id": "b9", "type": "bash", "status": "running"}])
+        self.f.gate(wt, d["prompt"], said="DONE a", background=[{"id": "b9k2m", "type": "bash", "status": "running"}],
+                    transcript=self.f.transcript(d["prompt"], started_shell("b9k2m")))
         self.assertIsNone(self.f.verdict("a"))
         r = self.lng("recheck", "--unit", "a")
         self.assertEqual(r.returncode, 0, r.stderr)
