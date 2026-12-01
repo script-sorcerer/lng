@@ -162,15 +162,19 @@ def older_than_unit(ctx, root, base):
 
 
 def new_run_state_hits(ctx):
-    """Run-state hits no earlier red of this unit reported. The transcript keeps a call for good, so a hit returned
-    once is not returned again: the worker cannot undo the call, only what it did, and a retry starts clean."""
+    """Run-state hits no earlier red of this unit reported. A read that was reported once is not reported again:
+    the transcript keeps the call for good and the worker cannot undo it. A write is reported every time, because
+    what it changed stays changed; a retry starts clean."""
     unit_dir, uid = Path(ctx["unit_dir"]), ctx["unit"]["id"]
     seen_path = unit_dir / f"{uid}.run-state-seen.json"
     seen = set(load(seen_path) or [])
-    hits = [h for h in blind.run_state_hits(ctx.get("transcript"), str(unit_dir / f"{uid}.json")) if h not in seen]
-    if hits:
-        save(seen_path, sorted(seen | set(hits)))
-    return hits
+    found = blind.run_state_hits(ctx.get("transcript"), str(unit_dir / f"{uid}.json"))
+    hits = [(f"{n}:{text}", kind, text) for n, kind, text in found]
+    new = [text for key, kind, text in hits if kind == "write" or key not in seen]
+    reads = {key for key, kind, _ in hits if kind == "read"}
+    if reads - seen:
+        save(seen_path, sorted(seen | reads))
+    return new
 
 
 def gate_checks(ctx):
@@ -341,15 +345,21 @@ def within_hook(event, seen, wait=None):
         return None
 
 
-def gate_lock(unit_dir, uid):
-    """The unit's gate lock, held while a gate checks it; None when another gate holds it."""
+def gate_lock(unit_dir, uid, wait=2.0):
+    """The unit's gate lock, held while a gate checks it; None when another gate holds it. It waits a moment, so a
+    look by `gate_running` at the same instant does not cost the stop its gate."""
     unit_dir.mkdir(parents=True, exist_ok=True)
     handle = open(Path(unit_dir) / f"{uid}.gate.lock", "a+")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        handle.close()
-        return None
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                handle.close()
+                return None
+            time.sleep(0.05)
     handle.seek(0)
     handle.truncate()
     handle.write(json.dumps({"pid": os.getpid(), "at": now()}))
@@ -358,10 +368,15 @@ def gate_lock(unit_dir, uid):
 
 
 def gate_running(unit_dir, uid):
-    lock = gate_lock(Path(unit_dir), uid)
-    if lock is None:
-        return True
-    lock.close()
+    path = Path(unit_dir) / f"{uid}.gate.lock"
+    if not path.exists():
+        return False
+    with open(path) as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
     return False
 
 

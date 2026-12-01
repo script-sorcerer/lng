@@ -7,17 +7,13 @@ from fixture import Case, unit
 
 
 class NextTest(Case):
-    def test_peek_marks_nothing_and_an_unstarted_dispatch_is_offered_again(self):
+    def test_peek_marks_nothing(self):
         self.assertEqual(self.f.plan([unit("a", ["src/**"]), unit("b", ["lib/**"])]).returncode, 0)
         peek = json.loads(self.f.lng("next", "--run", "r1", "--peek").stdout)
         self.assertEqual(sorted(peek["ready"]), ["a", "b"])
         self.assertEqual(self.f.state()["units"]["a"]["status"], "pending")
-        first = self.f.dispatch()["dispatch"]
-        self.assertEqual(sorted(d["unit"] for d in first), ["a", "b"])
-        self.f.lng("started", "--run", "r1", "--unit", "a", "--agent", "x1")
-        again = self.f.dispatch()["dispatch"]
-        self.assertEqual([d["unit"] for d in again], ["b"])
-        self.assertEqual(again[0]["prompt"], [d for d in first if d["unit"] == "b"][0]["prompt"])
+        self.assertEqual(sorted(d["unit"] for d in self.f.dispatch()["dispatch"]), ["a", "b"])
+        self.assertEqual(self.f.dispatch()["dispatch"], [])
 
     def test_status_names_the_contract_of_a_working_unit(self):
         self.assertEqual(self.f.plan([unit("a", ["src/**"])]).returncode, 0)

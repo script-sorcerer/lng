@@ -998,30 +998,36 @@ ORCHESTRATOR = re.compile(r"(?:^|[\s;&|(`$])(?:lng|lng_cli\.py)\s+(?!adapter\b|-
 
 def run_state_hits(transcript, own):
     """Tool calls of a worker that touch lng run state (contracts, verdicts, approvals, marks) or run lng commands
-    that only the orchestrator runs. Reading its own contract is fine, also beside other commands in one line: each
-    simple command is judged by itself. Best effort: a script can still hide it."""
+    that only the orchestrator runs, as (position, kind, text); kind is "read" or "write". Reading its own contract
+    is fine, also beside other commands in one line: each command of a shell line is judged by itself, unless one
+    that names run state sets a variable or changes the directory. Best effort: a script can still hide it."""
     calls = tool_calls(transcript) if transcript else None
     found = []
-    for name, args in calls or []:
+    for n, (name, args) in enumerate(calls or []):
         if not isinstance(args, dict):
             continue
         texts = list(strings(args))
         text = json.dumps(args, ensure_ascii=False)[:200]
         command = args.get("command") if name == "Bash" and isinstance(args.get("command"), str) else ""
         if command and ORCHESTRATOR.search(command):
-            found.append(f"{name} {text} runs an orchestrator command")
+            found.append((n, "write", f"{name} {text} runs an orchestrator command"))
             continue
         if not any(run_state(t, None) for t in texts):
             continue
         if command:
             parts = [p for p in simple_commands(command) if run_state(p, None)]
-            if any(run_state(p, own) or writes(p) for p in parts):
-                found.append(f"{name} {text} touches lng run state")
+            carried = any(CARRIES.match(p) for p in parts)
+            if any(writes(p) for p in ([command] if carried else parts)):
+                found.append((n, "write", f"{name} {text} touches lng run state"))
+            elif any(run_state(p, own) for p in parts):
+                found.append((n, "read", f"{name} {text} touches lng run state"))
         elif any(run_state(t, own) for t in texts) or not (name in READS or name in AREAS):
-            found.append(f"{name} {text} touches lng run state")
+            kind = "read" if name in READS or name in AREAS else "write"
+            found.append((n, kind, f"{name} {text} touches lng run state"))
     return found
 
 
+CARRIES = re.compile(r"\s*(?:export\s+|local\s+|declare\s+)?[A-Za-z_]\w*=|\s*(?:cd|pushd)\b")
 QUIET_REDIRECT = re.compile(r"(?:\d|&)?>>?&?\s*(?:/dev/null\b|\d\b|-(?!\w))")
 
 
@@ -1031,7 +1037,8 @@ def writes(part):
 
 
 def simple_commands(command):
-    """The command split at unquoted `;`, `&&`, `||`, `|`, `&` and newlines; quoted text stays inside its part."""
+    """The command split at unquoted `;`, `&&`, `||`, `&` and newlines; a pipeline stays one part, and quoted text
+    stays inside its part."""
     parts, cur, quote, i = [], [], None, 0
     while i < len(command):
         c = command[i]
@@ -1048,6 +1055,12 @@ def simple_commands(command):
         elif c == "\\" and i + 1 < len(command):
             cur.append(command[i:i + 2])
             i += 1
+        elif c == "|" and command[i + 1:i + 2] == "|":
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+        elif c == "|":
+            cur.append(c)
         elif c in ";|\n" or (c == "&" and not (cur and cur[-1] in "<>") and command[i + 1:i + 2] != ">"):
             parts.append("".join(cur))
             cur = []

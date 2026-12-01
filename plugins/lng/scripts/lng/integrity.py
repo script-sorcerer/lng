@@ -1,3 +1,5 @@
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from . import integrity_run as tr
 from . import integrity_split as split
 from . import integrity_static as st
 from . import packs, services
-from .common import load, matches
+from .common import load, matches, save
 
 REPORTS = tr.REPORTS
 STRICT = ("required", "mutation")
@@ -211,21 +213,24 @@ def upstream(ctx, cfg, pack, info):
     return found, expected
 
 
-def suite_covered(ctx):
-    """A check marked `suite` runs the whole suite in this gate and must pass. A test that passed at the base and
-    fails at the head fails that check, so the suite is not run twice more here to compare."""
-    selected = adapters.select_checks(ctx["adapter"], ctx.get("files") or [], ctx["unit"].get("checks", []))
-    return any(c.get("suite") for c in selected)
-
-
 def suite_files(ctx, cfg, pack, info, skip):
     unit = ctx["unit"]
     if unit.get("kind") == "tests":
         return []
-    if cfg.get("compare_suite") is False or suite_covered(ctx):
+    if cfg.get("compare_suite") is False:
         return []
     tests = [f for f in sorted(info["at_head"]) if matches(f, cfg["patterns"]) and f not in skip]
     return runnable(tests, pack)
+
+
+def base_suite_path(ctx, cfg, base, files):
+    """Where the suite run at the base is kept for this run. Every unit cut from the same base, and every retry,
+    compares against the same run, so it runs once."""
+    if not files or not ctx.get("run_dir"):
+        return None
+    key = json.dumps({"base": base, "files": files, "tests": cfg, "bootstrap": ctx["adapter"].get("bootstrap")},
+                     sort_keys=True)
+    return Path(ctx["run_dir"]) / "suite-base" / f"{hashlib.sha256(key.encode()).hexdigest()[:24]}.json"
 
 
 def unclean(res):
@@ -242,7 +247,13 @@ def runs(ctx, cfg, pack, info):
         suite = suite_files(ctx, cfg, pack, info, set(info["new"]) | set(up_files))
         head, above, whole = in_scratch(ctx, info["head"], [info["new"], up_files, suite], cfg, pack)
         before = [f for f in suite if f in info["at_base"]]
-        base, whole_base = in_scratch(ctx, info["base"], [info["old"], before], cfg, pack)
+        kept = base_suite_path(ctx, cfg, info["base"], before)
+        whole_base = load(kept) if kept else None
+        base, fresh_base = in_scratch(ctx, info["base"], [info["old"], [] if whole_base else before], cfg, pack)
+        if not whole_base:
+            whole_base = fresh_base
+            if kept and fresh_base["ran"] and fresh_base["complete"]:
+                save(kept, fresh_base)
         cross = None
         if fresh:
             present = [f for f in info["tests"] if f in info["at_head"]]

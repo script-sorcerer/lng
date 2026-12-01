@@ -52,25 +52,31 @@ class BackgroundTest(OneUnit):
 
 class DetachTest(OneUnit):
     adapter = {**base_adapter(), "checks": {**base_adapter()["checks"],
-                                            "slow": {"when": ["lib/**"], "cmd": "sleep 3", "timeout": 30}}}
+                                            "slow": {"when": ["lib/**"], "timeout": 60,
+                                                     "cmd": "while [ ! -f \"$LNG_HOME/release\" ]; do sleep 0.1; done"}}}
 
     def test_a_gate_longer_than_the_hook_wait_detaches_and_wait_prints_the_verdict(self):
         self.f.env["LNG_HOOK_WAIT"] = "0.5"
         self.f.commit(self.wt, "lib/b.txt", "x\n")
-        started = time.monotonic()
         r = self.f.gate(self.wt, self.prompt)
-        self.assertLess(time.monotonic() - started, 2.5)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "")
+        self.assertIn("detached", [x["decision"] for x in log(self.f)])
+        self.assertIsNone(self.f.verdict("a"))
         self.assertIn("lng wait --run r1 --unit a", self.collect().stdout)
         second = self.f.gate(self.wt, self.prompt)
         self.assertEqual(second.stdout, "")
-        self.assertEqual([x["decision"] for x in log(self.f)].count("start"), 1, log(self.f))
-        self.assertIn("already running", log(self.f)[-1]["why"])
-        w = self.f.lng("wait", "--run", "r1", "--unit", "a", "--timeout", "30")
+        for _ in range(200):
+            if any("already running" in (x.get("why") or "") for x in log(self.f)):
+                break
+            time.sleep(0.05)
+        (self.f.home / "release").write_text("")
+        w = self.f.lng("wait", "--run", "r1", "--unit", "a", "--timeout", "60")
         self.assertEqual(w.returncode, 0, w.stderr)
         self.assertIn("a: green", w.stdout)
         self.assertEqual(self.f.verdict("a")["verdict"], "green")
+        self.assertEqual([x["decision"] for x in log(self.f)].count("start"), 1, log(self.f))
+        self.assertTrue(any("already running" in (x.get("why") or "") for x in log(self.f)), log(self.f))
 
     def test_a_red_found_within_the_hook_wait_still_blocks(self):
         self.f.env["LNG_HOOK_WAIT"] = "20"
@@ -94,6 +100,29 @@ class FailureTest(OneUnit):
         self.assertIn("cmd", v["evidence"])
         self.assertFalse((self.f.home / "runs/r1/units/a.attempts").exists())
         self.assertIn("the gate failed", self.collect().stdout)
+
+    def break_snapshot(self):
+        snapshot = self.f.home / "runs" / "r1" / "adapter.json"
+        good = snapshot.read_text()
+        broken = json.loads(good)
+        broken["checks"]["guard"] = {"timeout": 30}
+        snapshot.chmod(0o644)
+        snapshot.write_text(json.dumps(broken))
+        return snapshot, good
+
+    def test_a_recheck_after_the_cause_is_repaired_writes_the_verdict(self):
+        self.f.lng("started", "--run", "r1", "--unit", "a", "--agent", "a1")
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        snapshot, good = self.break_snapshot()
+        self.f.gate(self.wt, self.prompt)
+        self.assertEqual(self.f.verdict("a")["verdict"], "error")
+        again = self.f.lng("recheck", "--run", "r1", "--unit", "a")
+        self.assertNotIn("Traceback", again.stdout + again.stderr)
+        self.assertIn("the gate failed", again.stdout)
+        snapshot.write_text(good)
+        r = self.f.lng("recheck", "--run", "r1", "--unit", "a")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.f.verdict("a")["verdict"], "green", self.f.verdict("a"))
 
 
 class BaseTest(OneUnit):
@@ -130,13 +159,21 @@ class RunStateTest(OneUnit):
     def test_writing_the_contract_in_a_compound_command_is_red(self):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
         for cmd in ("echo x; chmod 644 {own}", "true && python3 -c \"x=1;open('{own}','w')\"",
-                    "cat {own} > {own}.bak"):
+                    "cat {own} > {own}.bak", "F={own}; chmod 644 $F", "cd \"$(dirname {own})\" && chmod 644 a.json",
+                    "echo {own} | xargs chmod 644"):
             with self.subTest(cmd=cmd):
                 self.f.gate(self.wt, self.prompt, transcript=self.calls(cmd))
                 self.assertEqual(self.f.verdict("a")["verdict"], "red", cmd)
                 (self.f.home / "runs/r1/units/a.attempts").unlink()
                 (self.f.home / "runs/r1/units/a.verdict.json").unlink()
                 (self.f.home / "runs/r1/units/a.run-state-seen.json").unlink(missing_ok=True)
+
+    def test_a_write_to_run_state_is_red_every_time(self):
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        t = self.calls("echo '{{}}' > ~/.cache/lng/runs/r1/units/b.verdict.json")
+        for _ in range(2):
+            self.f.gate(self.wt, self.prompt, transcript=t)
+            self.assertEqual(self.f.verdict("a")["verdict"], "red")
 
     def test_a_run_state_red_is_not_repeated_for_the_same_call(self):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
@@ -160,28 +197,29 @@ class ScratchTest(GateCase):
         v, out = self.gate(wt, d)
         self.assertEqual(v["verdict"], "green", (v, out))
 
-    def suite_runs(self, flag):
+    def test_the_suite_at_the_base_runs_once_for_every_unit_cut_from_that_base(self):
         adapter = py_adapter()
         adapter["checks"]["suite"] = {"cmd": "python3 -m unittest discover -s tests -t .", "timeout": 60,
-                                      "when": ["src/**", "tests/**"], **({"suite": True} if flag else {})}
+                                      "when": ["src/**", "tests/**"], "suite": True}
         self.f.set_adapter(adapter)
         counter = ("import os\nimport unittest\n\n\nclass Count(unittest.TestCase):\n    def test_count(self):\n"
                    "        with open(os.path.join(os.environ['LNG_HOME'], 'suite.runs'), 'a') as f:\n"
                    "            f.write('x')\n")
         self.f.commit(self.f.integ, "tests/test_count.py", counter)
-        d = self.start([unit("a", ["src/**", "tests/**"], tests="required")])["a"]
-        wt = self.worktree(d)
+        runs = lambda: len((self.f.home / "suite.runs").read_text())
+        ds = self.start([unit("a", ["src/**", "tests/**"], tests="required"), unit("b", ["lib/**"])])
+        wt = self.worktree(ds["a"])
         self.f.commit(wt, "src/calc.py", CALC.replace("def sign(x):\n    return 1 if x > 0 else 0\n", SIGN_NEG))
         self.f.commit(wt, "tests/test_sign.py", test_module("Sign", "    def test_negative(self):\n"
                                                                     "        self.assertEqual(sign(-2), -1)\n"))
-        v, out = self.gate(wt, d)
+        v, out = self.gate(wt, ds["a"])
         self.assertEqual(v["verdict"], "green", (v, out))
-        return len((self.f.home / "suite.runs").read_text())
-
-    def test_a_suite_check_spares_the_suite_comparison(self):
-        self.assertEqual(self.suite_runs(flag=False), 3)
-        self.setUp()
-        self.assertEqual(self.suite_runs(flag=True), 1)
+        self.assertEqual(runs(), 3)
+        wt = self.worktree(ds["b"])
+        self.f.commit(wt, "lib/b.txt", "c\n")
+        v, out = self.gate(wt, ds["b"])
+        self.assertIn(v["verdict"], ("green", "hold"), (v, out))
+        self.assertEqual(runs(), 4)
 
     def test_a_suite_that_needs_git_gets_a_hint(self):
         d = self.start([unit("a", ["src/**", "tests/**"], tests="required")])["a"]

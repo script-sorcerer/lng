@@ -310,8 +310,6 @@ def cmd_next(a):
     hits = plan.get("exclusive", {})
     holders = {i: set(hits.get(i, [])) for i in ids if active(units[i]["status"])}
     ready, held = [], []
-    unstarted = [u for u in plan["units"] if units[u["id"]]["status"] == "working" and not units[u["id"]].get("agent")
-                 and (rd / "units" / f"{u['id']}.json").exists()]
     for u in plan["units"]:
         if units[u["id"]]["status"] != "pending":
             continue
@@ -328,10 +326,10 @@ def cmd_next(a):
     picked = ready[:max(0, a.max - len(busy))]
     if a.peek:
         print(json.dumps({"ready": [u["id"] for u in ready], "would_start": [u["id"] for u in picked],
-                          "unstarted": [u["id"] for u in unstarted], "exclusive_wait": held, "busy": busy},
+                          "exclusive_wait": held, "busy": busy},
                          ensure_ascii=False, indent=2))
         return 0
-    result = [dispatch(u, rd / "units" / f"{u['id']}.json", adapter) for u in unstarted]
+    result = []
     for u in picked:
         try:
             base = base_for(plan, state, u, tip)
@@ -597,9 +595,6 @@ def cmd_merge(a):
     def undo():
         return out(integ, "rev-parse", "HEAD") == merged_at and git(integ, "reset", "-q", "--keep", before).returncode == 0
 
-    if tree_of(integ, merged_at) == tree_of(integ, v["head"]):
-        return merged(a, rd, plan, state, st, unit, merged_at, v,
-                      note="the merged tree is the tree the gate checked; its checks are not repeated")
     try:
         results, failure = integration_checks(plan, rd, adapter, unit, files, merged_at,
                                               rd / "units" / f"{a.unit}.integration.log")
@@ -620,19 +615,11 @@ def cmd_merge(a):
                 "the merge is NOT undone, check the integration branch by hand", 4)
         print(f"{a.unit}: merge undone, {st['integration']['reason']}. Next: lng retry --run {a.run} --unit {a.unit}")
         return 5
-    return merged(a, rd, plan, state, st, unit, merged_at, v)
-
-
-def tree_of(root, commit):
-    return out(root, "rev-parse", f"{commit}^{{tree}}")
-
-
-def merged(a, rd, plan, state, st, unit, merged_at, v, note=None):
     st.update(status="merged", merge=merged_at, approved=bool(a.approved) or None)
     for t_id in handed_tests(plan, state["units"], unit):
         state["units"][t_id].update(status="merged", merge=merged_at)
     save(rd / "state.json", state)
-    print(f"{a.unit}: merged {merged_at[:12]}" + (f" ({note})" if note else ""))
+    print(f"{a.unit}: merged {merged_at[:12]}")
     for e in (v.get("mutation") or {}).get("equivalent") or []:
         print(f"  equivalent {e['id']}: {e['reason']}")
     return 0

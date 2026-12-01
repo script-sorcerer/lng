@@ -40,7 +40,7 @@ This session is the orchestrator. It does not write code and does not read diffs
 10. Show the person the units, the edges with `carries`, what runs in parallel, the planned lanes and what is risky. Then go on without waiting.
 
 ## 2. Start
-- `lng next --run <run>` prints the ready units (blockers merged) and writes their contracts with the base at the integration tip. A unit it printed that has no `lng started` yet is printed again on the next call. To look at the queue without dispatching, `lng next --run <run> --peek`; `lng status --run <run>` names the contract of every working unit.
+- `lng next --run <run>` prints the ready units (blockers merged) and writes their contracts with the base at the integration tip. To look at the queue without dispatching, `lng next --run <run> --peek`; `lng status --run <run>` names the contract of every working unit.
 - For each: the Agent tool with `subagent_type`, `description`, `prompt`, `model` and `effort` from the output, `isolation: "worktree"`, `run_in_background: true`. Do not change the prompt: its first line `LNG-UNIT:` binds the worker to its contract.
 - Right after starting: `lng started --run <run> --unit <id> --agent <agentId>`.
 - At most 4 workers at a time and at most 2 on Opus. Heavy checks already run one at a time per machine.
