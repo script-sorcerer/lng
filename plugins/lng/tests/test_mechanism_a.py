@@ -581,6 +581,64 @@ class BlindPathTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hit("Bash", command=cmd))
 
+    def test_comments_end_at_the_newline(self):
+        for cmd in ("ls tests\n# note \\\ncat src/impl/core.py", "# comment \\\ngit log -p", "echo a#b; git log -p",
+                    "x=1#2; git log -p", "echo hi # don't\ngit log -p", "echo x \\# y; git log -p",
+                    "echo hi # c \\\ngit log -p", "echo '#' \\\n&& git log -p", "echo $#; git log -p",
+                    "echo ${#x} ${x#y}; git log -p"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("# run the tests (don't touch \"src\" \\ here)\ncd tests  # it's the test dir\n"
+                    "python3 -m unittest  # 'quoted' and \\ backslash\n# done",
+                    'echo "issue #12"', "git log --format='%h#%s' -- tests", "cd tests && cd - && python3 -m unittest",
+                    "echo a #b git log -p", "rg foo tests # rg BLIND src"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_over_bound_brace_words_and_brace_areas(self):
+        many = ",".join(f"a{i}" for i in range(300))
+        for cmd in (f"cat src/{{{many},impl}}/core.py", "rg BLIND {tests,src}", "grep -rn BLIND {tests,src}",
+                    "git diff HEAD~1 -- {tests,src/impl}", "cp -r {tests,src} /tmp/x"):
+            with self.subTest(cmd=cmd[:40]):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in (f"cat tests/{{{many}}}/core.py", "rg foo {tests,docs}", "git diff HEAD~1 -- {tests,docs}"):
+            with self.subTest(cmd=cmd[:40]):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+        slow = "cat src/impl/" + "".join("{a,b}l" for _ in range(64)) + "/core.py"
+        start = time.monotonic()
+        blind.bash_hit(self.scope, slow, str(self.root))
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_keywords_and_wrappers_in_any_order_and_functions(self):
+        for cmd in ("time ! git log -p", "! time git log -p", "nice ! git log -p", "function f { git log -p; }; f",
+                    "function f() { git log -p; }; f", "f() { git log -p; }; f"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("time ! python3 -m unittest", "function f { rg foo tests; }; f"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_directory_history(self):
+        for cmd in ("cd $A && cd src && cd - && grep -rn BLIND .", "cd tests; cd ../src; cd -; cd -; grep -rn BLIND .",
+                    "cd tests && pushd ../src && grep -rn BLIND .", "cd src && cd ../tests && cd - && rg BLIND .",
+                    "cd src && pushd ../tests && popd && rg BLIND .", "cd src && cd ../tests && pushd && rg BLIND ."):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ("cd tests && cd - && python3 -m unittest", "cd tests && pushd ../tests && rg foo .",
+                    "cd tests && cd - && cd tests && rg foo tests"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
+    def test_copiers_with_an_expanding_path(self):
+        for cmd in ("cp -r $W/src ~/o/c", "tar -cf - $W/src | tar -xO", 'rsync -a "$W"/src/ dest',
+                    "cp -r src/$d /tmp/x", "cp -r $W/src/impl /tmp/x"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.hit("Bash", command=cmd))
+        for cmd in ('cp tests/a.py "$TMPDIR"', 'tar -czf "$OUT" tests', 'rsync -a tests/ "$DEST"', "cp -r $W/tests /tmp/x",
+                    "cp tests/$f /tmp/x"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hit("Bash", command=cmd))
+
     def test_a_heredoc_commit_message_is_prose(self):
         message = "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\""
         for text in ("test: cover the parser in src/impl", "test: cover src/impl/", "test: cover src/impl/*.py",
