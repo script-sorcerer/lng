@@ -146,6 +146,21 @@ class FinalStageTest(Case):
         self.assertNotIn("add a unit", f.stdout)
         self.assertEqual(self.runs(), 0)
 
+    def test_a_service_that_does_not_start_in_final_asks_for_no_fix_unit(self):
+        a = with_final()
+        a["services"] = {"svc": {"up": "echo no port; exit 1", "health": "false"}}
+        a["checks"]["deep"]["services"] = ["svc"]
+        self.f.set_adapter(a)
+        self.green("a", "good\n", [unit("a", ["src/**"])])
+        f = self.f.lng("final", "--run", "r1")
+        self.assertEqual(f.returncode, 1, f.stdout + f.stderr)
+        self.assertIn("final: a service of deep did not start, so the check did not run:", f.stdout)
+        self.assertIn("service svc: up failed (exit 1)\nno port", f.stdout)
+        self.assertIn("That is the environment, not a unit", f.stdout)
+        self.assertNotIn("add a unit", f.stdout)
+        self.assertEqual(self.runs(), 0)
+        self.assertEqual(self.f.state()["units"]["a"]["status"], "merged")
+
 
 if __name__ == "__main__":
     unittest.main()
