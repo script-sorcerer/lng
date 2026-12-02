@@ -166,7 +166,8 @@ def record_dead(unit_dir, uid):
 
 
 def record_ask(unit_dir, uid, v, entry):
-    """An `ask` row when a given advisor entry starts with ASK THE PERSON, grouped by the red it was about."""
+    """An `ask` row when a given advisor entry starts with ASK THE PERSON, grouped by the red it was about; every
+    ask about a worker's own BLOCKED question is one group, `ask:blocked`, since each question is worded anew."""
     text = (entry.get("text") or "").strip()
     if entry.get("status") != "given" or not text.startswith(ASK):
         return 0
@@ -176,8 +177,10 @@ def record_ask(unit_dir, uid, v, entry):
         if not unit:
             raise RuntimeError(f"no contract for {uid} in {unit_dir}")
         reason = (v or {}).get("reason") or ""
+        blocked = (v or {}).get("verdict") == "blocked"
         row = event_row(ledger.unit_project(unit), unit["run"], uid, (entry.get("for") or {}).get("attempt"), "ask",
-                        text, reason, entry.get("at") or common.now(), key=ask_key(reason), group_text=reason)
+                        text, reason, entry.get("at") or common.now(), key="ask:blocked" if blocked else ask_key(reason),
+                        group_text="blocked" if blocked else reason)
         return ledger.insert("process", EVENT_COLUMNS, [row])
     return _safe(uid, write)
 

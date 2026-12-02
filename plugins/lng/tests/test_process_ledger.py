@@ -59,6 +59,7 @@ class GroupsTest(unittest.TestCase):
     def test_a_check_red_that_only_starts_like_a_process_word_is_no_process_red(self):
         self.assertIsNone(ledger.process_name(ledger.signature("dirty-flag check failed (exit 1)")))
         self.assertEqual(ledger.process_name(ledger.signature("uncommitted changes")), "dirty")
+        self.assertEqual(ledger.process_name(ledger.signature("bootstrap failed")), "bootstrap")
 
     def test_one_unit_is_not_a_group_and_min_raises_the_bar(self):
         reds = [red("p", "r1", "a", RUN_STATE_EN), red("p", "r1", "a", RUN_STATE_EN, attempt=2)]
@@ -238,6 +239,13 @@ class AskTest(AdvisorCase):
         self.assertEqual([(e["kind"], e["key"], e["example"]) for e in events],
                          [("ask", process_ledger.ask_key(reason), "ASK THE PERSON: may the unit change lib/?")])
         self.assertEqual(events[0]["evidence"], reason)
+
+    def test_asks_about_blocked_questions_are_one_group(self):
+        self.blocked()
+        self.advised(self.advise(), last="ASK THE PERSON: may the unit read the production config?")
+        events = process_ledger.read_all(self.f.home / "ledger.sqlite")["events"]
+        self.assertEqual([(e["kind"], e["key"]) for e in events], [("ask", "ask:blocked")])
+        self.assertIn("which file holds the config", events[0]["evidence"])
 
     def test_plain_advice_is_not_recorded(self):
         self.reds(2)
