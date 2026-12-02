@@ -35,10 +35,22 @@ CREATE TABLE IF NOT EXISTS observations(
     count INTEGER NOT NULL DEFAULT 1, at TEXT NOT NULL,
     UNIQUE (project, run, unit, attempt, kind, hash, entry_id));
 CREATE INDEX IF NOT EXISTS observations_by_hash ON observations(project, hash);
+CREATE TABLE IF NOT EXISTS process(
+    project TEXT NOT NULL, run TEXT NOT NULL, unit TEXT NOT NULL, attempt INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('error', 'dead', 'ask')), key TEXT NOT NULL, signature TEXT NOT NULL,
+    hash TEXT NOT NULL, example TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '', at TEXT NOT NULL,
+    UNIQUE (project, run, unit, kind, hash, at));
+CREATE TABLE IF NOT EXISTS costs(
+    project TEXT NOT NULL, run TEXT NOT NULL, unit TEXT NOT NULL, attempt INTEGER NOT NULL, verdict TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '', gate_secs REAL, tokens_in INTEGER, tokens_cached INTEGER,
+    tokens_out INTEGER, at TEXT NOT NULL, UNIQUE (project, run, unit, attempt, verdict, at));
 """
+OBSERVATION_COLUMNS = ("project", "run", "unit", "attempt", "kind", "signature", "hash", "example", "evidence",
+                       "entry_id", "count", "at")
+OBSERVATION_DEFAULTS = {"evidence": "", "entry_id": "", "count": 1}
 
 # Red reasons about the work's shape, not its code (structure checks, run state, a moved tree, services): no
-# catalog entry can catch them, so `propose` leaves them out. They are still recorded.
+# catalog entry can catch them, so `propose` leaves them out and `propose --process` counts them (spec 13.13).
 PROCESS_KEYS = ("not_git", "in_integration", "no_base", "dirty", "no_commits", "outside", "run_state",
                 "tree_moved")
 PROCESS_TEXTS = ("bootstrap failed",)
@@ -106,9 +118,16 @@ def _retry(fn, deadline):
 
 
 def write(rows, path=None):
-    """Inserts rows (dicts with the table's columns) in one IMMEDIATE transaction; duplicates are ignored."""
+    """Inserts observation rows (dicts with the table's columns) in one IMMEDIATE transaction; duplicates are
+    ignored."""
+    return insert("observations", OBSERVATION_COLUMNS, [{**OBSERVATION_DEFAULTS, **r} for r in rows], path)
+
+
+def insert(table, columns, rows, path=None):
+    """Inserts rows into `table` (a name from SCHEMA) in one IMMEDIATE transaction; duplicates are ignored."""
     if not rows:
         return 0
+    sql = f"INSERT OR IGNORE INTO {table}({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
     deadline = time.monotonic() + RETRY_SECS
     con = connect(path, deadline)
     try:
@@ -117,12 +136,7 @@ def write(rows, path=None):
             try:
                 n = 0
                 for r in rows:
-                    n += con.execute(
-                        "INSERT OR IGNORE INTO observations(project, run, unit, attempt, kind, signature, hash,"
-                        " example, evidence, entry_id, count, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (r["project"], r["run"], r["unit"], r["attempt"], r["kind"], r["signature"], r["hash"],
-                         r["example"], r.get("evidence", ""), r.get("entry_id", ""), r.get("count", 1),
-                         r["at"])).rowcount
+                    n += con.execute(sql, tuple(r[c] for c in columns)).rowcount
                 con.execute("COMMIT")
                 return n
             except BaseException:
@@ -185,11 +199,7 @@ def record(ctx, v):
     try:
         if v.get("verdict") != "red" and not (v.get("practice") or {}).get("new"):
             return 0
-        unit = ctx["unit"]
-        where = next(iter(unit.get("forbidden_roots") or []), None) or ctx.get("root") or ctx.get("cwd")
-        project = project_key(where, unit["base"])
-        if project is None:
-            raise RuntimeError(f"no root commit of {unit['base'][:12]} in {where}")
+        project = unit_project(ctx["unit"], ctx.get("root") or ctx.get("cwd"))
         return write(rows_of(ctx, v, project))
     except Exception as e:  # noqa: BLE001 - the ledger must never change a verdict
         try:
@@ -226,23 +236,43 @@ def covered(entries, rows):
     return hashes
 
 
-def process_hashes():
-    """Signature hashes of the gate's process reds in every language (PROCESS_KEYS, PROCESS_TEXTS)."""
+def process_heads():
+    """{signature of a process message's first clause (up to its first `;`): name} in every language. The name is
+    the message key of PROCESS_KEYS, or the first word of a PROCESS_TEXTS text; both languages share it."""
     fill = {"base": "0" * 12, "full": "0" * 40, "masks": "src/x", "n": 0, "secs": 0}
-    sigs = {signature(t) for t in PROCESS_TEXTS}
+    named = {signature(t): t.split()[0] for t in PROCESS_TEXTS}
     for table in common.MESSAGES.values():
         for key in PROCESS_KEYS:
-            sigs.add(signature(table[key].format(**fill)))
-    return {sig_hash(s) for s in sigs if s}
+            named[signature(table[key].format(**fill).split(";")[0])] = key
+    return {head: name for head, name in named.items() if head}
+
+
+def process_name(sig, heads=None):
+    """The name of the process red with signature `sig`, or None. It is known by its first clause, so a message
+    whose advice after the `;` was reworded keeps its older rows."""
+    for head, name in (heads or process_heads()).items():
+        if sig == head or sig.startswith(head) and sig[len(head)] in " ;:,.":
+            return name
+    return None
+
+
+def unit_project(unit, where=None):
+    """The project key of a contract: from its integration worktree, else from `where`."""
+    where = next(iter(unit.get("forbidden_roots") or []), None) or where
+    project = project_key(where, unit["base"]) if where else None
+    if project is None:
+        raise RuntimeError(f"no root commit of {unit['base'][:12]} in {where}")
+    return project
 
 
 def proposals(entries, rows, minimum=2):
     """Red signatures seen in at least `minimum` distinct units (run, unit) that nothing covers, by unit count
     (descending), then hash. Each: {hash, signature, count, units, examples}."""
-    skip = covered(entries, rows) | process_hashes()
+    skip = covered(entries, rows)
+    heads = process_heads()
     groups = {}
     for r in rows:
-        if r["kind"] == "red" and r["hash"] not in skip:
+        if r["kind"] == "red" and r["hash"] not in skip and not process_name(r["signature"], heads):
             groups.setdefault(r["hash"], []).append(r)
     out = []
     for h, rs in groups.items():
@@ -291,6 +321,11 @@ def _project_of(a):
 
 
 def cmd_propose(a):
+    if a.process:
+        from . import process_ledger
+        return process_ledger.cmd_process(a)
+    if a.out or a.since or a.known:
+        common.die("propose: --out, --since and --known go with --process")
     from . import practice
     entries, adapter = practice._context(a)
     rows = read(_project_of(a))
@@ -398,6 +433,13 @@ def register(ps):
     s = ps.add_parser("propose", help="red reasons repeated in several units that no entry covers (the ledger)")
     s.add_argument("--min", type=int, default=2, help="distinct units a signature needs (default 2)")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--process", action="store_true",
+                   help="lng's own process failures across every project, for a draft issue (spec 13.13)")
+    s.add_argument("--since", help="with --process: leave out rows before this date (YYYY-MM-DD)")
+    s.add_argument("--known", help="with --process: issue files whose lng-process lines retire their keys "
+                                   "(default: docs/issues of the repository the plugin runs from)")
+    s.add_argument("--out", help="with --process: write the draft issue to this file")
+    s.add_argument("--force", action="store_true", help="with --out: replace an existing file")
     s.set_defaults(func=cmd_propose)
     s = ps.add_parser("draft", help="write a skeleton project entry from a proposal, to fill and verify")
     s.add_argument("hash", help="the signature hash from lng practice propose")

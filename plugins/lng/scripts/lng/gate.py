@@ -15,6 +15,7 @@ from . import integrity, practice_gate, runners, services
 from . import practice_measures
 from . import integrity_blind as blind
 from . import practice_ledger
+from . import process_ledger
 from .common import (MAX_ATTEMPTS, UNIT_RE, WORKERS, changed_files, die, git, load, matches, msg, now, out,
                      save, trace)
 
@@ -399,6 +400,7 @@ def failed(unit_dir, base_v, error):
     v = {**base_v, "verdict": "error", "reason": f"the gate failed: {type(error).__name__}: {error}"[:600],
          "evidence": "".join(traceback.format_exception(type(error), error, error.__traceback__))[-3000:]}
     save(verdict_path(unit_dir, base_v["unit"]), v)
+    process_ledger.record_error(unit_dir, base_v, v)
     return v
 
 
@@ -525,6 +527,7 @@ def finish(ctx, base_v, cache=None):
         if v["attempt"] >= MAX_ATTEMPTS:
             v["verdict"] = "exhausted"
             v["reason"] += msg(lang, "exhausted", n=MAX_ATTEMPTS)
+    process_ledger.record_cost(ctx, v, base_v)
     save(verdict_path(unit_dir, unit["id"]), v)
     return v
 
