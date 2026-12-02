@@ -62,3 +62,53 @@ Source: run `dm` on plugin commit `b1782cb` (branch `feat/lng`), 11 units for ti
 - The tests-first split caught what it is for: both risky tickets had their tests reviewed before the implementation, and the review added four cases to ticket 03.
 - The advisor named the cause correctly both times it ran.
 - Merges re-ran the checks, including the live check, and no merged unit broke the integration branch.
+
+## Runs `dm2` and `dm3` on the same day (plugin commit `970cbfc`)
+
+Source: runs `dm2` (tickets 18, 11, 07) and `dm3` (tickets 19, 06, 10, 12) of the same spec, same orchestrator and parent sessions. The orchestrator's log: `dm2-lng-notes.md` in the same notes folder.
+
+### 8. A ticket that ends an asserted behaviour has no shape the gate accepts
+
+- **Observed (ticket 07; the same trap as item 3):** an existing test asserted the refusal that ticket 07 replaces. Four shapes, four reds:
+  1. The implementation unit changes the test (the file was added to its scope): `the tests of copy-tests changed after their review: adam-gateway/tests/test_document_suggest.py`. Every existing test file counts as frozen by the tests unit, so a test file in an implementation unit's scope is silently useless; `lng plan` accepts it.
+  2. The tests unit changes the test's body to the new behaviour: `tests that passed at the base no longer pass` (the test fails on the stub with `NotImplementedError`).
+  3. A rename: `static test rules failed: deleted-test`.
+  4. Narrowing the test to the part that stays: `static test rules failed: weakened-test` (asserts per changed test function, 7 at the base, 4 at the head).
+- The advisor, asked on the red of shape 4, advised shape 2, which the gate had already made red.
+- **Workaround:** none inside lng. The owner allowed a manual merge of this one unit outside the gate, with a manual run of all checks. After it, `dm2` could not treat the unit as merged (`copy-tests` red, `copy` waiting for its tests unit, `lng next` dispatches nothing), so the remaining units moved to a new run `dm3`.
+- **Fix should make true:** a contract can name a test whose assertion the ticket ends on purpose (an approved retirement, shown at the tests review); for that test the base-pass, `deleted-test` and `weakened-test` rules do not apply. `lng plan` rejects a test file in an implementation unit's scope, or the gate allows it. A unit merged by hand can be recorded as merged.
+
+### 9. A tests unit cannot write a working test double outside `test_*.py`
+
+- **Observed (ticket 06):** the tests needed a new method on the shared fake in `tests/fake_editor.py`. With the fake named as the interface: `interface stubs must only raise not-implemented: stub-has-logic`. With the interface moved to the source side: `a tests unit changes only test files, its interface stubs and .lng/trace/accept-tests.json: adam-gateway/tests/fake_editor.py`. Test files are only the adapter's `tests.patterns`.
+- **Workaround:** the fake carries a bare stub with the contract in its doc comment; the implementation unit's goal carries the exact body, and the reviewer diffs the filled body against it. The test double is then written by the implementer, which the tests-first split is meant to prevent.
+- **Fix should make true:** the adapter can name helper files of the test suite (for example `tests/fake_*.py`) that a tests unit may change and that are frozen with its tests.
+
+### 10. `lng plan` does not refresh the contract of a unit in `tests-review` or `blocked`
+
+- **Observed:** after `lng plan` with a changed interface or a wider scope, the contract of the waiting unit was unchanged; `lng retry` rewrote it. The skill does not say how review findings on `tests-review` go back to the author; `lng retry` plus a message to the same agent worked.
+- **Fix should make true:** `lng plan` rewrites the contracts of units that are not running, or says which ones it left; the skill names the way back from `tests-review` with findings.
+
+### 11. The tests of a tests unit can reach files outside the implementation unit's scope, and nothing warns
+
+- **Observed (ticket 07):** a frozen test passed a new setting into `Settings`; `settings.py` was not in the implementation unit's scope. The worker stopped `BLOCKED`; the owner had to widen the scope.
+- **Fix should make true:** at the hand-off of a tests unit, lng lists the source names its tests use that no stub and no scope of the implementation unit covers.
+
+### 12. The gate cannot start its service on a machine without a Docker socket
+
+- **Observed:** the adapter's `up` for the test database is `docker compose …`; this machine has Podman only. When the database container exited by itself during a merge, the gate could not start it; the first merge attempt was undone and the container restarted by hand.
+- **Fix should make true:** the return names the failed `up` command as the cause; the adapter can give a second `up` command.
+
+### Smaller notes of `dm2` and `dm3`
+
+- A tests unit must list an interface file even when its tests go through HTTP only; a one-constant stub module was the workaround.
+- A frozen test that reads state made by an earlier unit's code (a list of all participants) blocked the implementation; the tests review did not catch it. Nothing can be run at the tests review to show which earlier code a test passes through.
+- A lane 1 unit merges with no reading at all; here the parent read every merged range, and the reading of the lane 1 unit for ticket 10 found three defects (a missing wire in `app.py`, an order-dependent result, a missing refusal).
+
+### What worked in `dm2` and `dm3`
+
+- `lng plan` named concrete fixes for a rejected plan and accepted new units while others ran.
+- `lng retry` on a handed-off tests unit reopened it for the same author with its commits kept.
+- The red-at-base rule gave proof of a real defect: a test added in review failed at the first implementation (HTTP 404 on the editor's save after a live accept) and passed after the fix.
+- The implementation units of tickets 18, 11, 19, 06, 10 and 12 merged through the gate with at most one red return each; `lng final` of `dm3` was green.
+- A lane 2 unit without a tests unit (ticket 12, it touched `uv.lock`) stopped at `tests-review` for its own tests, took review findings through `lng retry`, and merged after `lng approve`.
