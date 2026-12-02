@@ -71,6 +71,8 @@ Do not read the worker's text as the result, and do not read verdict files, logs
 
 Then `lng next --run <run>` and start the new units. End the turn. Do not poll: no `sleep`, wait loops or Monitor.
 
+Wait only through `lng` (`lng wait`, `lng recheck`, `lng final` in the background). When you must wait for something `lng` does not wait for (a pipeline or a stand after the person's push), use one background Bash command that ends by itself, and before you start it, run its check once in the foreground and read the output. The command exits with the error as soon as the check itself fails (a parse error, a refused login, no network): never treat that as "not yet". It also has a deadline. A loop that reads every failure as "not yet" waits until the person notices.
+
 ## 4. Learning edge
 After merging a unit that needed returns, check whether its verdicts give a splitting rule for the future, for example "units with `src/ipc/**` also need `host/ipc/**` in scope". If so: `lng lesson --run <run> --unit <id> --text "..."`. A lesson constrains the split, not the worker. Its basis is verdicts and returns, not opinion.
 
