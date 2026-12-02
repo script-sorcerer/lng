@@ -390,7 +390,7 @@ def cmd_collect(a):
     elif moved and st["status"] not in SETTLED:
         line = (f"{a.unit}: the worker committed {moved[:12]} after the gate checked {v['head'][:12]}. "
                 f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
-    elif not v and (rd / "units" / f"{a.unit}.gate.lock").exists():
+    elif not v and gate_died(rd / "units", a.unit):
         st["status"] = "no-verdict"
         line = (f"{a.unit}: the gate began and stopped without a verdict (killed or crashed, see ~/.cache/lng/gate.log). "
                 f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
@@ -433,6 +433,12 @@ def cmd_collect(a):
     save(rd / "state.json", state)
     print(line)
     return 0
+
+
+def gate_died(unit_dir, uid):
+    """A gate took the unit's lock after its contract was last written, and no gate holds it now."""
+    lock, contract = Path(unit_dir) / f"{uid}.gate.lock", Path(unit_dir) / f"{uid}.json"
+    return lock.exists() and contract.exists() and lock.stat().st_mtime >= contract.stat().st_mtime
 
 
 def held_first(adapter, files):
@@ -676,7 +682,7 @@ def cmd_retry(a):
     adapter = load(rd / "adapter.json") or {}
     lang = adapter.get("language", "en")
     v = load(rd / "units" / f"{a.unit}.verdict.json") or {}
-    if advice.withheld(adapter, rd / "units", v):
+    if advice.withheld(adapter, rd / "units", v) and not v.get("fresh"):
         die(advice.withheld_line(a.run, a.unit, v, rd / "units") + " lng retry waits until then.")
     reason, evidence = v.get("reason", ""), v.get("evidence", "")
     if st["status"] == "integration-red":

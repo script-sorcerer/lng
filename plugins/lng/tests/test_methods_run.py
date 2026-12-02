@@ -3,6 +3,7 @@ a run-state red asks for a fresh agent, the first return already names the way o
 criterion, a hold records the approver's words and names the held files first, and the orchestrator's texts are
 accurate."""
 import json
+import os
 import unittest
 
 from fixture import Case, sh, unit
@@ -13,6 +14,22 @@ from test_integrity import CALC, SIGN_NEG, TEST_CALC, GateCase, test_module
 class DeadGateTest(OneUnit):
     def test_collect_names_a_gate_that_stopped_without_a_verdict(self):
         (self.f.home / "runs/r1/units/a.gate.lock").write_text("{}")
+        out = self.collect().stdout
+        self.assertIn("stopped without a verdict", out)
+        self.assertIn("lng recheck --run r1 --unit a", out)
+
+    def test_a_lock_left_by_an_earlier_attempt_is_not_a_dead_gate(self):
+        lock = self.f.home / "runs/r1/units/a.gate.lock"
+        lock.write_text("{}")
+        os.utime(lock, (1, 1))
+        out = self.collect().stdout
+        self.assertNotIn("stopped without a verdict", out)
+        self.assertIn("the gate did not run", out)
+
+    def test_dead_gate_after_retry(self):
+        lock = self.f.home / "runs/r1/units/a.gate.lock"
+        self.assertEqual(self.f.lng("retry", "--run", "r1", "--unit", "a").returncode, 0)
+        lock.write_text("{}")
         out = self.collect().stdout
         self.assertIn("stopped without a verdict", out)
         self.assertIn("lng recheck --run r1 --unit a", out)
@@ -33,6 +50,18 @@ class RunStateRedTest(OneUnit):
         self.assertIn("lng retry --run r1 --unit a", out)
         self.assertIn("fresh", out)
         self.assertNotIn("SendMessage", out)
+
+    def test_retry_after_a_run_state_red_does_not_wait_for_the_advisor(self):
+        v = self.f.home / "runs/r1/units/a.verdict.json"
+        self.f.commit(self.wt, "lib/b.txt", "x\n")
+        own = self.prompt.split()[1]
+        for n in range(2):
+            t = self.f.transcript(self.prompt, [{"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "x1", "name": "Bash", "input": {"command": f"chmod 644 {own}"}}]}}])
+            self.f.gate(self.wt, self.prompt, transcript=t)
+        self.assertEqual(json.loads(v.read_text())["attempt"], 2)
+        r = self.f.lng("retry", "--run", "r1", "--unit", "a")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class FirstReturnTest(GateCase):
