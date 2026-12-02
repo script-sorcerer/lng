@@ -267,6 +267,63 @@ class GateTest(Case):
         self.assertNotEqual(self.f.verdict("a")["verdict"], "green", r.stdout)
 
 
+BROKEN = 'test ! -f "$LNG_HOME/broken"'
+
+
+class MergeEnvironmentTest(Case):
+    """A bootstrap or a service that fails after the merge is the environment: the unit keeps its state."""
+
+    def green_unit(self, adapter):
+        self.f.set_adapter(adapter)
+        self.assertEqual(self.f.plan([UNIT_A]).returncode, 0)
+        prompt = self.f.dispatch()["dispatch"][0]["prompt"]
+        wt = self.f.worker(json.loads(Path(prompt.split()[1]).read_text())["base"])
+        self.f.commit(wt, "src/a.txt", "good\n")
+        self.assertEqual(self.f.gate(wt, prompt).stdout.strip(), "")
+        self.assertIn("a: green", self.f.lng("collect", "--run", "r1", "--unit", "a").stdout)
+
+    def attempts(self):
+        path = self.f.home / "runs/r1/units/a.attempts"
+        return path.read_text() if path.exists() else None
+
+    def merge_with_a_broken_environment(self, what, evidence):
+        before = sh(self.f.integ, "git", "rev-parse", "HEAD")
+        state, attempts = self.f.state(), self.attempts()
+        (self.f.home / "broken").write_text("")
+        m = self.f.lng("merge", "--run", "r1", "--unit", "a")
+        self.assertEqual(m.returncode, 6, m.stdout + m.stderr)
+        self.assertIn(f"a: merge undone, {what}:", m.stdout)
+        self.assertIn(evidence, m.stdout)
+        self.assertIn("That is the environment, not the unit", m.stdout)
+        self.assertIn("run lng merge --run r1 --unit a again", m.stdout)
+        self.assertNotIn("lng retry", m.stdout)
+        self.assertEqual(sh(self.f.integ, "git", "rev-parse", "HEAD"), before)
+        self.assertEqual(sh(self.f.integ, "git", "status", "--porcelain"), "")
+        self.assertEqual(self.f.state(), state)
+        self.assertEqual(self.f.state()["units"]["a"]["status"], "green")
+        self.assertEqual(self.attempts(), attempts)
+        self.assertIn("Next: lng merge", self.f.lng("collect", "--run", "r1", "--unit", "a").stdout)
+        (self.f.home / "broken").unlink()
+        m = self.f.lng("merge", "--run", "r1", "--unit", "a")
+        self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
+        self.assertEqual(self.f.state()["units"]["a"]["status"], "merged")
+
+    def test_a_failed_bootstrap_in_merge_is_not_the_units_red(self):
+        a = base_adapter()
+        a["bootstrap"] = {"when": ["src/**"], "cmd": BROKEN}
+        self.green_unit(a)
+        self.merge_with_a_broken_environment("the worktree could not be prepared, so no check ran",
+                                             f"bootstrap {BROKEN} failed (exit 1)")
+
+    def test_a_service_that_does_not_start_in_merge_is_not_the_units_red(self):
+        a = base_adapter()
+        a["services"] = {"svc": {"up": "echo no port; exit 1", "health": BROKEN}}
+        a["checks"]["src"]["services"] = ["svc"]
+        self.green_unit(a)
+        self.merge_with_a_broken_environment("a service of src did not start, so the check did not run",
+                                             "service svc: up failed (exit 1)\nno port")
+
+
 class RussianTest(Case):
     adapter = base_adapter("ru")
 

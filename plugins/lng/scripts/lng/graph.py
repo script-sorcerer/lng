@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -585,6 +586,15 @@ def integration_checks(plan, rd, adapter, unit, files, head, log):
         git(wt, "clean", "-fdq")
 
 
+def environment_problem(results, failure):
+    """What stopped the checks when it was the environment (the bootstrap, a service) and not a check; else None."""
+    if not failure or results[-1]["rc"] not in ("bootstrap", "service"):
+        return None
+    if results[-1]["rc"] == "bootstrap":
+        return "the worktree could not be prepared, so no check ran"
+    return f"a service of {results[-1]['name']} did not start, so the check did not run"
+
+
 def mergeable(rd, unit_id, v, approved_flag):
     if v["verdict"] == "green":
         return True
@@ -649,6 +659,16 @@ def cmd_merge(a):
     except BaseException:
         undo()
         raise
+    broken = environment_problem(results, failure)
+    if broken:
+        if not undo():
+            die(f"{a.unit}: {broken}:\n{failure['evidence']}\nThat is the environment, not the unit, but {integ} "
+                f"moved from {merged_at[:12]}: the merge is NOT undone, check the integration branch by hand", 4)
+        again = f"lng merge --run {a.run} --unit {a.unit}" + (f" --approved --quote {shlex.quote(a.quote)}" if a.approved and a.quote else "")
+        print(f"{a.unit}: merge undone, {broken}:\n{failure['evidence']}\n"
+              f"That is the environment, not the unit: its status and attempts are unchanged. "
+              f"Repair it and run {again} again.")
+        return 6
     if failure:
         failed = results[-1]
         st.update(status="integration-red", integration={
@@ -740,10 +760,9 @@ def cmd_final(a):
     if report["verdict"] == "green":
         drop_check_tree(rd, integ)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
-    if failure and results[-1]["rc"] in ("bootstrap", "service"):
-        what = ("the worktree could not be prepared, so no check ran" if results[-1]["rc"] == "bootstrap"
-                else f"a service of {results[-1]['name']} did not start, so the check did not run")
-        print(f"final: {what}:\n{failure['evidence']}\n"
+    broken = environment_problem(results, failure)
+    if broken:
+        print(f"final: {broken}:\n{failure['evidence']}\n"
               f"That is the environment, not a unit: repair it and run lng final --run {a.run} again.")
     elif failure:
         failed = results[-1]
