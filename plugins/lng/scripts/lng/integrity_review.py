@@ -100,7 +100,8 @@ def approval_path(rd, uid):
 
 
 def approvals(rd, uid):
-    return (load(approval_path(rd, uid)) or {}).get("approvals") or []
+    """The approvals of a unit's tests; a hold's approval sits in the same record with kind "hold"."""
+    return [x for x in (load(approval_path(rd, uid)) or {}).get("approvals") or [] if x.get("kind") != "hold"]
 
 
 def matching(rd, uid, head):
@@ -201,7 +202,7 @@ def cmd_approve(a):
     record = load(approval_path(rd, a.unit)) or {"run": a.run, "unit": a.unit, "approvals": []}
     record["approvals"].append({"quote": a.quote.strip(), "at": now(), "head": v["head"], **snap})
     save(approval_path(rd, a.unit), record)
-    print(msg(lang, "approved", unit=a.unit, head=v["head"][:12], n=len(snap["tests"]), run=a.run))
+    print(msg(lang, "approved", unit=a.unit, head=v["head"][:12], n=len([f for f in v.get("files") or [] if matches(f, masks(adapter))]), run=a.run))
     return 0
 
 

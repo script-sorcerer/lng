@@ -22,6 +22,8 @@ MESSAGES = {
     "en": {
         "tests_scope": "fix the tests inside the scope; never delete, skip or weaken a test to get green; ",
         "static": "static test rules failed: {rules}",
+        "renamed": "; a renamed test counts as deleted: keep its name (its body may change with the behaviour) and "
+                   "add the new case as a new test that fails at the base",
         "static_catalog": "the practice catalog that holds the static test rules is invalid; the orchestrator re-runs lng plan",
         "scratch": "could not build the throwaway worktree at the base",
         "bootstrap": "the throwaway worktree at the base could not be prepared",
@@ -32,7 +34,8 @@ MESSAGES = {
         "p2p": "tests that passed at the base no longer pass: {ids}",
         "no_new": "tests {mode}: no new test; write at least one that fails before the change",
         "not_red": "new tests do not fail at the base, so they do not depend on the change (they pass or are "
-                   "skipped there): {ids}",
+                   "skipped there): {ids}. A done criterion that guards against a regression passes at the base by design: check "
+                   "it inside a test that first asserts the new behaviour",
         "not_red_split": "new tests do not fail on the stubs for the right reason (an assertion or the stub's "
                          "not-implemented, not an import, collection or compile error): {ids}",
         "new_fail": "new tests do not pass at the head: {ids}",
@@ -64,6 +67,8 @@ MESSAGES = {
     "ru": {
         "tests_scope": "исправь тесты внутри границ; никогда не удаляй, не пропускай и не ослабляй тест ради зелёного; ",
         "static": "статические правила тестов не прошли: {rules}",
+        "renamed": "; переименованный тест считается удалённым: сохрани его имя (тело может меняться вместе с "
+                   "поведением) и добавь новый случай новым тестом, который падает на базе",
         "static_catalog": "каталог practice со статическими правилами тестов повреждён; оркестратор повторяет lng plan",
         "scratch": "не удалось создать временный worktree на базе",
         "bootstrap": "не удалось подготовить временный worktree на базе",
@@ -74,7 +79,8 @@ MESSAGES = {
         "p2p": "тесты, которые проходили на базе, больше не проходят: {ids}",
         "no_new": "тесты {mode}: нет нового теста; нужен хотя бы один, который падает до изменения",
         "not_red": "новые тесты не падают на базе, то есть не зависят от изменения (там они проходят или "
-                   "пропускаются): {ids}",
+                   "пропускаются): {ids}. Критерий-страховка от регрессии на базе проходит по замыслу: проверь его внутри "
+                   "теста, который сначала утверждает новое поведение",
         "not_red_split": "новые тесты не падают на заглушках по правильной причине (assertion или not-implemented "
                          "заглушки, а не ошибка импорта, сбора или компиляции): {ids}",
         "new_fail": "новые тесты не проходят на head: {ids}",
@@ -170,7 +176,10 @@ def static_rules(ctx, cfg, pack, info):
                     {"base": info["at_base"], "head": info["at_head"]}, under_test(ctx, pack, info), pack, full,
                     entries)
     if found:
-        return problem(ctx, "static", evidence(found), rules=", ".join(sorted({x[0] for x in found})))
+        p = problem(ctx, "static", evidence(found), rules=", ".join(sorted({x[0] for x in found})))
+        if any(x[0] == "deleted-test" for x in found):
+            p["reason"] += msg(ctx["lang"], "renamed")
+        return p
     return None
 
 

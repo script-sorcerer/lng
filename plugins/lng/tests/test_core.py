@@ -219,7 +219,7 @@ class GateTest(Case):
         self.assertEqual(self.f.gate(self.wt, self.prompt).stdout.strip(), "")
         self.assertEqual(self.f.verdict("a")["verdict"], "hold")
         self.assertNotEqual(self.f.lng("merge", "--run", "r1", "--unit", "a").returncode, 0)
-        self.assertEqual(self.f.lng("merge", "--run", "r1", "--unit", "a", "--approved").returncode, 0)
+        self.assertEqual(self.f.lng("merge", "--run", "r1", "--unit", "a", "--approved", "--quote", "yes").returncode, 0)
 
     def test_integration_failure_reverts_merge(self):
         self.f.commit(self.wt, "src/a.txt", "good\n")
