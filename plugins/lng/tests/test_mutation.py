@@ -88,7 +88,7 @@ class SingleUnitTest(GateCase):
         r = self.f.lng("merge", "--run", "r1", "--unit", "a")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--approved", r.stderr + r.stdout)
-        r = self.f.lng("merge", "--run", "r1", "--unit", "a", "--approved")
+        r = self.f.lng("merge", "--run", "r1", "--unit", "a", "--approved", "--quote", "yes")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 
 

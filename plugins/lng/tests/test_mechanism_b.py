@@ -76,6 +76,13 @@ class ApprovalTest(GateCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return shown.stdout
 
+    def test_approve_counts_the_test_files_the_unit_changed(self):
+        units, edges = pair()
+        self.author(self.start(units, edges)["t"])
+        self.assertEqual(self.lng("review", "--unit", "t").returncode, 0)
+        r = self.lng("approve", "--unit", "t", "--quote", "yes")
+        self.assertIn(": 1 test files", r.stdout)
+
     def test_implementation_waits_for_approval(self):
         units, edges = pair()
         d = self.start(units, edges)["t"]

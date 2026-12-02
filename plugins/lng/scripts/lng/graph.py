@@ -7,6 +7,7 @@ from pathlib import Path
 from . import adapter as adapters
 from . import advice
 from . import gate, integrity, practice, runners, services
+from . import integrity_review as review
 from . import practice_measures
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, matches, msg, now, out, overlap,
                      run_dir, save)
@@ -179,8 +180,10 @@ def cmd_plan(a):
     for a_id, b_id, masks in serialized_pairs(plan):
         print(f"serialized: {a_id} and {b_id} share exclusive files ({', '.join(masks)})")
     lanes = ", ".join(f"{i}={n}" for i, n in plan["planned_lane"].items() if n > 1)
+    tip = out(integ, "rev-parse", "HEAD")
     print(f"plan {plan['run']}: {len(plan['units'])} units, {len(plan.get('edges') or [])} edges, "
-          f"base {state['start'][:12]}" + (f", planned lanes {lanes}" if lanes else ""))
+          f"base {state['start'][:12]}" + (f", new units start at {tip[:12]}" if tip != state["start"] else "")
+          + (f", planned lanes {lanes}" if lanes else ""))
     return 0
 
 
@@ -387,6 +390,10 @@ def cmd_collect(a):
     elif moved and st["status"] not in SETTLED:
         line = (f"{a.unit}: the worker committed {moved[:12]} after the gate checked {v['head'][:12]}. "
                 f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
+    elif not v and (rd / "units" / f"{a.unit}.gate.lock").exists():
+        st["status"] = "no-verdict"
+        line = (f"{a.unit}: the gate began and stopped without a verdict (killed or crashed, see ~/.cache/lng/gate.log). "
+                f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
     elif not v:
         st["status"] = "no-verdict"
         line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
@@ -398,7 +405,8 @@ def cmd_collect(a):
         lines = {
             "green": lambda: f"{a.unit}: green, {v['head'][:12]}, lane {v.get('lane')}. Next: lng merge --run {a.run} --unit {a.unit}",
             "hold": lambda: (f"{a.unit}: checks passed, but a person decides ({v['reason']}; "
-                             f"{', '.join(v.get('files', [])[:5])}). After their yes: lng merge --run {a.run} --unit {a.unit} --approved"),
+                             f"{', '.join(held_first(load(rd / 'adapter.json') or {}, v.get('files', []))[:5])}). After their "
+                             f"yes: lng merge --run {a.run} --unit {a.unit} --approved --quote \"<their words>\""),
             "tests-review": lambda: (f"{a.unit}: {v['reason']}. Run lng review --run {a.run} --unit {a.unit} and show its output to the person; after their explicit yes: "
                                      f"lng approve --run {a.run} --unit {a.unit} --quote \"<their words>\", then lng merge"),
             "interface-gap": lambda: (f"{a.unit}: mutants survived outside the tests unit's interface ({v['reason']}). "
@@ -427,9 +435,21 @@ def cmd_collect(a):
     return 0
 
 
+def held_first(adapter, files):
+    """The files that put the unit in the hold lane, then the rest."""
+    held = [f for f in files if matches(f, adapters.hold_masks(adapter))]
+    return held + [f for f in files if f not in held]
+
+
 def red_line(a, rd, v, st):
     """The hook's block does not resume a background worker, so the orchestrator relays the return text."""
     from .gate import return_text, run_adapter
+    if v.get("fresh"):
+        kind = "lng:test-author" if v.get("kind") == "tests" else "lng:worker"
+        return (f"{a.unit}: red: {v['reason']}. The worker's transcript keeps those calls, so this worker cannot get "
+                f"green. Stop it, run lng retry --run {a.run} --unit {a.unit}, and start a fresh {kind} (isolation "
+                "worktree) with the retry output as its prompt; add: read the contract only with the Read tool and "
+                "name no path under ~/.cache/lng in any shell or Python command.")
     adapter = run_adapter(rd) or {}
     if advice.withheld(adapter, rd / "units", v):
         return advice.withheld_line(a.run, a.unit, v, rd / "units")
@@ -576,6 +596,8 @@ def cmd_merge(a):
     v = load(rd / "units" / f"{a.unit}.verdict.json")
     if not v:
         die("no verdict")
+    if v["verdict"] == "hold" and a.approved and not (a.quote or "").strip():
+        die(f"{a.unit}: --approved needs --quote \"<the person's words>\"; lng records who said yes and how")
     if not mergeable(rd, a.unit, v, a.approved):
         die(f"verdict {v['verdict']}: not mergeable" + (" (needs --approved after the person's yes)" if v["verdict"] == "hold" else ""))
     integ = plan["integration_worktree"]
@@ -633,6 +655,11 @@ def cmd_merge(a):
         print(f"{a.unit}: merge undone, {st['integration']['reason']}. Next: lng retry --run {a.run} --unit {a.unit}")
         return 5
     st.update(status="merged", merge=merged_at, approved=bool(a.approved) or None)
+    if v["verdict"] == "hold" and a.approved:
+        record = load(review.approval_path(rd, a.unit)) or {"run": a.run, "unit": a.unit, "approvals": []}
+        record["approvals"].append({"kind": "hold", "quote": a.quote.strip(), "at": now(), "head": v["head"],
+                                    "files": held_first(adapter or {}, v.get("files", []))})
+        save(review.approval_path(rd, a.unit), record)
     for t_id in handed_tests(plan, state["units"], unit):
         state["units"][t_id].update(status="merged", merge=merged_at)
     save(rd / "state.json", state)
@@ -788,6 +815,7 @@ def register(sub):
             s.add_argument("--agent", required=True)
         if name == "merge":
             s.add_argument("--approved", action="store_true")
+            s.add_argument("--quote", help="the person's words of approval for a hold")
         if name == "lesson":
             s.add_argument("--text", required=True)
         s.set_defaults(func=fn)

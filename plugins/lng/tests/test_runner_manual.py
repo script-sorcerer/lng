@@ -138,7 +138,7 @@ class ManualLaneThreeTest(ManualCase):
         self.evidence("--pass", "--note", "ok")
         self.assertEqual(self.f.verdict("a")["verdict"], "hold")
         self.assertEqual(self.merge().returncode, 1)
-        self.assertEqual(self.merge("--approved").returncode, 0)
+        self.assertEqual(self.merge("--approved", "--quote", "yes").returncode, 0)
 
 
 if __name__ == "__main__":

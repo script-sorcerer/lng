@@ -227,7 +227,7 @@ def start_parameters(path, uid, req, contract):
              f"Advise on unit {uid}: verdict {req['for']['verdict']}, attempt {req['for']['attempt']} of "
              f"{MAX_ATTEMPTS}. The request is in the file above.",
              f"The {'test author' if req['kind'] == 'tests' else 'worker'} works under the rules in {req['rules']}."]
-    if "blind" in req:
+    if req.get("blind"):
         safe = diff_paths(contract)
         diff = (f"When the verdict names a head, diff only these paths: git -C <worktree> diff <base>..<head> -- "
                 f"{' '.join(safe)}" if safe else "Do not run git diff.")

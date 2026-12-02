@@ -194,6 +194,8 @@ def evaluate(ctx, cache=None):
     def red(problem):
         v.update(verdict=problem.get("verdict", "red"), reason=problem["reason"],
                  evidence=problem.get("evidence", ""), scope=problem.get("scope") or v["scope"])
+        if problem.get("fresh"):
+            v["fresh"] = True
         if "not a git repository" in (v["evidence"] or "") and not (ctx["adapter"].get("tests") or {}).get("git"):
             v["reason"] += msg(ctx["lang"], "needs_git")
         return v
@@ -203,7 +205,8 @@ def evaluate(ctx, cache=None):
         return red(problem)
     touched = new_run_state_hits(ctx)
     if touched:
-        return red({"reason": msg(ctx["lang"], "run_state", n=len(touched)), "evidence": "\n".join(touched[:20])})
+        return red({"reason": msg(ctx["lang"], "run_state", n=len(touched)), "evidence": "\n".join(touched[:20]),
+                        "fresh": True})
     v["lane"] = ctx["lane"] = adapters.lane(ctx["adapter"], ctx["files"])
     problem = practice_gate.check(ctx)
     if problem:
@@ -277,7 +280,7 @@ def return_text(v, lang):
         "EVIDENCE",
         v.get("evidence") or "-",
         f"SCOPE {v['scope']}",
-        msg(lang, "fix_and_stop"),
+        msg(lang, "stop_for_fresh" if v.get("fresh") else "fix_and_stop"),
     ])
 
 
