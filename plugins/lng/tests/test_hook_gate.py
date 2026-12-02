@@ -1,5 +1,6 @@
 """Ticket 29: the gate in the stop hook. Whose background work holds it back, a gate longer than the hook may live,
 a gate that fails, a worktree that did not start from the base, and the run-state audit of shell commands."""
+import fcntl
 import json
 import os
 import subprocess
@@ -75,6 +76,9 @@ class DetachTest(OneUnit):
         self.assertEqual(w.returncode, 0, w.stderr)
         self.assertIn("a: green", w.stdout)
         self.assertEqual(self.f.verdict("a")["verdict"], "green")
+        with open(self.f.home / "runs/r1/units/a.gate.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        self.assertNotIn("error", [x["decision"] for x in log(self.f)], log(self.f))
         self.assertEqual([x["decision"] for x in log(self.f)].count("start"), 1, log(self.f))
         self.assertTrue(any("already running" in (x.get("why") or "") for x in log(self.f)), log(self.f))
 

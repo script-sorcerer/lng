@@ -323,9 +323,7 @@ def within_hook(event, seen, wait=None):
             null = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2):
                 os.dup2(null, fd)
-            data = json.dumps(run_event(event, seen)).encode()
-            while data:
-                data = data[os.write(w, data):]
+            hand_back(w, json.dumps(run_event(event, seen)).encode())
         except BaseException as e:  # noqa: BLE001 - the child must never return into the hook's code
             try:
                 trace(decision="error", why=f"the gate failed: {type(e).__name__}: {e}"[:300], **seen)
@@ -346,6 +344,16 @@ def within_hook(event, seen, wait=None):
         return json.loads(data) if data else None
     except ValueError:
         return None
+
+
+def hand_back(w, data):
+    """Hands the gate's decision to the hook that is still waiting. A hook that detached has closed the pipe: the
+    verdict is already on disk, so there is no one to hand the decision to and nothing has failed."""
+    try:
+        while data:
+            data = data[os.write(w, data):]
+    except BrokenPipeError:
+        return
 
 
 def gate_lock(unit_dir, uid, wait=2.0):
