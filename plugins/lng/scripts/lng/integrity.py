@@ -1,3 +1,5 @@
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from . import integrity_run as tr
 from . import integrity_split as split
 from . import integrity_static as st
 from . import packs, services
-from .common import load, matches
+from .common import load, matches, save
 
 REPORTS = tr.REPORTS
 STRICT = ("required", "mutation")
@@ -221,6 +223,16 @@ def suite_files(ctx, cfg, pack, info, skip):
     return runnable(tests, pack)
 
 
+def base_suite_path(ctx, cfg, base, files):
+    """Where the suite run at the base is kept for this run. Every unit cut from the same base, and every retry,
+    compares against the same run, so it runs once."""
+    if not files or not ctx.get("run_dir"):
+        return None
+    key = json.dumps({"base": base, "files": files, "tests": cfg, "bootstrap": ctx["adapter"].get("bootstrap")},
+                     sort_keys=True)
+    return Path(ctx["run_dir"]) / "suite-base" / f"{hashlib.sha256(key.encode()).hexdigest()[:24]}.json"
+
+
 def unclean(res):
     return res["ran"] and (not res["complete"] or any(o != "pass" for o in res["results"].values()))
 
@@ -235,7 +247,13 @@ def runs(ctx, cfg, pack, info):
         suite = suite_files(ctx, cfg, pack, info, set(info["new"]) | set(up_files))
         head, above, whole = in_scratch(ctx, info["head"], [info["new"], up_files, suite], cfg, pack)
         before = [f for f in suite if f in info["at_base"]]
-        base, whole_base = in_scratch(ctx, info["base"], [info["old"], before], cfg, pack)
+        kept = base_suite_path(ctx, cfg, info["base"], before)
+        whole_base = load(kept) if kept else None
+        base, fresh_base = in_scratch(ctx, info["base"], [info["old"], [] if whole_base else before], cfg, pack)
+        if not whole_base:
+            whole_base = fresh_base
+            if kept and fresh_base["ran"] and not unclean(fresh_base):
+                save(kept, fresh_base)
         cross = None
         if fresh:
             present = [f for f in info["tests"] if f in info["at_head"]]
@@ -253,7 +271,7 @@ def runs(ctx, cfg, pack, info):
                 continue  # the new tests do not build against the old code: that is red first in a compiled language
             return problem(ctx, "incomplete", tr.output_tail(res), where=where, report=cfg.get("report", "junit"))
     return (base_loads(ctx, base) or upstream_check(ctx, above, expected, up)
-            or suite_check(ctx, whole, whole_base) or judge(ctx, info, base, cross, head, split, fresh)
+            or judge(ctx, info, base, cross, head, split, fresh) or suite_check(ctx, whole, whole_base)
             or budget(ctx, cfg, pack, info, head, base, above, expected, up))
 
 

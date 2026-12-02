@@ -1,11 +1,12 @@
 import hashlib
 import json
+import shutil
 import time
 from pathlib import Path
 
 from . import adapter as adapters
 from . import advice
-from . import integrity, practice, runners, services
+from . import gate, integrity, practice, runners, services
 from . import practice_measures
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, matches, msg, now, out, overlap,
                      run_dir, save)
@@ -16,7 +17,7 @@ PRACTICE_CAP = 24
 AFTER_LINES = 40
 
 
-def validate(plan, adapter=None):
+def validate(plan, adapter=None, merged=()):
     errors = []
     units = plan.get("units") or []
     ids = [u.get("id") for u in units]
@@ -75,7 +76,7 @@ def validate(plan, adapter=None):
     by_id = {u["id"]: u for u in units}
     for n, a in enumerate(ids):
         for b in ids[n + 1:]:
-            if b in reach[a] or a in reach[b]:
+            if b in reach[a] or a in reach[b] or a in merged or b in merged:
                 continue
             shared = [(p, q) for p in by_id[a]["scope"] for q in by_id[b]["scope"] if overlap(p, q)]
             if shared:
@@ -141,11 +142,15 @@ def cmd_plan(a):
     integ = Path(plan.get("integration_worktree") or ".").resolve()
     adapter_path = Path(a.adapter or plan.get("adapter") or integ / adapters.DEFAULT_PATH)
     adapter = adapters.load_adapter(adapter_path)
-    errors = validate(plan, adapter)
+    old = load(run_dir(plan["run"]) / "state.json") if ID_RE.match(plan.get("run") or "") else None
+    merged = {i for i, st in ((old or {}).get("units") or {}).items() if st.get("status") == "merged"}
+    errors = validate(plan, adapter, merged)
     if errors:
         print("\n".join(errors))
         return 1
     rd = run_dir(plan["run"])
+    if plan.get("advisor") is False:
+        adapter = {**adapter, "advisor": False}
     if out(integ, "rev-parse", "--show-toplevel") != str(integ):
         die(f"{integ} is not the root of a worktree")
     rules, problems = practice.check_project(integ / practice.PROJECT_DIR, adapter)
@@ -319,6 +324,11 @@ def cmd_next(a):
         ready.append(u)
         holders[u["id"]] = set(hits.get(u["id"], []))
     picked = ready[:max(0, a.max - len(busy))]
+    if a.peek:
+        print(json.dumps({"ready": [u["id"] for u in ready], "would_start": [u["id"] for u in picked],
+                          "exclusive_wait": held, "busy": busy},
+                         ensure_ascii=False, indent=2))
+        return 0
     result = []
     for u in picked:
         try:
@@ -327,12 +337,26 @@ def cmd_next(a):
             print(f"{u['id']}: {e}", file=__import__("sys").stderr)
             continue
         units[u["id"]].update(status="working", base=base, dispatched=now())
+        units[u["id"]].setdefault("first_dispatched", units[u["id"]]["dispatched"])
         result.append(dispatch(u, write_contract(rd, plan, u, base), adapter))
         save(rd / "state.json", state)
     save(rd / "state.json", state)
     print(json.dumps({"dispatch": result, "waiting": len(ready) - len(picked), "exclusive_wait": held, "busy": busy,
                       "done": all(units[i]["status"] == "merged" for i in ids)}, ensure_ascii=False, indent=2))
     return 0
+
+
+def cmd_wait(a):
+    """Block until no gate checks the unit, then print what `lng collect` prints. For the orchestrator's background
+    shell: its task notification is the wake-up, so nothing polls in the model."""
+    rd = run_dir(a.run)
+    deadline = time.monotonic() + a.timeout
+    while gate.gate_running(rd / "units", a.unit):
+        if time.monotonic() > deadline:
+            print(f"{a.unit}: the gate still runs after {a.timeout} s; run lng wait again")
+            return 3
+        time.sleep(2)
+    return cmd_collect(a)
 
 
 def cmd_started(a):
@@ -342,12 +366,27 @@ def cmd_started(a):
     return 0
 
 
+def after_verdict(v):
+    """The worktree's HEAD when the worker committed after the gate checked its verdict's head, else None."""
+    if not v or not v.get("worktree") or not v.get("head") or not Path(v["worktree"]).is_dir():
+        return None
+    head = git(v["worktree"], "rev-parse", "HEAD")
+    now = head.stdout.strip() if head.returncode == 0 else ""
+    return now if now and now != v["head"] else None
+
+
 def cmd_collect(a):
     rd, plan, state = plan_and_state(a.run, a.unit)
     st = state["units"][a.unit]
+    running = gate.gate_running(rd / "units", a.unit)
     v = load(rd / "units" / f"{a.unit}.verdict.json")
-    if not v and gate_running(a.unit):
-        line = f"{a.unit}: the gate is still checking; collect again after the worker's task notification."
+    moved = after_verdict(v)
+    if running:
+        line = (f"{a.unit}: the gate is still checking. Run in the background: lng wait --run {a.run} --unit {a.unit}; "
+                "it ends with the verdict and the next step.")
+    elif moved and st["status"] not in SETTLED:
+        line = (f"{a.unit}: the worker committed {moved[:12]} after the gate checked {v['head'][:12]}. "
+                f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
     elif not v:
         st["status"] = "no-verdict"
         line = (f"{a.unit}: no verdict, the gate did not run (see ~/.cache/lng/gate.log). "
@@ -372,6 +411,9 @@ def cmd_collect(a):
             "busy": lambda: f"{a.unit}: the heavy-check lock was busy: {v['reason']}. Later tell the worker: finish again, the gate re-checks",
             "deferred": lambda: (f"{a.unit}: the quick checks passed; {', '.join(v.get('deferred', []))} are too long for the "
                                  f"stop hook. Run in the background, then collect again: lng recheck --run {a.run} --unit {a.unit}"),
+            "error": lambda: (f"{a.unit}: the gate failed, not the worker: {v['reason']} (traceback in the verdict "
+                              f"file). Repair the cause (the adapter, the environment), then lng recheck --run {a.run} "
+                              f"--unit {a.unit} in the background; when lng itself is at fault, tell the person."),
             "blocked": lambda: advice.blocked_line(a.run, a.unit, st.get("agent") or v.get("agent_id") or "<agent id>", v,
                                                    load(rd / "adapter.json"), rd / "units"),
         }
@@ -383,25 +425,6 @@ def cmd_collect(a):
     save(rd / "state.json", state)
     print(line)
     return 0
-
-
-def gate_running(unit, within=900):
-    """The last gate.log line about this unit is a start younger than the hook can live."""
-    from .common import HOME
-    path = HOME / "gate.log"
-    for line in reversed(path.read_text(errors="replace").splitlines() if path.exists() else []):
-        try:
-            x = json.loads(line)
-        except ValueError:
-            continue
-        if x.get("unit") == unit:
-            if x.get("decision") != "start":
-                return False
-            try:
-                return time.time() - time.mktime(time.strptime(x["at"][:19], "%Y-%m-%dT%H:%M:%S")) < within
-            except (KeyError, ValueError):
-                return False
-    return False
 
 
 def red_line(a, rd, v, st):
@@ -491,9 +514,33 @@ def record_tree_passes(rd, integ, head, adapter, results):
         save(rd / "tree-passes.json", seen)
 
 
+def check_tree(rd, integ, head):
+    """The run's own detached worktree at `head`, where merge and final run their checks. The integration worktree
+    is never written by a check, so edits there survive a merge or a final run. Ignored files (build caches, the
+    bootstrap's output) stay between uses."""
+    wt = Path(rd) / "check"
+    if (wt / ".git").exists() and git(wt, "checkout", "-q", "--force", "--detach", head).returncode == 0:
+        git(wt, "clean", "-fdq")
+        return wt
+    shutil.rmtree(wt, ignore_errors=True)
+    git(integ, "worktree", "prune")
+    r = git(integ, "worktree", "add", "--force", "--detach", str(wt), head)
+    if r.returncode:
+        raise SystemExit(f"could not make the check worktree {wt}: {r.stderr.strip()}")
+    return wt
+
+
+def drop_check_tree(rd, integ):
+    wt = Path(rd) / "check"
+    if wt.exists() and git(integ, "worktree", "remove", "--force", str(wt)).returncode:
+        shutil.rmtree(wt, ignore_errors=True)
+        git(integ, "worktree", "prune")
+
+
 def integration_checks(plan, rd, adapter, unit, files, head, log):
     integ = plan["integration_worktree"]
-    ctx = {"root": integ, "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
+    wt = check_tree(rd, integ, head)
+    ctx = {"root": str(wt), "head": head, "unit": unit, "adapter": adapter, "run_dir": rd, "files": files}
     checks = [c for c in adapters.select_checks(adapter, files, (unit or {}).get("checks", []) if unit else
                                                 [c for u in plan["units"] for c in u.get("checks", [])],
                                                 final=unit is None)
@@ -508,8 +555,8 @@ def integration_checks(plan, rd, adapter, unit, files, head, log):
         record_tree_passes(rd, integ, head, adapter, results)
         return results, failure
     finally:
-        git(integ, "reset", "-q", "--hard", "HEAD")
-        git(integ, "clean", "-fdq")
+        git(wt, "reset", "-q", "--hard", head)
+        git(wt, "clean", "-fdq")
 
 
 def mergeable(rd, unit_id, v, approved_flag):
@@ -560,11 +607,7 @@ def cmd_merge(a):
     record_tree_passes(rd, integ, v["head"], adapter, v.get("checks"))
 
     def undo():
-        if out(integ, "rev-parse", "HEAD") == merged_at:
-            git(integ, "reset", "-q", "--hard", before)
-            git(integ, "clean", "-fdq")
-            return True
-        return False
+        return out(integ, "rev-parse", "HEAD") == merged_at and git(integ, "reset", "-q", "--keep", before).returncode == 0
 
     try:
         results, failure = integration_checks(plan, rd, adapter, unit, files, merged_at,
@@ -575,6 +618,9 @@ def cmd_merge(a):
                 "the merge is NOT undone, check the integration branch by hand", 4)
         print(f"{a.unit}: the heavy-check lock was busy; merge undone, try lng merge again later")
         return 3
+    except BaseException:
+        undo()
+        raise
     if failure:
         failed = results[-1]
         st.update(status="integration-red", integration={
@@ -658,6 +704,8 @@ def cmd_final(a):
         if measure_red and not failure:
             report["evidence"] = measure_red["reason"]
     save(rd / "final.json", report)
+    if report["verdict"] == "green":
+        drop_check_tree(rd, integ)
     print(f"final: {report['verdict']}, lane {report['lane']}, open {len(open_units)}, log {rd / 'final.log'}")
     if failure and results[-1]["rc"] in ("bootstrap", "service"):
         what = ("the worktree could not be prepared, so no check ran" if results[-1]["rc"] == "bootstrap"
@@ -708,7 +756,9 @@ def cmd_status(a):
         st = state["units"][u["id"]]
         attempts = rd / "units" / f"{u['id']}.attempts"
         tries = attempts.read_text() if attempts.exists() else "0"
-        print(f"{u['id']:<20} {st['status']:<16} red {tries}  agent {st.get('agent', '-')}  {u['title']}")
+        contract = rd / "units" / f"{u['id']}.json"
+        where = f"  contract {contract}" if st["status"] in RUNNING and contract.exists() else ""
+        print(f"{u['id']:<20} {st['status']:<16} red {tries}  agent {st.get('agent', '-')}  {u['title']}{where}")
     return 0
 
 
@@ -722,7 +772,13 @@ def register(sub):
         s.add_argument("--run", required=True)
         if name == "next":
             s.add_argument("--max", type=int, default=4)
+            s.add_argument("--peek", action="store_true", help="list the ready units; dispatch and mark nothing")
         s.set_defaults(func=fn)
+    s = sub.add_parser("wait", help="wait until the unit's gate ends, then print what collect prints")
+    s.add_argument("--run", required=True)
+    s.add_argument("--unit", required=True)
+    s.add_argument("--timeout", type=int, default=3600)
+    s.set_defaults(func=cmd_wait)
     for name, fn in (("started", cmd_started), ("collect", cmd_collect), ("merge", cmd_merge),
                      ("retry", cmd_retry), ("lesson", cmd_lesson)):
         s = sub.add_parser(name)

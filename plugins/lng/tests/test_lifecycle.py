@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from fixture import Fixture, sh, unit
+from test_hook_gate import started_shell
 from test_split import FILES, TEST_ADD, TRACE, split_adapter
 
 STUB = "def add(a, b):\n    raise NotImplementedError\n"
@@ -120,25 +121,39 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(nxt["done"])
         self.assertEqual([x["unit"] for x in nxt["dispatch"]], ["b"])
 
-    def test_red_after_merge_is_undone_even_when_checks_leave_files(self):
+    def test_red_after_merge_is_undone_and_checks_never_write_the_integration_worktree(self):
         a = split_adapter()
         a["checks"]["litter"] = {"cmd": "touch build.out", "timeout": 60}
-        a["always"] = ["litter"] + a["always"]
+        a["checks"]["pair"] = {"cmd": "test ! -f lib/c.txt || test \"$(cat lib/b.txt)\" != a", "timeout": 60}
+        a["always"] = ["litter", "pair"] + a["always"]
         self.f = self.fixture(a)
-        self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"])]).returncode, 0)
-        d = self.f.dispatch()["dispatch"][0]
+        self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"]), unit("c", ["lib/c.txt"])]).returncode, 0)
+        ds = {d["unit"]: d for d in self.f.dispatch()["dispatch"]}
+        for uid, rel, text in (("c", "lib/c.txt", "c\n"), ("a", "lib/b.txt", "a\n")):
+            wt = self.f.worker(self.contract(ds[uid])["base"])
+            self.f.commit(wt, rel, text)
+            self.f.gate(wt, ds[uid]["prompt"], said=f"DONE {uid}")
+            self.assertEqual(self.f.verdict(uid)["verdict"], "green", self.f.verdict(uid))
+        self.assertEqual(self.lng("merge", "--unit", "c").returncode, 0)
         before = sh(self.f.integ, "git", "rev-parse", "HEAD")
-        wt = self.f.worker(self.contract(d)["base"])
-        self.f.commit(wt, "lib/b.txt", "a\n")
-        self.f.gate(wt, d["prompt"], said="DONE a")
-        self.assertEqual(self.f.verdict("a")["verdict"], "green", self.f.verdict("a"))
-        (self.f.integ / ".fail-here").write_text("")
         r = self.lng("merge", "--unit", "a")
         self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
         self.assertEqual(sh(self.f.integ, "git", "rev-parse", "HEAD"), before)
-        self.assertEqual(sh(self.f.integ, "git", "status", "--porcelain"), "")
+        self.assertEqual(sh(self.f.integ, "git", "status", "--porcelain", "--ignored"), "")
         self.assertEqual(self.status("a"), "integration-red")
         self.assertIn("integration-red", self.lng("collect", "--unit", "a").stdout)
+
+    def test_final_leaves_edits_in_the_integration_worktree_alone(self):
+        self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"])]).returncode, 0)
+        d = self.f.dispatch()["dispatch"][0]
+        wt = self.f.worker(self.contract(d)["base"])
+        self.f.commit(wt, "lib/b.txt", "a\n")
+        self.f.gate(wt, d["prompt"], said="DONE a")
+        self.assertEqual(self.lng("merge", "--unit", "a").returncode, 0)
+        r = self.f.lng("final", "--run", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sh(self.f.integ, "git", "status", "--porcelain", "--ignored"), "")
+        self.assertNotIn("check", sh(self.f.repo, "git", "worktree", "list"))
 
     def test_retry_keeps_attempts_and_refuses_exhausted_without_a_rewrite(self):
         self.assertEqual(self.f.plan([unit("a", ["lib/b.txt"])]).returncode, 0)
@@ -232,7 +247,8 @@ class Lifecycle(unittest.TestCase):
         self.lng("started", "--unit", "a", "--agent", "a1")
         wt = self.f.worker(self.contract(d)["base"])
         self.f.commit(wt, "lib/b.txt", "a\n")
-        self.f.gate(wt, d["prompt"], said="DONE a", background=[{"id": "b9", "type": "bash", "status": "running"}])
+        self.f.gate(wt, d["prompt"], said="DONE a", background=[{"id": "b9k2m", "type": "bash", "status": "running"}],
+                    transcript=self.f.transcript(d["prompt"], started_shell("b9k2m")))
         self.assertIsNone(self.f.verdict("a"))
         r = self.lng("recheck", "--unit", "a")
         self.assertEqual(r.returncode, 0, r.stderr)

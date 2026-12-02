@@ -1,6 +1,10 @@
+import fcntl
 import json
 import os
+import re
+import select
 import sys
+import traceback
 import time
 from datetime import datetime
 from pathlib import Path
@@ -82,13 +86,25 @@ def last_word(event):
 
 
 def own_background(event):
-    """Running background work that may be the stopping agent's own. The payload lists the whole session's
-    tasks: the stopping agent itself and its sibling subagents are there as "running", so subagents never count."""
+    """Running background work of the stopping agent itself. The payload lists the whole session's tasks: the
+    orchestrator's shells and monitors, and every subagent, the stopping one included. Subagents never count. A shell
+    or monitor counts when the agent's own transcript names its id (the tool result that started it does); when the
+    transcript cannot be read, every running one counts."""
     tasks = event.get("background_tasks") or []
     if not isinstance(tasks, list):
         return bool(tasks)
-    return [t for t in tasks if not isinstance(t, dict) or (
-        t.get("type") != "subagent" and t.get("id") != event.get("agent_id") and t.get("status", "running") == "running")]
+    odd = [t for t in tasks if not isinstance(t, dict)]
+    running = [t for t in tasks if isinstance(t, dict) and t.get("type") != "subagent"
+               and t.get("id") != event.get("agent_id") and t.get("status", "running") == "running"]
+    if not running:
+        return odd
+    try:
+        with open(event.get("agent_transcript_path") or "", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        return odd + running
+    return odd + [t for t in running if not t.get("id") or re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(str(t['id']))}(?![A-Za-z0-9])", text)]
 
 
 def run_adapter(run_dir):
@@ -115,6 +131,10 @@ def structure(ctx, v):
     base = unit["base"]
     if git(root, "merge-base", "--is-ancestor", base, "HEAD").returncode:
         return red("no_base", "", msg(lang, "no_base_scope", full=base), base=base[:12])
+    foreign = older_than_unit(ctx, root, base)
+    if foreign:
+        return red("foreign", "\n".join(foreign[:20]), msg(lang, "foreign_scope", full=base) + scope_line,
+                   n=len(foreign), sample=foreign[0][:60], base=base[:12])
     dirty = out(root, "status", "--porcelain")
     if dirty:
         return red("dirty", dirty[:3000], msg(lang, "dirty_scope"))
@@ -126,6 +146,35 @@ def structure(ctx, v):
     if outside:
         return red("outside", "\n".join(outside), msg(lang, "outside_scope", base=base[:12]) + scope_line)
     return None
+
+
+def older_than_unit(ctx, root, base):
+    """Commits after the base whose committer time is before the unit was first dispatched: the worktree began at
+    another commit (the main clone's HEAD) and carries its history, so the worker did not start from the base."""
+    st = ((load(Path(ctx["run_dir"]) / "state.json") or {}).get("units") or {}).get(ctx["unit"]["id"]) or {}
+    since = st.get("first_dispatched") or st.get("dispatched")
+    try:
+        since = datetime.strptime(since, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (TypeError, ValueError):
+        return []
+    rows = (line.split(" ", 2) for line in out(root, "log", "--format=%ct %h %s", f"{base}..HEAD").splitlines())
+    return [f"{h} {subject}" for ct, h, subject in (r for r in rows if len(r) == 3) if int(ct) < since]
+
+
+def new_run_state_hits(ctx):
+    """Run-state hits no earlier red of this unit reported. A read that was reported once is not reported again:
+    the transcript keeps the call for good and the worker cannot undo it. A write is reported every time, because
+    what it changed stays changed; a retry starts clean."""
+    unit_dir, uid = Path(ctx["unit_dir"]), ctx["unit"]["id"]
+    seen_path = unit_dir / f"{uid}.run-state-seen.json"
+    seen = set(load(seen_path) or [])
+    found = blind.run_state_hits(ctx.get("transcript"), str(unit_dir / f"{uid}.json"))
+    hits = [(f"{n}:{text}", kind, text) for n, kind, text in found]
+    new = [text for key, kind, text in hits if kind == "write" or key not in seen]
+    reads = {key for key, kind, _ in hits if kind == "read"}
+    if reads - seen:
+        save(seen_path, sorted(seen | reads))
+    return new
 
 
 def gate_checks(ctx):
@@ -145,12 +194,14 @@ def evaluate(ctx, cache=None):
     def red(problem):
         v.update(verdict=problem.get("verdict", "red"), reason=problem["reason"],
                  evidence=problem.get("evidence", ""), scope=problem.get("scope") or v["scope"])
+        if "not a git repository" in (v["evidence"] or "") and not (ctx["adapter"].get("tests") or {}).get("git"):
+            v["reason"] += msg(ctx["lang"], "needs_git")
         return v
 
     problem = structure(ctx, v)
     if problem:
         return red(problem)
-    touched = blind.run_state_hits(ctx.get("transcript"), str(Path(ctx["unit_dir"]) / f"{unit['id']}.json"))
+    touched = new_run_state_hits(ctx)
     if touched:
         return red({"reason": msg(ctx["lang"], "run_state", n=len(touched)), "evidence": "\n".join(touched[:20])})
     v["lane"] = ctx["lane"] = adapters.lane(ctx["adapter"], ctx["files"])
@@ -234,6 +285,9 @@ def verdict_path(unit_dir, uid):
     return Path(unit_dir) / f"{uid}.verdict.json"
 
 
+HOOK_WAIT = float(os.environ.get("LNG_HOOK_WAIT") or 420)
+
+
 def cmd_gate(_):
     try:
         event = json.load(sys.stdin)
@@ -249,10 +303,92 @@ def cmd_gate(_):
     if own_background(event):
         trace(decision="skip", why="background tasks still running", **seen)
         return 0
-    decision = run_event(event, seen)
+    decision = within_hook(event, seen)
     if decision:
         print(json.dumps(decision, ensure_ascii=False))
     return 0
+
+
+def within_hook(event, seen, wait=None):
+    """The gate runs in a child process in a session of its own; the hook waits for it at most `wait` seconds. The
+    harness ends an agent whose stop hook stays silent for about ten minutes, and a gate inside the hook would die
+    with it. A longer gate goes on detached and writes its verdict, which `lng wait` and `lng collect` find."""
+    wait = HOOK_WAIT if wait is None else wait
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            data = json.dumps(run_event(event, seen)).encode()
+            while data:
+                data = data[os.write(w, data):]
+        except BaseException as e:  # noqa: BLE001 - the child must never return into the hook's code
+            try:
+                trace(decision="error", why=f"the gate failed: {type(e).__name__}: {e}"[:300], **seen)
+            except BaseException:  # noqa: BLE001 - nothing is left to tell
+                pass
+        finally:
+            os._exit(0)
+    os.close(w)
+    with os.fdopen(r, "rb") as pipe:
+        ready, _, _ = select.select([pipe], [], [], wait)
+        if not ready:
+            trace(decision="detached", why=f"the gate takes longer than {wait:g} s; it goes on and writes the verdict",
+                  **seen)
+            return None
+        data = pipe.read()
+    os.waitpid(pid, 0)
+    try:
+        return json.loads(data) if data else None
+    except ValueError:
+        return None
+
+
+def gate_lock(unit_dir, uid, wait=2.0):
+    """The unit's gate lock, held while a gate checks it; None when another gate holds it. It waits a moment, so a
+    look by `gate_running` at the same instant does not cost the stop its gate."""
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(Path(unit_dir) / f"{uid}.gate.lock", "a+")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                handle.close()
+                return None
+            time.sleep(0.05)
+    handle.seek(0)
+    handle.truncate()
+    handle.write(json.dumps({"pid": os.getpid(), "at": now()}))
+    handle.flush()
+    return handle
+
+
+def gate_running(unit_dir, uid):
+    path = Path(unit_dir) / f"{uid}.gate.lock"
+    if not path.exists():
+        return False
+    with open(path) as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    return False
+
+
+def failed(unit_dir, base_v, error):
+    """A gate that raised: the verdict `error` names it. No attempt is spent: the worker did not cause it."""
+    v = {**base_v, "verdict": "error", "reason": f"the gate failed: {type(error).__name__}: {error}"[:600],
+         "evidence": "".join(traceback.format_exception(type(error), error, error.__traceback__))[-3000:]}
+    save(verdict_path(unit_dir, base_v["unit"]), v)
+    return v
 
 
 def checked_just_now(old, event, secs=None):
@@ -280,6 +416,23 @@ def run_event(event, seen):
     if adapter is None:
         trace(decision="skip", why="no adapter snapshot in the run", ref=ref, **seen)
         return None
+    lock = gate_lock(unit_dir, unit["id"])
+    if lock is None:
+        trace(decision="skip", why="a gate for this unit is already running; it writes the verdict", unit=unit["id"],
+              **seen)
+        return None
+    base_v = {"run": unit["run"], "unit": unit["id"], "at": now(), "agent_id": event.get("agent_id")}
+    try:
+        return checked(event, seen, unit, unit_dir, run_dir, adapter, base_v)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - any failure becomes a verdict, never a silent exit
+        v = failed(unit_dir, base_v, e)
+        trace(decision="error", unit=unit["id"], reason=v["reason"], **seen)
+        return None
+    finally:
+        lock.close()
+
+
+def checked(event, seen, unit, unit_dir, run_dir, adapter, base_v):
     lang = adapter.get("language", "en")
     if not seen.get("replayed"):
         trace(decision="start", why="the gate began; a later line gives the verdict", unit=unit["id"], **seen)
@@ -290,7 +443,7 @@ def run_event(event, seen):
         return {"decision": "block", "reason": return_text(old, lang)} if old["verdict"] == "red" and not held else None
     attempts = unit_dir / f"{unit['id']}.attempts"
     attempt = int(attempts.read_text() or 0) + 1 if attempts.exists() else 1
-    base_v = {"run": unit["run"], "unit": unit["id"], "attempt": attempt, "at": now(), "agent_id": event.get("agent_id")}
+    base_v["attempt"] = attempt
     said = last_word(event)
     if said.startswith("BLOCKED"):
         save(verdict_path(unit_dir, unit["id"]), {**base_v, "verdict": "blocked", "reason": said.splitlines()[0][:2000]})
@@ -369,8 +522,10 @@ def resume(run_dir, unit_id):
     run_dir = Path(run_dir)
     unit_dir = run_dir / "units"
     unit = load(unit_dir / f"{unit_id}.json")
+    if unit is not None and gate_running(unit_dir, unit_id):
+        die(f"{unit_id}: a gate is checking this unit now; wait for it: lng wait --run {unit['run']} --unit {unit_id}")
     old = load(verdict_path(unit_dir, unit_id))
-    if unit is not None and old is None:
+    if unit is not None and (old is None or old.get("verdict") == "error"):
         return replay(run_dir, unit_id)
     if unit is None or old is None or not old.get("worktree"):
         die(f"{unit_id}: no verdict with a checked worktree to resume")
@@ -390,7 +545,15 @@ def resume(run_dir, unit_id):
     cache = None if moved else {"head": old["head"], "passed": {
         r["name"]: r for r in old.get("checks", []) if r.get("status") == "pass" and r.get("runner", "local") != "manual"}}
     base_v = {"run": unit["run"], "unit": unit_id, "attempt": attempt, "at": now(), "agent_id": old.get("agent_id")}
-    v = finish(ctx, base_v, cache)
+    lock = gate_lock(unit_dir, unit_id)
+    if lock is None:
+        die(f"{unit_id}: a gate is checking this unit now; wait for it: lng wait --run {unit['run']} --unit {unit_id}")
+    try:
+        v = finish(ctx, base_v, cache)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a failure is a verdict the orchestrator can act on
+        v = failed(unit_dir, base_v, e)
+    finally:
+        lock.close()
     trace(decision=v["verdict"], unit=unit_id, attempt=v["attempt"], reason=v.get("reason"), resumed=True)
     return v
 

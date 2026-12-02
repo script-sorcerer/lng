@@ -810,14 +810,15 @@ class StatusTest(Case):
                 self.assertIn("Work goes on without it", line)
                 self.assertEqual(len(line.splitlines()), 1)
 
-    def test_the_command_prints_one_line_and_exits_zero(self):
+    def test_the_command_prints_the_tool_line_and_the_agent_line_and_exits_zero(self):
         self.write(self.root / ".claude/settings.json", "{broken")
         self.f.env["CLAUDE_CONFIG_DIR"] = str(self.user)
         self.f.env.pop("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", None)
         r = self.f.lng("advisor", "status", "--root", str(self.root))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(r.stdout.splitlines()), 1)
-        self.assertIn("/advisor fable", r.stdout)
+        self.assertEqual(len(r.stdout.splitlines()), 2)
+        self.assertIn("/advisor fable", r.stdout.splitlines()[0])
+        self.assertIn("lng:advisor", r.stdout.splitlines()[1])
 
 
 class HooksTest(unittest.TestCase):

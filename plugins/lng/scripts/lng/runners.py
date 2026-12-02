@@ -1,8 +1,10 @@
 import fcntl
 import importlib
+import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,13 +22,25 @@ class Busy(Exception):
         self.results = list(results)
 
 
-def acquire(lock, wait=None):
+def acquire(lock, wait=None, holder=None):
+    """Take the machine-wide heavy lock. A wait prints one line to stderr naming the holder, so a queue is not taken
+    for a hang; the new holder then writes its own name into the lock file."""
     deadline = time.monotonic() + (LOCK_WAIT if wait is None else wait)
+    told = False
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock.seek(0)
+            lock.truncate()
+            lock.write(json.dumps({"pid": os.getpid(), "at": common.now(), **(holder or {})}))
+            lock.flush()
             return
         except BlockingIOError:
+            if not told:
+                lock.seek(0)
+                print(f"lng: waiting up to {LOCK_WAIT if wait is None else wait} s for the heavy-check lock, held by "
+                      f"{lock.read().strip() or 'an unknown process'}", file=sys.stderr, flush=True)
+                told = True
             if time.monotonic() > deadline:
                 raise Busy()
             time.sleep(2)
@@ -34,7 +48,7 @@ def acquire(lock, wait=None):
 
 def heavy_lock():
     common.HOME.mkdir(parents=True, exist_ok=True)
-    return open(common.HOME / "heavy.lock", "w")
+    return open(common.HOME / "heavy.lock", "a+")
 
 
 STOP_POLL = 0.2
@@ -113,7 +127,8 @@ def run_local(ctx, check, group=None):
     lock = heavy_lock() if check.get("heavy") else None
     try:
         if lock:
-            acquire(lock)
+            acquire(lock, holder={"check": check.get("name"), "root": str(ctx["root"]),
+                                  "unit": (ctx.get("unit") or {}).get("id")})
         started = time.monotonic()
         rc, text = shell(check["cmd"], ctx["root"], check.get("env"), check.get("timeout", 600), group)
         took = time.monotonic() - started

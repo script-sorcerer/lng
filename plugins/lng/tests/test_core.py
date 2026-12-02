@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from fixture import Case, base_adapter, sh, unit
+from test_hook_gate import started_shell
 
 UNIT_A = unit("a", ["src/**"])
 UNIT_B = unit("b", ["lib/**"])
@@ -174,8 +175,13 @@ class GateTest(Case):
                 {"id": "a1", "type": "subagent", "status": "running", "agent_type": "lng:worker"}]
         self.f.gate(self.wt, self.prompt, background=live)
         self.assertIsNotNone(self.f.verdict("a"))
-        self.assertEqual(self.f.gate(self.wt, self.prompt, background=[
-            {"id": "b2", "type": "bash", "status": "running"}]).stdout, "")
+        before = self.f.verdict("a")["at"], len((self.f.home / "gate.log").read_text().splitlines())
+        own = self.f.transcript(self.prompt, started_shell("b2x9k"))
+        self.assertEqual(self.f.gate(self.wt, self.prompt, transcript=own, background=[
+            {"id": "b2x9k", "type": "bash", "status": "running"}]).stdout, "")
+        log = (self.f.home / "gate.log").read_text().splitlines()
+        self.assertEqual(json.loads(log[-1])["why"], "background tasks still running")
+        self.assertEqual(len(log), before[1] + 1)
 
     def test_a_second_stop_event_on_the_same_head_spends_no_attempt(self):
         self.f.env["LNG_DEDUPE_SECS"] = "60"
@@ -188,7 +194,8 @@ class GateTest(Case):
     def test_other_agents_and_interim_stops_are_ignored(self):
         self.f.commit(self.wt, "lib/b.txt", "x\n")
         self.assertEqual(self.f.gate(self.wt, self.prompt, agent_type="general-purpose").stdout, "")
-        self.assertEqual(self.f.gate(self.wt, self.prompt, background=[{"id": "b1"}]).stdout, "")
+        self.assertEqual(self.f.gate(self.wt, self.prompt, background=[{"id": "b1x7q"}],
+                                     transcript=self.f.transcript(self.prompt, started_shell("b1x7q"))).stdout, "")
         self.assertEqual(self.f.gate(self.wt, "no contract here").stdout, "")
         self.assertIsNone(self.f.verdict("a"))
         log = [json.loads(x) for x in (self.f.home / "gate.log").read_text().splitlines()]
@@ -217,8 +224,10 @@ class GateTest(Case):
     def test_integration_failure_reverts_merge(self):
         self.f.commit(self.wt, "src/a.txt", "good\n")
         self.f.gate(self.wt, self.prompt)
-        before = sh(self.f.integ, "git", "rev-parse", "HEAD")
         (self.f.integ / ".fail-here").write_text("")
+        sh(self.f.integ, "git", "add", "-f", ".fail-here")
+        sh(self.f.integ, "git", "commit", "-qm", "the integration branch moved on")
+        before = sh(self.f.integ, "git", "rev-parse", "HEAD")
         m = self.f.lng("merge", "--run", "r1", "--unit", "a")
         self.assertEqual(m.returncode, 5, m.stdout + m.stderr)
         self.assertEqual(sh(self.f.integ, "git", "rev-parse", "HEAD"), before)

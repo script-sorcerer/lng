@@ -163,6 +163,14 @@ CASES = {
         ("src/lib.rs", "    println!(\"{}\", x);\n", True),
         ("src/main.rs", "    println!(\"{}\", x);\n", False),
     ],
+    "lng.timing-window": [
+        ("tests/test_a.py", "        self.assertLess(elapsed, 0.05)\n", True),
+        ("tests/test_a.py", "        assert took_ms < 120\n", True),
+        ("src/a.test.ts", "  expect(latencyMs).toBeLessThan(50)\n", True),
+        ("tests/test_a.py", "        self.assertLess(fake_clock.elapsed(), deadline)\n", False),
+        ("tests/test_a.py", "        self.assertLess(len(items), 5)\n", False),
+        ("src/a.py", "    assert elapsed < 0.05\n", False),
+    ],
     "lng.wait-without-timeout": [
         ("ci/up.sh", "docker compose up -d --wait\n", True),
         ("ci/up.sh", "docker compose up -d --wait --wait-timeout 60\n", False),
