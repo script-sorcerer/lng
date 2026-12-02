@@ -10,6 +10,7 @@ from . import advice
 from . import gate, integrity, practice, runners, services
 from . import integrity_review as review
 from . import practice_measures
+from . import process_ledger
 from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load, matches, msg, now, out, overlap,
                      run_dir, save)
 
@@ -393,6 +394,7 @@ def cmd_collect(a):
                 f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
     elif not v and gate_died(rd / "units", a.unit):
         st["status"] = "no-verdict"
+        process_ledger.record_dead(rd / "units", a.unit)
         line = (f"{a.unit}: the gate began and stopped without a verdict (killed or crashed, see ~/.cache/lng/gate.log). "
                 f"Run in the background: lng recheck --run {a.run} --unit {a.unit}")
     elif not v:

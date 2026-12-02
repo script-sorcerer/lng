@@ -7,6 +7,7 @@ import secrets
 import sys
 from pathlib import Path
 
+from . import process_ledger
 from .common import HOME, MAX_ATTEMPTS, die, load, now, overlap, run_dir, save, trace
 
 ADVISOR = "lng:advisor"
@@ -386,6 +387,7 @@ def record(event, known):
     entry.update({"text": text} if text is not None else {"reason": reason})
     append(unit_dir, uid, entry)
     known["written"] = True
+    process_ledger.record_ask(unit_dir, uid, v, entry)
     safe_trace(decision=f"advice-{status}", advice_for=uid, run=req.get("run"), reason=reason, model=model, **seen)
 
 
