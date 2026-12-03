@@ -37,7 +37,7 @@ Spike of 2026-12-03 on OpenCode 2.4.4, `opencode run --standalone` without `--au
 | A worker agent whose `permissions` allow everything but `subagent` ran without any permission ask, without `--auto`. | runs 1–4 |
 | Global plugins written for 1.x (`rtk`, `caveman`, `claude-mem`) are not loaded by 2.4.4. | `opencode plugin list`: no plugins; no `rtk` rewrite in any 2.4.4 run, while under 1.19.6 it rewrote every shell command in the transcript |
 | The orchestrator model called `lng_spawn` through the code tool `execute`, which calls other tools from a script; the hooks saw both calls. | runs 1–4: `execute` then `lng_spawn` in the tool log |
-| A tool call of 700 seconds: RESULT PENDING. | `lng_sleep` |
+| A plugin tool call of 700 seconds completes and returns its result; nothing ends it at ten minutes, unlike a Claude Code stop hook. Longer calls and the idle hook's own limit are not measured. | `lng_sleep` with 700 s: returned after 700.0 s, the run ended normally after 706 s |
 
 ## 4. Host model
 
