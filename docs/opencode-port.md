@@ -138,7 +138,7 @@ plugins/lng-opencode/
 - Agents and commands are added through `ctx.agent.transform` and `ctx.command.transform`, so every instance sees them. lng agents get only `allow` and `deny` rules, never `ask`: an ask nobody sees would hang `ctx.session.wait`. Workers and test authors allow every action but `subagent` and `execute`; the advisor allows reads and `shell` and denies edits, `subagent` and `execute`.
 - `lng_prune --run R` removes the worktrees of merged units with `git worktree remove`; `/lng-graph` runs it after a green `lng final`.
 
-`setup.sh`, idempotent, for macOS and Linux:
+`setup.sh`, idempotent, for macOS and Linux, the only systems the person's machines run as of 2026-12-03; Windows is out of scope until a Windows machine joins:
 1. installs `@opencode/cli` at the version this spec targets, from npm, checking the package integrity;
 2. adds the plugin to the global OpenCode config by absolute path, keeping the rest of the config;
 3. writes the LM Studio provider entry for the local executor model when it is missing, and says which credentials the checker model needs (the Hugging Face token);
