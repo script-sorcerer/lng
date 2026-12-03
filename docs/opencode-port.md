@@ -116,9 +116,9 @@ The adapter gains an optional `hosts.opencode` object; Claude Code ignores it:
 ```json
 "hosts": {"opencode": {"models": {"worker": "litellm/<deepseek v4.1 flash id>",
                                    "test_author": "litellm/<deepseek v4.1 flash id>",
-                                   "advisor": "huggingface/moonshotai/Kimi-K3.1-Pro"}}}
+                                   "advisor": "litellm/<kimi id>"}}}
 ```
-- The person's choice (2026-12-03): DeepSeek v4.1 Flash, served from the person's own servers behind a LiteLLM proxy, executes (workers and test authors); Kimi checks and conducts (the advisor, and the orchestrator session the person starts `/lng-graph` in). `huggingface/moonshotai/Kimi-K3.1-Pro` is the default checker; `huggingface/zai-org/GLM-5.3` stays a choice per adapter.
+- The person's choice (2026-12-03): DeepSeek v4.1 Flash, served from the person's own servers behind a LiteLLM proxy, executes (workers and test authors); Kimi, behind the same LiteLLM proxy, checks and conducts (the advisor, and the orchestrator session the person starts `/lng-graph` in). Kimi is the default checker; GLM, if the proxy serves it, stays a choice per adapter. Every model of the port goes through the one `litellm` provider.
 - `lng adapter check` rejects a model that is not `provider/model`. Under `opencode`, `lng next` and `lng advise` refuse to dispatch while the needed model is missing and name the key. With `"advisor": false` the advisor model is not needed.
 - The orchestrator's model is the model of the OpenCode session, not an adapter key; `/lng-setup` names the recommended one.
 
@@ -141,7 +141,7 @@ plugins/lng-opencode/
 `setup.sh`, idempotent, for macOS and Linux, the only systems the person's machines run as of 2026-12-03; Windows is out of scope until a Windows machine joins:
 1. installs `@opencode/cli` at the version this spec targets, from npm, checking the package integrity;
 2. adds the plugin to the global OpenCode config by absolute path, keeping the rest of the config;
-3. writes a `litellm` provider entry, OpenAI-compatible, for the executor model when it is missing: its base URL from `LITELLM_BASE_URL` and its key read from `LITELLM_API_KEY` at run time, never written into the config; it lists the proxy's `/v1/models` and stops with that list when the configured DeepSeek v4.1 Flash id is not among them; it says which credentials the checker model needs (the Hugging Face token);
+3. writes a `litellm` provider entry, OpenAI-compatible, for the executor and checker models when it is missing: its base URL from `LITELLM_BASE_URL` and its key read from `LITELLM_API_KEY` at run time, never written into the config; it lists the proxy's `/v1/models` and stops with that list when the configured DeepSeek v4.1 Flash id or Kimi id is not among them;
 4. runs `lng opencode doctor`, which checks: the OpenCode version, that the plugin loads, the three agents and two commands, each model of a given adapter answers one prompt, and a worktree round trip on a scratch repository (create, a session there whose shell reports the worktree, remove).
 
 ## 6. Claude Code stays as it is
@@ -160,7 +160,7 @@ plugins/lng-opencode/
 
 ## 8. Open questions
 
-- The executor model: DeepSeek v4.1 Flash behind the person's LiteLLM proxy. Its exact model id and the proxy's base URL are not recorded yet; ticket 37 takes them from the proxy's `/v1/models`.
+- The executor model: DeepSeek v4.1 Flash behind the person's LiteLLM proxy. Its exact model id, the Kimi model id and the proxy's base URL are not recorded yet; ticket 37 takes them from the proxy's `/v1/models`.
 
 ## 9. Tickets
 
