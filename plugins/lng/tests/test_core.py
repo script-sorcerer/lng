@@ -68,6 +68,29 @@ class PlanTest(Case):
         d = self.f.dispatch()["dispatch"]
         self.assertEqual([(x["unit"], x["subagent_type"], x["model"]) for x in d], [("t", "lng:test-author", "sonnet")])
 
+    def test_unit_model_picks_the_worker_model_without_raising_the_lane(self):
+        self.assertEqual(self.f.plan([unit("a", ["src/a/**"], model="opus")]).returncode, 0)
+        d = self.f.dispatch()["dispatch"][0]
+        self.assertEqual((d["model"], d["effort"]), ("opus", "high"))
+        plan = json.loads((self.f.home / "runs/r1/plan.json").read_text())
+        self.assertEqual(plan["planned_lane"], {"a": 1})
+
+    def test_unit_model_overrides_the_author_model_of_a_tests_unit(self):
+        adapter = base_adapter()
+        adapter["tests"] = {"patterns": ["tests/**"], "run": "python3 -m unittest -v {files}", "report": "unittest",
+                            "static": "python", "author_model": "opus"}
+        self.f.set_adapter(adapter)
+        t = unit("t", ["tests/**", "src/api.py", ".lng/trace/t.json"], tests="required", kind="tests",
+                 model="sonnet", interface=[{"file": "src/api.py", "signatures": ["def parse(x)"]}])
+        i = unit("i", ["src/**"], tests="required")
+        self.assertEqual(self.f.plan([t, i], [{"from": "t", "to": "i", "carries": "tests/test_api.py"}]).returncode, 0)
+        self.assertEqual(self.f.dispatch()["dispatch"][0]["model"], "sonnet")
+
+    def test_unknown_unit_model_is_refused(self):
+        r = self.f.plan([unit("a", ["src/a/**"], model="haiku")])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a: model is opus or sonnet", r.stdout)
+
     def test_adapter_snapshot_is_read_only(self):
         self.f.plan([UNIT_A])
         snap = self.f.home / "runs/r1/adapter.json"

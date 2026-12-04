@@ -15,6 +15,7 @@ from .common import (ID_RE, MAX_ATTEMPTS, RUNNING, changed_files, die, git, load
                      run_dir, save)
 
 KINDS = ("impl", "tests")
+MODELS = ("opus", "sonnet")
 LESSONS = "docs/agents/lng-lessons.md"
 PRACTICE_CAP = 24
 AFTER_LINES = 40
@@ -44,6 +45,8 @@ def validate(plan, adapter=None, merged=()):
             errors.append(f"{uid}: done must list the criteria")
         if u.get("risk", "regular") not in ("regular", "risky"):
             errors.append(f"{uid}: risk is regular or risky")
+        if u.get("model", "opus") not in MODELS:
+            errors.append(f"{uid}: model is opus or sonnet")
         if u.get("tests") not in adapters.MODES:
             errors.append(f"{uid}: tests must be set explicitly: none, required or mutation")
         elif u["tests"] != "none" and adapter is not None and not adapter.get("tests"):
@@ -264,9 +267,10 @@ def write_contract(rd, plan, unit, base, keep_attempts=False):
 def dispatch(unit, path, adapter):
     tests = unit.get("kind") == "tests"
     risky = unit.get("risk") == "risky"
-    model = ((adapter.get("tests") or {}).get("author_model") or "opus") if tests else ("opus" if risky else "sonnet")
+    model = unit.get("model") or (((adapter.get("tests") or {}).get("author_model") or "opus") if tests
+                                  else ("opus" if risky else "sonnet"))
     return {"unit": unit["id"], "subagent_type": "lng:test-author" if tests else "lng:worker",
-            "model": model, "effort": "high" if risky or tests else "medium",
+            "model": model, "effort": "high" if risky or tests or model == "opus" else "medium",
             "description": f"unit {unit['id']}: {unit['title']}"[:60],
             "prompt": f"LNG-UNIT: {path}\nUnit {unit['id']}: {unit['title']}. The contract is in the file above."}
 
