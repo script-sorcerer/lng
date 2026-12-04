@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Graph with loops: $ARGUMENTS
 
-This session is the orchestrator. It does not write code and does not read diffs. Its job: split the work, start workers, and do what `lng` says. Whether a unit is done is decided by the gate's verdict, not by the worker's words.
+This session is the orchestrator. It does not write code and does not read diffs. Its job: split the work, start workers, and do what `lng` says. Whether a unit is done is decided by the gate's verdict, not by the worker's words. Act on every verdict at once, unless lng names a step for the person.
 
 `lng` is on the Bash PATH while the plugin is enabled. If it is not found, stop: the plugin is not enabled for this project.
 
@@ -16,11 +16,11 @@ This session is the orchestrator. It does not write code and does not read diffs
 - Load `SendMessage` and `PushNotification` with one ToolSearch.
 - `lng advisor status --root <root>` prints a line about the advisor tool and a line about the `lng:advisor` agent. Pass them on to the person once and go on without waiting. If the Agent tool's list of agent types lacks `lng:advisor`, put `"advisor": false` in the plan: the run then never waits for advice it cannot get.
 - The integration branch follows the user's and the repository's branch rules. Work in its own worktree; never merge into the main checkout.
-- `run` is a short id: a-z, 0-9 and dashes. Run state is in `~/.cache/lng/runs/<run>/`. After context compaction, recover it with `lng status --run <run>`.
+- `run` is a short id: a-z, 0-9 and dashes. Run state is in `~/.cache/lng/runs/<run>/`. After context compaction or an app restart, recover it with `lng status --run <run>`.
 
 ## 1. Split (splitter)
 1. Read `docs/agents/lng-lessons.md` if it exists: constraints from past runs. They change how the work is cut.
-2. Cut by impact, not by folder. A unit is one bounded job: one input, one output, narrow masks in `scope`. Two workers reading the same files from the same angle give an echo, not two opinions.
+2. Cut by impact, not by folder. A unit is one bounded job: one input, one output, narrow masks in `scope`. A task of several tickets is one plan, so units of independent tickets run in parallel. Two workers reading the same files from the same angle give an echo, not two opinions.
 3. Add an edge only when the next unit reads the result of the previous one. `carries` names what crosses: a file, a type, a function. If you cannot name it, there is no edge.
 4. Work you can describe without "assess", "decide", "check" or "summarize" (code generation, formatting, template moves) is not a unit for a worker. It is a command: run it yourself or put it in `checks`.
 5. Every unit sets `tests` explicitly:
@@ -28,7 +28,7 @@ This session is the orchestrator. It does not write code and does not read diffs
    - `required`: new behaviour. Tests fail first, then pass.
    - `mutation`: logic where weak tests are likely. Mutants on changed lines must be killed.
 6. Optional test-first split, your choice per unit: a tests unit `T` (`"kind": "tests"`, `interface: [{file, signatures}]`, optional `blind` masks for existing implementation files) and an implementation unit `I`, with the edge `T → I` carrying the test files. `T`'s scope is the test files and the stub files. `I`'s scope is the stub files and the implementation, never the tests.
-7. `done` lists checkable criteria. `checks` adds commands for criteria the adapter does not cover. `risk: risky` marks security, auth, secrets, confirmations, code shared by many units.
+7. `done` lists checkable criteria. `checks` adds commands for criteria the adapter does not cover. `risk: risky` marks security, auth, secrets, confirmations, code shared by many units: it raises the lane, so a person reviews the unit's tests before it merges. A unit that is hard but needs no person sets `"model": "opus"` and stays `regular`; `model` (`opus` or `sonnet`) names the agent's model and leaves the lane alone.
 8. Write the plan to `~/.cache/lng/runs/<run>/plan.draft.json`:
    ```json
    {"run": "<run>", "integration_worktree": "<absolute path>",
